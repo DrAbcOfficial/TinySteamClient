@@ -123,14 +123,9 @@ internal sealed class SteamBackend : ClientMsgHandler
     {
         IReadOnlyCollection<ServerRecord> records = serverList.Current;
         DateTime at = serverList.LastServerListRefresh;
-        try
-        {
-            inbox.Add(() => client.Servers.ReplaceList(records, writeProvider: false, at));
-        }
-        catch (Exception)
-        {
-            // The inbox is closed: this backend is shutting down.
-        }
+        // A refresh that lands after this backend stopped is dropped: the list itself is in the
+        // provider every session shares, and the next one picks it up.
+        TrySubmit(() => client.Servers.ReplaceList(records, writeProvider: false, at));
     }
 
     public void SetWantLogOn(bool value)
@@ -143,12 +138,36 @@ internal sealed class SteamBackend : ClientMsgHandler
         }
     }
 
-    public void SubmitTicket(LegacyTicket ticket) => inbox.Add(() => SendLegacyTicket(ticket));
+    /// <summary>
+    /// Queues work for the pump thread and reports whether it was queued. False once this backend
+    /// is shutting down: the inbox is closed and the pump will not run it.
+    /// </summary>
+    /// <remarks>
+    /// The engine hands work over at any moment, including while the session is being released, so
+    /// a closed inbox is a normal answer and not an exception - the caller undoes what it did
+    /// instead of catching. The collection is unbounded, so the add never waits for the pump.
+    /// </remarks>
+    private bool TrySubmit(Action work)
+    {
+        try
+        {
+            inbox.Add(work);
+            return true;
+        }
+        catch (InvalidOperationException)
+        {
+            // CompleteAdding() got there first. ObjectDisposedException, the other way an add can
+            // fail here, is one of these.
+            return false;
+        }
+    }
+
+    public bool SubmitTicket(LegacyTicket ticket) => TrySubmit(() => SendLegacyTicket(ticket));
 
     /// <summary>Any ticket handed to BeginAuthSession: Steam expects it back verbatim with its CRC.</summary>
-    public void SubmitRawTicket(ulong steamId, byte[] ticket, uint app)
+    public bool SubmitRawTicket(ulong steamId, byte[] ticket, uint app)
     {
-        inbox.Add(() => SendAuthList(new CMsgAuthTicket
+        return TrySubmit(() => SendAuthList(new CMsgAuthTicket
         {
             steamid = steamId,
             gameid = app,
@@ -157,9 +176,9 @@ internal sealed class SteamBackend : ClientMsgHandler
         }, app));
     }
 
-    public void RequestGroupStatus(ulong user, ulong group)
+    public bool RequestGroupStatus(ulong user, ulong group)
     {
-        inbox.Add(() =>
+        return TrySubmit(() =>
         {
             ClientMsg<MsgGSGetUserGroupStatus> request = new()
             {
@@ -177,6 +196,13 @@ internal sealed class SteamBackend : ClientMsgHandler
     public void Shutdown()
     {
         wantLogOn = false;
+
+        // Whatever becomes of the pump thread, this backend takes no more work: from here on
+        // TrySubmit answers false. Done before the early return below as well, so that a backend
+        // that was built but never started refuses work just the same.
+        inbox.CompleteAdding();
+        serverList.Updated -= OnServerListUpdated;
+
         Thread? worker = thread;
         if (worker == null)
         {
@@ -184,9 +210,7 @@ internal sealed class SteamBackend : ClientMsgHandler
         }
 
         stopping = true;
-        serverList.Updated -= OnServerListUpdated;
         serverList.CancelRefresh();
-        inbox.CompleteAdding();
         if (worker == Thread.CurrentThread)
         {
             return;
