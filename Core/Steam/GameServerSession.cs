@@ -146,6 +146,12 @@ internal sealed partial class GameServerSession
         string effectiveVersion;
         lock (sync)
         {
+            if (disposed)
+            {
+                // A released session stays released: no backend is brought back for it.
+                return false;
+            }
+
             gameIp = ip;
             gamePort = port;
             queryPort = query;
@@ -342,14 +348,12 @@ internal sealed partial class GameServerSession
             return EBeginAuthSessionResultOK;
         }
 
-        try
+        if (target == null || !target.SubmitRawTicket(steamId, ticket.ToArray(), app))
         {
-            target?.SubmitRawTicket(steamId, ticket.ToArray(), app);
-        }
-        catch (Exception)
-        {
-            EndAuthSession(steamId);
-            throw;
+            // The backend went away between the check above and the hand-over: nobody will ask
+            // Steam about this ticket, so the caller gets the verdict a ticket dropped while not
+            // logged on gets. The session itself stays the engine's to close, as the SDK has it.
+            PostVerdict(steamId, 1, 0); // k_EAuthSessionResponseUserNotConnectedToSteam
         }
 
         return EBeginAuthSessionResultOK;
@@ -367,13 +371,7 @@ internal sealed partial class GameServerSession
     public bool RequestUserGroupStatus(ulong user, ulong group)
     {
         SteamBackend? target = Volatile.Read(ref backend);
-        if (target == null)
-        {
-            return false;
-        }
-
-        target.RequestGroupStatus(user, group);
-        return true;
+        return target != null && target.RequestGroupStatus(user, group);
     }
 
     /// <summary>
@@ -420,7 +418,15 @@ internal sealed partial class GameServerSession
         }
 
         Runtime.Log($"SendUserConnectAndAuthenticate: steamID={ticket.SteamID:X17} app={ticket.AppId} from {FormatAddress(clientIp)}, handing ticket to Steam");
-        target?.SubmitTicket(ticket);
+        if (target == null || !target.SubmitTicket(ticket))
+        {
+            // The backend went away between the check above and the hand-over. Take the connection
+            // back out: nothing would ever disconnect it, and the player count would keep it.
+            SendUserDisconnect(ticket.SteamID);
+            steamId = 0;
+            return false;
+        }
+
         return true;
     }
 
@@ -791,6 +797,12 @@ internal sealed partial class GameServerSession
         uint app;
         lock (sync)
         {
+            if (disposed)
+            {
+                // A released session stays released: no backend is brought back for it.
+                return null;
+            }
+
             app = appId;
         }
 
