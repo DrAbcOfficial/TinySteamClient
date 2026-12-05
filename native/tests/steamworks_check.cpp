@@ -174,22 +174,33 @@ const Encoding clientHand[] = { ISTEAMCLIENT_METHODS(CLIENT_HAND) };
 const char* const clientNames[] = { ISTEAMCLIENT_METHODS(NAME) };
 
 // The vtable slot that a pointer to a virtual member function names, or noSlot. The Itanium C++
-// ABI (GCC, Clang) keeps the byte offset into the vtable in the pointer, plus one. MSVC for x64
-// keeps the address of a thunk - "mov rax,[rcx]; jmp [rax+slot*8]" -, and its jump tells the slot.
+// ABI (GCC, Clang) keeps the byte offset into the vtable in the pointer, plus one. MSVC keeps the
+// address of a thunk instead, and its jump tells the slot: "mov rax,[rcx]; jmp [rax+slot*8]" on x64
+// (48 8B 01 FF ..) and "mov eax,[ecx]; jmp [eax+slot*4]" on x86 (8B 01 FF ..), where the pointer
+// is the four bytes of that address and nothing else.
 const size_t noSlot = static_cast<size_t>(-1);
 
 size_t slot(const Encoding& encoding)
 {
 #if defined(_MSC_VER)
-    const auto* code = reinterpret_cast<const unsigned char*>(encoding.word[0]);
-    if (code[0] != 0x48 || code[1] != 0x8B || code[2] != 0x01 || code[3] != 0xFF)
+    if (encoding.word[0] == 0)
         return noSlot;
-    if (code[4] == 0x20)  // jmp qword ptr [rax]
+
+    const auto* code = reinterpret_cast<const unsigned char*>(encoding.word[0]);
+    int jump = 0;
+    if (code[0] == 0x48 && code[1] == 0x8B && code[2] == 0x01 && code[3] == 0xFF)
+        jump = 4;    // x64: mov rax,[rcx]; jmp ...
+    else if (code[0] == 0x8B && code[1] == 0x01 && code[2] == 0xFF)
+        jump = 3;    // x86: mov eax,[ecx]; jmp ...
+    else
+        return noSlot;
+
+    if (code[jump] == 0x20)  // jmp [rax]
         return 0;
-    if (code[4] == 0x60)  // jmp qword ptr [rax+disp8]
-        return static_cast<signed char>(code[5]) / sizeof(void*);
-    if (code[4] == 0xA0)  // jmp qword ptr [rax+disp32]
-        return static_cast<int32_t>(code[5] | code[6] << 8 | code[7] << 16 | code[8] << 24) / sizeof(void*);
+    if (code[jump] == 0x60)  // jmp [rax+disp8]
+        return static_cast<signed char>(code[jump + 1]) / sizeof(void*);
+    if (code[jump] == 0xA0)  // jmp [rax+disp32]
+        return static_cast<int32_t>(code[jump + 1] | code[jump + 2] << 8 | code[jump + 3] << 16 | code[jump + 4] << 24) / sizeof(void*);
     return noSlot;
 #elif defined(__GNUG__) || defined(__clang__)
     if (encoding.word[0] % sizeof(void*) != 1)

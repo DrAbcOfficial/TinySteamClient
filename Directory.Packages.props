@@ -1,0 +1,23 @@
+<Project>
+
+  <!-- The versions of every package the core restores, in one place. With transitive pinning on,
+       the packages SteamKit2 depends on are pinned to the versions below as well, so a build gets
+       the same ones every time. A lock file cannot do this here: the release builds seven runtime
+       identifiers, and a lock file records one of them per restore. The runtime packs and the AOT
+       compiler follow the SDK, which the release workflow pins. -->
+
+  <PropertyGroup>
+    <ManagePackageVersionsCentrally>true</ManagePackageVersionsCentrally>
+    <CentralPackageTransitivePinningEnabled>true</CentralPackageTransitivePinningEnabled>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageVersion Include="SteamKit2" Version="4.0.0-beta.2" />
+    <!-- SteamKit2's dependencies. -->
+    <PackageVersion Include="protobuf-net" Version="3.4.40" />
+    <PackageVersion Include="protobuf-net.Core" Version="3.4.40" />
+    <PackageVersion Include="System.IO.Hashing" Version="10.0.13" />
+    <PackageVersion Include="ZstdSharp.Port" Version="0.8.8" />
+  </ItemGroup>
+
+</Project>

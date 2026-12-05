@@ -10,8 +10,9 @@ namespace TinySteamClient.Steam;
 
 /// <summary>
 /// The Steam side of one game server: an anonymous logon to the Steam network through SteamKit,
-/// status heartbeats and ticket checks. Everything happens on a single pump thread; the engine
-/// only flips the wanted state and drops work into a queue.
+/// status heartbeats and ticket checks. The pump thread owns the connection state and does the
+/// work the engine queues. SteamKit delivers messages on its own connection thread, so what
+/// HandleMsg reports into the session has to stay thread-safe: it posts callbacks and logs.
 /// </summary>
 internal sealed class SteamBackend : ClientMsgHandler
 {
@@ -56,6 +57,7 @@ internal sealed class SteamBackend : ClientMsgHandler
     private Thread? thread;
     private volatile bool stopping;
     private volatile bool wantLogOn;
+    private volatile bool retryRequested;
 
     // Pump-thread state.
     private Phase phase;
@@ -137,7 +139,8 @@ internal sealed class SteamBackend : ClientMsgHandler
         wantLogOn = value;
         if (value)
         {
-            retryAt = 0;
+            // The timers belong to the pump thread: it picks this up on its next round.
+            retryRequested = true;
         }
     }
 
@@ -167,7 +170,11 @@ internal sealed class SteamBackend : ClientMsgHandler
         });
     }
 
-    /// <summary>Logs off if needed, then stops the pump. Blocks the caller for at most a few seconds.</summary>
+    /// <summary>
+    /// Logs off if needed, then stops the pump. The caller waits for a moment, not for the
+    /// network: a pump that is in the middle of a connection attempt is left to finish on its
+    /// own (SteamKit gives a connect ten seconds), and this returns without it.
+    /// </summary>
     public void Shutdown()
     {
         wantLogOn = false;
@@ -186,12 +193,10 @@ internal sealed class SteamBackend : ClientMsgHandler
             return;
         }
 
-        worker.Join(TimeSpan.FromSeconds(8));
-        if (worker.IsAlive)
-        {
-            client.Disconnect();
-            worker.Join(TimeSpan.FromSeconds(3));
-        }
+        // An idle pump is out within one round and the logoff grace. Anything still running after
+        // that finishes in the background: calling client.Disconnect() from here instead would
+        // make the engine wait out the connection attempt it is trying to abandon.
+        worker.Join(TimeSpan.FromSeconds(2));
 
         lock (startLock)
         {
@@ -299,6 +304,12 @@ internal sealed class SteamBackend : ClientMsgHandler
     private void Tick()
     {
         long now = Environment.TickCount64;
+
+        if (retryRequested)
+        {
+            retryRequested = false;
+            retryAt = 0;
+        }
 
         if (!wantLogOn)
         {
@@ -567,7 +578,7 @@ internal sealed class SteamBackend : ClientMsgHandler
         switch (s_ticketMode)
         {
             case 1:
-                payload = [20, 0, 0, 0, .. ticket.Token];
+                payload = [.. BitConverter.GetBytes(ticket.Token.Length), .. ticket.Token];
                 break;
             case 2:
                 payload = ticket.Token;
@@ -591,9 +602,12 @@ internal sealed class SteamBackend : ClientMsgHandler
     /// <summary>The message a game server sends to have Steam judge tickets it was handed.</summary>
     private void SendAuthList(CMsgAuthTicket ticket, uint app)
     {
-        if (phase != Phase.LoggedOn)
+        if (phase != Phase.LoggedOn || !client.IsConnected)
         {
             Runtime.Log("Steam: ticket dropped, not logged on");
+            // Whoever waits for a verdict gets one: nobody is connected to Steam on their behalf
+            // (k_EAuthSessionResponseUserNotConnectedToSteam).
+            owner.OnTicketVerdict(ticket.steamid, (int)EAuthSessionResponse.UserNotConnectedToSteam);
             return;
         }
 

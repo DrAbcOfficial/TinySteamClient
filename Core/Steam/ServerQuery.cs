@@ -4,9 +4,10 @@ using System.Text;
 namespace TinySteamClient.Steam;
 
 /// <summary>
-/// Server browser queries, answered the way the real steamclient and TinyHalflifeServer answer
-/// them: Source style 'I' / 'D' / 'E', outright - no challenge handshake - and only while the
-/// engine says the server is advertised.
+/// Server browser queries, answered the way the real steamclient answers them: Source style
+/// 'I' / 'D' / 'E', outright - no challenge handshake, which is what Valve's own steamclient64.dll
+/// does for a five-byte A2S_PLAYER / A2S_RULES - and only while the engine says the server is
+/// advertised. TINYSTEAM_A2S_CHALLENGE adds the handshake for A2S_PLAYER and A2S_RULES.
 /// </summary>
 internal static class ServerQuery
 {
@@ -17,12 +18,23 @@ internal static class ServerQuery
     public const byte S2A_INFO_GOLDSRC = (byte)'m';
     public const byte S2A_PLAYER = (byte)'D';
     public const byte S2A_RULES = (byte)'E';
+    public const byte S2A_CHALLENGE = (byte)'A';
+
+    /// <summary>The challenge of a request that has none yet.</summary>
+    public const uint NoChallenge = 0xFFFFFFFF;
 
     /// <summary>A2S_INFO requests repeat this string after the header.</summary>
     public static readonly byte[] InfoRequest = Encoding.UTF8.GetBytes("Source Engine Query");
 
     /// <summary>Largest reply sent in one datagram; rules beyond that continue in further packets.</summary>
     private const int MaxDatagram = 1200;
+
+    /// <summary>
+    /// Longest string of an info reply. The engine decides how long a server name or a tag list
+    /// is, and a reply has to fit one datagram: six strings of this length and the fixed fields
+    /// stay below <see cref="MaxDatagram"/>.
+    /// </summary>
+    private const int MaxInfoStringBytes = 128;
 
     /// <summary>Everything the info reply needs, copied out of the session under its lock.</summary>
     public struct Info
@@ -62,11 +74,11 @@ internal static class ServerQuery
         if (legacy)
         {
             WriteHeader(stream, S2A_INFO_GOLDSRC);
-            WriteString(stream, info.Address, "0.0.0.0:0");
-            WriteString(stream, info.Name);
-            WriteString(stream, info.Map);
-            WriteString(stream, info.Folder);
-            WriteString(stream, info.Game);
+            WriteString(stream, info.Address, "0.0.0.0:0", MaxInfoStringBytes);
+            WriteString(stream, info.Name, maxBytes: MaxInfoStringBytes);
+            WriteString(stream, info.Map, maxBytes: MaxInfoStringBytes);
+            WriteString(stream, info.Folder, maxBytes: MaxInfoStringBytes);
+            WriteString(stream, info.Game, maxBytes: MaxInfoStringBytes);
             WriteByte(stream, info.Players);
             WriteByte(stream, info.MaxPlayers);
             stream.WriteByte(info.Protocol);
@@ -82,10 +94,10 @@ internal static class ServerQuery
 
         WriteHeader(stream, S2A_INFO_SRC);
         stream.WriteByte(info.Protocol);
-        WriteString(stream, info.Name);
-        WriteString(stream, info.Map);
-        WriteString(stream, info.Folder);
-        WriteString(stream, info.Game);
+        WriteString(stream, info.Name, maxBytes: MaxInfoStringBytes);
+        WriteString(stream, info.Map, maxBytes: MaxInfoStringBytes);
+        WriteString(stream, info.Folder, maxBytes: MaxInfoStringBytes);
+        WriteString(stream, info.Game, maxBytes: MaxInfoStringBytes);
         // The 16-bit ID cannot hold AppIDs above 65535 (Sven Co-op's 225840 for one); the real
         // client writes 0 here and carries the full ID as the GameID at the end of the reply.
         WriteUInt16LittleEndian(stream, info.AppId > 0xFFFF ? (ushort)0 : (ushort)info.AppId);
@@ -96,7 +108,7 @@ internal static class ServerQuery
         stream.WriteByte(OperatingSystem.IsMacOS() ? (byte)'m' : OperatingSystem.IsWindows() ? (byte)'w' : (byte)'l');
         stream.WriteByte(info.Passworded ? (byte)1 : (byte)0);
         stream.WriteByte(info.Secure ? (byte)1 : (byte)0);
-        WriteString(stream, info.Version);
+        WriteString(stream, info.Version, maxBytes: MaxInfoStringBytes);
 
         // Valve's extra-data flags; the fields follow in this order: port, SteamID, spectator,
         // keywords, GameID. The real client sends 0x91: port, SteamID, GameID.
@@ -123,12 +135,12 @@ internal static class ServerQuery
         if (info.SpectatorPort != 0)
         {
             WriteUInt16LittleEndian(stream, info.SpectatorPort);
-            WriteString(stream, info.SpectatorName);
+            WriteString(stream, info.SpectatorName, maxBytes: MaxInfoStringBytes);
         }
 
         if (info.Tags.Length > 0)
         {
-            WriteString(stream, info.Tags);
+            WriteString(stream, info.Tags, maxBytes: MaxInfoStringBytes);
         }
 
         WriteUInt64LittleEndian(stream, info.AppId);
@@ -137,10 +149,12 @@ internal static class ServerQuery
 
     public static byte[] PlayerReply(ReadOnlySpan<Player> players)
     {
-        MemoryStream stream = new(16 + players.Length * 32);
+        // The count is one byte: a longer list is cut, not sent malformed.
+        int count = Math.Min(players.Length, byte.MaxValue);
+        MemoryStream stream = new(16 + count * 32);
         WriteHeader(stream, S2A_PLAYER);
-        WriteByte(stream, players.Length);
-        for (int i = 0; i < players.Length; i++)
+        WriteByte(stream, count);
+        for (int i = 0; i < count; i++)
         {
             stream.WriteByte((byte)i);
             WriteString(stream, players[i].Name);
@@ -154,23 +168,21 @@ internal static class ServerQuery
     /// <summary>'E' replies; every packet repeats the total rule count so the client can reassemble.</summary>
     public static List<byte[]> RuleReplies(ReadOnlySpan<(string Name, string Value)> rules)
     {
+        int count = Math.Min(rules.Length, ushort.MaxValue);
         List<byte[]> packets = new(1);
         MemoryStream stream = new(MaxDatagram);
         WriteHeader(stream, S2A_RULES);
-        WriteUInt16LittleEndian(stream, (ushort)rules.Length);
+        WriteUInt16LittleEndian(stream, (ushort)count);
 
-        for (int i = 0; i < rules.Length; i++)
+        for (int i = 0; i < count; i++)
         {
-            MemoryStream entry = new(64);
-            WriteString(entry, rules[i].Name);
-            WriteString(entry, rules[i].Value);
-            byte[] bytes = entry.ToArray();
+            byte[] bytes = RuleEntry(rules[i].Name, rules[i].Value);
             if (stream.Length + bytes.Length > MaxDatagram && stream.Length > 7)
             {
                 packets.Add(stream.ToArray());
                 stream = new MemoryStream(MaxDatagram);
                 WriteHeader(stream, S2A_RULES);
-                WriteUInt16LittleEndian(stream, (ushort)rules.Length);
+                WriteUInt16LittleEndian(stream, (ushort)count);
             }
 
             stream.Write(bytes);
@@ -178,6 +190,30 @@ internal static class ServerQuery
 
         packets.Add(stream.ToArray());
         return packets;
+    }
+
+    /// <summary>'A' and the challenge to echo: what a query gets when it has none yet.</summary>
+    public static byte[] ChallengeReply(uint challenge)
+    {
+        byte[] reply = new byte[9];
+        reply[0] = reply[1] = reply[2] = reply[3] = 0xFF;
+        reply[4] = S2A_CHALLENGE;
+        BinaryPrimitives.WriteUInt32LittleEndian(reply.AsSpan(5), challenge);
+        return reply;
+    }
+
+    /// <summary>
+    /// One "name\0value\0" pair. A rule cannot be split across packets, so one longer than a
+    /// datagram has its parts cut to fit.
+    /// </summary>
+    private static byte[] RuleEntry(string name, string value)
+    {
+        // The packet header takes 7 bytes, the two terminators one each.
+        const int NameBytes = MaxDatagram / 2;
+        MemoryStream entry = new(64);
+        WriteString(entry, name, maxBytes: NameBytes);
+        WriteString(entry, value, maxBytes: MaxDatagram - 7 - NameBytes - 2);
+        return entry.ToArray();
     }
 
     private static void WriteHeader(MemoryStream stream, byte type)
@@ -189,12 +225,33 @@ internal static class ServerQuery
         stream.WriteByte(type);
     }
 
-    /// <summary>Writes a string as UTF-8 followed by NUL; an embedded NUL would truncate the field.</summary>
-    private static void WriteString(MemoryStream stream, string value, string fallback = "")
+    /// <summary>
+    /// Writes a string as UTF-8 followed by NUL; an embedded NUL would truncate the field, and
+    /// more than <paramref name="maxBytes"/> bytes are cut at a character boundary.
+    /// </summary>
+    private static void WriteString(MemoryStream stream, string value, string fallback = "", int maxBytes = int.MaxValue)
     {
         string text = string.IsNullOrEmpty(value) ? fallback : value.Replace('\0', ' ');
-        byte[] bytes = Encoding.UTF8.GetBytes(text + "\0");
+        byte[] bytes = Encoding.UTF8.GetBytes(text);
+        if (bytes.Length > maxBytes)
+        {
+            bytes = TruncateUtf8(bytes, maxBytes);
+        }
+
         stream.Write(bytes);
+        stream.WriteByte(0);
+    }
+
+    /// <summary>The first <paramref name="maxBytes"/> bytes, never splitting a UTF-8 sequence.</summary>
+    private static byte[] TruncateUtf8(byte[] bytes, int maxBytes)
+    {
+        int length = maxBytes;
+        while (length > 0 && (bytes[length] & 0xC0) == 0x80)
+        {
+            length--;
+        }
+
+        return bytes[..length];
     }
 
     private static void WriteByte(MemoryStream stream, int value)

@@ -1,0 +1,24 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- Offline checks of the core. A console program rather than a test framework, so that
+       nothing but the core's own dependencies has to be restored. Run it with
+       "dotnet run" in this directory, in the Release configuration. -->
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <LangVersion>latest</LangVersion>
+    <RootNamespace>TinySteamClient.Tests</RootNamespace>
+    <AssemblyName>TinySteamCore.Tests</AssemblyName>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="../Core/TinySteamClient.csproj" />
+  </ItemGroup>
+
+</Project>

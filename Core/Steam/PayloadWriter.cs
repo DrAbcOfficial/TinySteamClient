@@ -48,10 +48,14 @@ internal ref struct PayloadWriter
         _offset += capacity;
     }
 
-    /// <summary>The bytes up to the end of the struct, trailing alignment included.</summary>
+    /// <summary>
+    /// The bytes up to the end of the struct, trailing alignment included. A struct that ends
+    /// without padding (GSClientGroupStatus_t is two 8-byte IDs and two flags, 18 bytes) ends
+    /// where its last member does.
+    /// </summary>
     public ReadOnlySpan<byte> Finish()
     {
         Align4();
-        return _buffer[.._offset];
+        return _buffer[..Math.Min(_offset, _buffer.Length)];
     }
 }

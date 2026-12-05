@@ -21,8 +21,9 @@
    nor exported. The other spellings are for a core built as a library of its own.
 
    On 32-bit Windows the Native AOT compiler exports UnmanagedCallersOnly functions as __stdcall
-   (_Name@bytes); declaring them the same way here makes the wrapper link against exactly those. */
-#if defined(_WIN32) && defined(_M_IX86)
+   (_Name@bytes); declaring them the same way here makes the wrapper link against exactly those.
+   _M_IX86 is MSVC's spelling, __i386__ and _X86_ the ones of the other toolchains. */
+#if defined(_WIN32) && (defined(_M_IX86) || defined(__i386__) || defined(_X86_))
 #define TINYSTEAM_CONV __stdcall
 #else
 #define TINYSTEAM_CONV
@@ -45,7 +46,7 @@ extern "C" {
 #endif
 
 /* Bump whenever a function is added, removed or changes signature. */
-#define TINYSTEAM_ABI_VERSION 1
+#define TINYSTEAM_ABI_VERSION 2
 
 /* EAccountType values TinySteam_CreateLocalUser accepts. */
 #define TINYSTEAM_ACCOUNT_GAME_SERVER 3
@@ -53,6 +54,9 @@ extern "C" {
 
 /* Version of this ABI; a wrapper built against another value must refuse to run. */
 TINYSTEAM_API uint32_t TINYSTEAM_CONV TinySteam_AbiVersion(void);
+
+/* Appends a line to the core's log (TINYSTEAM_LOG); a no-op when logging is off. */
+TINYSTEAM_API void TINYSTEAM_CONV TinySteam_Log(const char* message);
 
 /* ------------------------------------------------------------------------------- ISteamClient */
 

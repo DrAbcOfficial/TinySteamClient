@@ -12,8 +12,9 @@ internal static class AppIdentity
 {
     private const string FileName = "steam_appid.txt";
 
+    private static readonly object s_lock = new();
     private static uint s_current;
-    private static bool s_resolved;
+    private static volatile bool s_resolved;
 
     public static uint Current
     {
@@ -24,7 +25,7 @@ internal static class AppIdentity
                 Resolve();
             }
 
-            return s_current;
+            return Volatile.Read(ref s_current);
         }
     }
 
@@ -33,9 +34,9 @@ internal static class AppIdentity
     {
         if (appId != 0)
         {
-            lock (typeof(AppIdentity))
+            lock (s_lock)
             {
-                s_current = appId;
+                Volatile.Write(ref s_current, appId);
                 s_resolved = true;
             }
         }
@@ -43,7 +44,7 @@ internal static class AppIdentity
 
     private static void Resolve()
     {
-        lock (typeof(AppIdentity))
+        lock (s_lock)
         {
             if (s_resolved)
             {
@@ -59,7 +60,7 @@ internal static class AppIdentity
                 Runtime.Log("AppID: none of " + FileName + ", SteamAppId or SteamGameId is set");
             }
 
-            s_current = appId;
+            Volatile.Write(ref s_current, appId);
             s_resolved = true;
         }
     }

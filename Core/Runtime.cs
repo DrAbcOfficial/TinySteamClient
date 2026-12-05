@@ -1,12 +1,12 @@
 using System.Globalization;
-using System.Runtime.CompilerServices;
-using System.Runtime.InteropServices;
+using System.Text;
+using TinySteamClient.Native;
 using TinySteamClient.Steam;
 
 namespace TinySteamClient;
 
-/// <summary>Process-wide state of the core: the game server session, the log file, module pinning.</summary>
-internal static unsafe class Runtime
+/// <summary>Process-wide state of the core: the game server session and the log file.</summary>
+internal static class Runtime
 {
     /// <summary>Set to a file path to append a trace of everything the core does.</summary>
     public const string LogEnv = "TINYSTEAM_LOG";
@@ -18,32 +18,27 @@ internal static unsafe class Runtime
     private const int AccountTypeGameServer = 3;
     private const int AccountTypeAnonGameServer = 4;
 
-    private const uint GET_MODULE_HANDLE_EX_FLAG_PIN = 0x1;
-    private const uint GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS = 0x4;
-    private const int RTLD_NOW = 2;
-    private const int RTLD_NODELETE = 0x1000;
+    /// <summary>Consecutive write failures after which the log file is given up on.</summary>
+    private const int LogFailuresBeforeGivingUp = 3;
 
     private static readonly object s_initLock = new();
     private static readonly object s_logLock = new();
     private static GameServerSession? s_gameServer;
+    private static CallbackQueue? s_lastCallbacks;
     private static volatile bool s_initialized;
+    private static volatile bool s_logConfigured;
     private static string? s_logPath;
-    private static bool s_logConfigured;
-#pragma warning disable CS0649 // only its address matters
-    private static byte s_anchor;
-#pragma warning restore CS0649
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct DlInfo
-    {
-        public nint FileName;
-        public nint BaseAddress;
-        public nint SymbolName;
-        public nint SymbolAddress;
-    }
+    private static StreamWriter? s_logWriter;
+    private static int s_logFailures;
 
     /// <summary>The game server session, while one exists.</summary>
     public static GameServerSession? GameServer => Volatile.Read(ref s_gameServer);
+
+    /// <summary>
+    /// The callback queue of the latest session, kept after the session is released: a
+    /// FreeLastCallback that arrives then still reaches the payload the shim was handed.
+    /// </summary>
+    public static CallbackQueue? LastCallbacks => Volatile.Read(ref s_lastCallbacks);
 
     /// <summary>
     /// Starts the game server session and reports its pipe. Returns the user handle, or 0 for an
@@ -63,6 +58,7 @@ internal static unsafe class Runtime
             }
 
             session = s_gameServer = new GameServerSession();
+            Volatile.Write(ref s_lastCallbacks, session.Callbacks);
         }
 
         Log("CreateLocalUser: game server session started");
@@ -113,105 +109,8 @@ internal static unsafe class Runtime
                 ConfigureLog();
             }
 
-            PinModule();
             s_initialized = true;
         }
-    }
-
-    /// <summary>
-    /// The SDK shim FreeLibrary()s / dlclose()s the steamclient module when the game server shuts
-    /// down, and loads it again on the next start. A .NET runtime cannot be unloaded, so this module
-    /// is pinned in the process instead: the handle stays valid and the next load returns the same
-    /// module. TINYSTEAM_NOPIN turns this off for hosts that never unload a library.
-    /// </summary>
-    private static void PinModule()
-    {
-        if (GetEnv("TINYSTEAM_NOPIN") != null)
-        {
-            return;
-        }
-
-        nint anchor = (nint)Unsafe.AsPointer(ref s_anchor);
-        try
-        {
-            if (OperatingSystem.IsWindows())
-            {
-                // The address alone identifies the module; no name lookup is involved.
-                if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, anchor, out _) == 0)
-                {
-                    throw new Exception("GetModuleHandleExW failed with error " + Marshal.GetLastWin32Error());
-                }
-
-                return;
-            }
-
-            // Re-opening our own file by path with RTLD_NODELETE pins it in the loader's namespace.
-            string? path = FindMappedPath(anchor);
-            if (path == null)
-            {
-                if (OperatingSystem.IsMacOS())
-                {
-                    if (dladdrLibc(anchor, out DlInfo info) != 0 && info.FileName != 0)
-                    {
-                        path = Marshal.PtrToStringUTF8(info.FileName);
-                    }
-                }
-                else if (dladdr(anchor, out DlInfo info) != 0 && info.FileName != 0)
-                {
-                    path = Marshal.PtrToStringUTF8(info.FileName);
-                }
-            }
-
-            if (path == null)
-            {
-                throw new Exception("could not determine the path of this module");
-            }
-
-            if (OperatingSystem.IsMacOS())
-            {
-                dlopenLibc(path, RTLD_NOW | RTLD_NODELETE);
-            }
-            else
-            {
-                dlopen(path, RTLD_NOW | RTLD_NODELETE);
-            }
-        }
-        catch (Exception e)
-        {
-            Log("module pinning failed: " + e.Message);
-        }
-    }
-
-    /// <summary>The real file backing the mapping that contains <paramref name="address"/> (/proc/self/maps).</summary>
-    private static string? FindMappedPath(nint address)
-    {
-        if (!File.Exists("/proc/self/maps"))
-        {
-            return null;
-        }
-
-        string prefix = unchecked((ulong)address).ToString("x", CultureInfo.InvariantCulture);
-        foreach (string line in File.ReadLines("/proc/self/maps"))
-        {
-            // "<start>-<end> <perms> <offset> <dev> <inode>   <path>"
-            int dash = line.IndexOf('-');
-            if (dash <= 0 || !line.AsSpan(0, dash).SequenceEqual(prefix))
-            {
-                continue;
-            }
-
-            int pathStart = line.IndexOf("   ", StringComparison.Ordinal);
-            if (pathStart < 0)
-            {
-                continue;
-            }
-
-            string path = line.Substring(pathStart + 3).TrimEnd();
-            const string deletedSuffix = " (deleted)";
-            return path.EndsWith(deletedSuffix, StringComparison.Ordinal) ? path[..^deletedSuffix.Length] : path;
-        }
-
-        return null;
     }
 
     public static string? GetEnv(string name) => Environment.GetEnvironmentVariable(name);
@@ -224,7 +123,10 @@ internal static unsafe class Runtime
         return int.TryParse(GetEnv(name), NumberStyles.Integer, CultureInfo.InvariantCulture, out int value) ? value : fallback;
     }
 
-    /// <summary>Appends a line to the file named by TINYSTEAM_LOG; a no-op when the variable is unset.</summary>
+    /// <summary>
+    /// Appends a line to the file named by TINYSTEAM_LOG; a no-op when the variable is unset. The
+    /// file stays open for the life of the process, and two servers may share one.
+    /// </summary>
     public static void Log(string message)
     {
         if (!s_logConfigured)
@@ -241,52 +143,110 @@ internal static unsafe class Runtime
         string line = string.Concat(
             DateTimeOffset.UtcNow.ToString("HH:mm:ss.fff", CultureInfo.InvariantCulture),
             " tid=", Environment.CurrentManagedThreadId.ToString(CultureInfo.InvariantCulture),
-            " ", message, "\n");
+            " ", OneLine(message), "\n");
 
         lock (s_logLock)
         {
+            if (s_logPath == null)
+            {
+                return;
+            }
+
             try
             {
-                File.AppendAllText(path, line);
+                s_logWriter ??= OpenWriter(s_logPath);
+                s_logWriter.Write(line);
+                s_logFailures = 0;
             }
             catch (Exception e)
             {
-                s_logPath = null;
-                ReportConsole("TinySteamClient: disabling log file: " + e.Message);
+                // A line that cannot be written is not worth an exception per line afterwards:
+                // reopen on the next one, and give up after a few failures in a row.
+                CloseWriter();
+                if (++s_logFailures >= LogFailuresBeforeGivingUp)
+                {
+                    s_logPath = null;
+                    ReportConsole("TinySteamClient: disabling log file: " + e.Message);
+                }
             }
         }
     }
 
     private static void ConfigureLog()
     {
-        string? path = GetEnv(LogEnv);
-        if (path == null || string.IsNullOrWhiteSpace(path))
+        lock (s_logLock)
         {
-            s_logPath = null;
-        }
-        else
-        {
-            try
+            if (s_logConfigured)
             {
-                string? directory = Path.GetDirectoryName(Path.GetFullPath(path));
-                if (!string.IsNullOrEmpty(directory))
-                {
-                    Directory.CreateDirectory(directory);
-                }
-
-                File.AppendAllText(path, string.Concat(
-                    "==== ", DateTime.UtcNow.ToString("o", CultureInfo.InvariantCulture), " pid=",
-                    Environment.ProcessId.ToString(CultureInfo.InvariantCulture), " ====\n"));
-                s_logPath = path;
+                return;
             }
-            catch (Exception e)
+
+            string? path = GetEnv(LogEnv);
+            if (path == null || string.IsNullOrWhiteSpace(path))
             {
                 s_logPath = null;
-                ReportConsole("TinySteamClient: cannot open log file: " + e.Message);
             }
+            else
+            {
+                try
+                {
+                    string full = Path.GetFullPath(path);
+                    string? directory = Path.GetDirectoryName(full);
+                    if (!string.IsNullOrEmpty(directory))
+                    {
+                        Directory.CreateDirectory(directory);
+                    }
+
+                    s_logWriter = OpenWriter(full);
+                    s_logPath = full;
+                    s_logWriter.Write(string.Concat(
+                        "==== ", DateTime.UtcNow.ToString("o", CultureInfo.InvariantCulture), " pid=",
+                        Environment.ProcessId.ToString(CultureInfo.InvariantCulture), " ====\n"));
+                }
+                catch (Exception e)
+                {
+                    CloseWriter();
+                    s_logPath = null;
+                    ReportConsole("TinySteamClient: cannot open log file: " + e.Message);
+                }
+            }
+
+            s_logConfigured = true;
+        }
+    }
+
+    private static StreamWriter OpenWriter(string path)
+    {
+        return new StreamWriter(
+            new FileStream(path, FileMode.Append, FileAccess.Write, FileShare.ReadWrite),
+            new UTF8Encoding(encoderShouldEmitUTF8Identifier: false))
+        {
+            AutoFlush = true,
+        };
+    }
+
+    private static void CloseWriter()
+    {
+        try
+        {
+            s_logWriter?.Dispose();
+        }
+        catch (Exception)
+        {
         }
 
-        s_logConfigured = true;
+        s_logWriter = null;
+    }
+
+    /// <summary>
+    /// One line per entry: what the engine and Steam hand over may contain line breaks, which
+    /// would let them forge entries of their own.
+    /// </summary>
+    private static string OneLine(string message)
+    {
+        return message.Contains('\n') || message.Contains('\r')
+            ? message.Replace("\r", "\\r").Replace("\n", "\\n")
+            : message;
     }
 
     private static void ReportConsole(string message)
@@ -300,20 +260,4 @@ internal static unsafe class Runtime
         {
         }
     }
-
-    [DllImport("kernel32.dll", ExactSpelling = true, SetLastError = true)]
-    private static extern int GetModuleHandleExW(uint dwFlags, nint lpModuleName, out nint phModule);
-
-    // macOS has no libc.so.6: its libc is libSystem and dlopen / dladdr come from there directly.
-    [DllImport("libc", EntryPoint = "dlopen")]
-    private static extern nint dlopenLibc(string filename, int flags);
-
-    [DllImport("libc", EntryPoint = "dladdr")]
-    private static extern int dladdrLibc(nint address, out DlInfo info);
-
-    [DllImport("libc.so.6")]
-    private static extern nint dlopen(string filename, int flags);
-
-    [DllImport("libc.so.6")]
-    private static extern int dladdr(nint address, out DlInfo info);
 }

@@ -41,8 +41,14 @@
   </ItemGroup>
 
   <ItemGroup>
-    <!-- The newest SteamKit2 on nuget.org. 4.0.0 is still in beta there, hence the pre-release version. -->
-    <PackageReference Include="SteamKit2" Version="4.0.0-beta.2" />
+    <!-- The newest SteamKit2 on nuget.org. 4.0.0 is still in beta there, hence the pre-release version.
+         The versions are in Directory.Packages.props, which also pins what SteamKit2 brings along. -->
+    <PackageReference Include="SteamKit2" />
+  </ItemGroup>
+
+  <!-- Core.Tests reaches the internals it checks. -->
+  <ItemGroup>
+    <InternalsVisibleTo Include="TinySteamCore.Tests" />
   </ItemGroup>
 
 </Project>
