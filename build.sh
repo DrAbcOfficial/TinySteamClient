@@ -1,11 +1,12 @@
 #!/bin/sh
 # Builds TinySteamClient end to end on Linux and collects the result in dist/linux-x64:
-#   1. the .NET core libTinySteamCore.so with its C ABI (Native AOT)
-#   2. the C++ wrapper steamclient.so, through CMake
-#   3. dist/linux-x64 = both files side by side, ready to drop next to the server executable
+#   1. the C++ wrapper in native/, compiled to an object file by CMake
+#   2. the .NET core: Core/TinySteamClient.csproj published with dotnet, whose link puts the
+#      wrapper's object file and the runtime into the one steamclient.so (Native AOT)
+#   3. dist/linux-x64 = that file, ready to drop next to the server executable
 #
-# CMake drives both builds: its tinysteam_core target publishes Core/TinySteamClient.csproj with
-# dotnet, then tinysteam_client builds the wrapper against it.
+# CMake drives both: its tinysteam_client target compiles the wrapper, then tinysteam_core publishes
+# the core and hands dotnet the wrapper's object file.
 #
 #   build.sh [clean] [extra CMake arguments...]
 #   build.sh clean       delete every intermediate first, then build

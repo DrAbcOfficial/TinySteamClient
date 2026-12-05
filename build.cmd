@@ -1,10 +1,11 @@
 @echo off
 rem Builds TinySteamClient end to end and collects the result in dist\win-x64:
-rem   1. the .NET core: TinySteamCore.dll with its C ABI, plus the TinySteamCore.lib the wrapper links
-rem   2. the C++ wrapper steamclient64.dll, through CMake
-rem   3. dist\win-x64 = both files side by side, ready to drop next to the server executable
-rem CMake drives both builds: its tinysteam_core target publishes Core\TinySteamClient.csproj with
-rem dotnet, then tinysteam_client builds the wrapper against it.
+rem   1. the C++ wrapper in native\, compiled to an object file by CMake
+rem   2. the .NET core: Core\TinySteamClient.csproj published with dotnet, whose link puts the
+rem      wrapper's object file and the runtime into the one steamclient64.dll
+rem   3. dist\win-x64 = that file, ready to drop next to the server executable
+rem CMake drives both: its tinysteam_client target compiles the wrapper, then tinysteam_core publishes
+rem the core and hands dotnet the wrapper's object file.
 rem
 rem   build.cmd           build
 rem   build.cmd clean     delete every intermediate first, then build

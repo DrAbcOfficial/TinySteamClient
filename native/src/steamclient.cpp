@@ -383,33 +383,30 @@ TINYSTEAM_EXPORT int Steam_GetAPICallResult(HSteamPipe, SteamAPICall_t, void*, i
 // Per-thread allocator housekeeping in Valve's client; nothing to do here.
 TINYSTEAM_EXPORT void Steam_ReleaseThreadLocalMemory() {}
 
-#if defined(_WIN32)
-
-BOOL APIENTRY DllMain(HMODULE, DWORD reason, LPVOID)
-{
-    if (reason == DLL_PROCESS_ATTACH)
-    {
-        // The SDK shim FreeLibrary()s steamclient when the game server shuts down and loads it again
-        // on the next start. The .NET runtime inside TinySteamCore cannot be unloaded, so this module
-        // - and with it the core it imports - stays mapped for the life of the process instead; the
-        // next LoadLibrary simply returns the same module.
-        HMODULE self = nullptr;
-        GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
-            reinterpret_cast<LPCWSTR>(&DllMain), &self);
-    }
-    return TRUE;
-}
-
-#else
-
 namespace
 {
-// Same reasoning as DllMain above: dlclose() from the shim must not unmap the runtime.
-__attribute__((constructor)) void PinModule()
+// The SDK shim FreeLibrary()s / dlclose()s steamclient when the game server shuts down and loads it
+// again on the next start. The .NET runtime cannot be unloaded, so this module stays mapped for the
+// life of the process instead; the next load simply returns the same module. Done from a load-time
+// initializer rather than DllMain: the .NET SDK's link step, which puts the wrapper and the runtime
+// into one library, brings the DllMain of its own on Windows.
+struct ModulePin
 {
-    Dl_info info = {};
-    if (dladdr(reinterpret_cast<void*>(&PinModule), &info) != 0 && info.dli_fname != nullptr)
-        dlopen(info.dli_fname, RTLD_NOW | RTLD_NODELETE);
-}
-}
+    ModulePin()
+    {
+#if defined(_WIN32)
+        // The address alone identifies the module; no name lookup is involved.
+        HMODULE self = nullptr;
+        GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+            reinterpret_cast<LPCWSTR>(this), &self);
+#else
+        // Re-opening our own file by path with RTLD_NODELETE pins it in the loader's namespace.
+        Dl_info info = {};
+        if (dladdr(reinterpret_cast<void*>(this), &info) != 0 && info.dli_fname != nullptr)
+            dlopen(info.dli_fname, RTLD_NOW | RTLD_NODELETE);
 #endif
+    }
+};
+
+const ModulePin g_modulePin;
+}
