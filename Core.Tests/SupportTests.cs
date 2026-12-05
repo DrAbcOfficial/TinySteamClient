@@ -78,5 +78,19 @@ internal static unsafe class SupportTests
         Check.True(ReferenceEquals(tcp1, ServerMemory.Pick([socket, tcp1])), "a websocket endpoint is never picked");
         ServerMemory.MarkGood(tcp1);
         Check.True(ReferenceEquals(tcp1, ServerMemory.Pick([tcp1, tcp2, tcp3])), "a good endpoint is picked again");
+
+        // A backend that is shutting down refuses work instead of throwing: the engine hands work
+        // over at any moment, including while the session is being released, and the caller has to
+        // be able to undo what it did. Built but never started, so nothing reaches the network.
+        SessionTests.WithSession(session =>
+        {
+            SteamBackend backend = new(session, 480);
+            Check.True(backend.RequestGroupStatus(1, 2), "work is queued while the backend is open");
+            backend.Shutdown();
+            Check.False(backend.RequestGroupStatus(1, 2), "and refused once it is shutting down");
+            Check.False(backend.SubmitRawTicket(1, [1, 2, 3], 480), "a ticket too");
+            backend.Shutdown();
+            Check.False(backend.RequestGroupStatus(1, 2), "a second Shutdown changes nothing");
+        });
     }
 }
