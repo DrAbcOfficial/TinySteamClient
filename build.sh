@@ -4,6 +4,9 @@
 #   2. the C++ wrapper steamclient.so, through CMake
 #   3. dist/linux-x64 = both files side by side, ready to drop next to the server executable
 #
+# CMake drives both builds: its tinysteam_core target publishes Core/TinySteamClient.csproj with
+# dotnet, then tinysteam_client builds the wrapper against it.
+#
 #   build.sh [clean] [extra CMake arguments...]
 #   build.sh clean       delete every intermediate first, then build
 #
@@ -12,24 +15,18 @@
 # not in PATH, e.g. DOTNET=$HOME/.dotnet/dotnet.
 set -eu
 cd "$(dirname "$0")"
-DOTNET="${DOTNET:-dotnet}"
-
 case "${1:-}" in
-  clean) rm -rf bin obj build dist ;;
+  clean) rm -rf Core/bin Core/obj build dist ;;
 esac
 case "${1:-}" in clean) shift ;; esac
 
-echo "[1/2] .NET core"
-"$DOTNET" publish TinySteamClient.csproj -c Release -r linux-x64 -o build/core-linux --nologo -v q
-# NativeAOT names the library after the assembly, without the usual lib prefix.
-if [ -f build/core-linux/TinySteamCore.so ]; then
-  mv build/core-linux/TinySteamCore.so build/core-linux/libTinySteamCore.so
-fi
-rm -f build/core-linux/TinySteamCore.so.dbg
+echo "[1/3] Configure"
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release "$@"
 
-echo "[2/2] C++ wrapper"
-cmake -S native -B build/native -DCMAKE_BUILD_TYPE=Release "-DTINYSTEAM_CORE_DIR=$PWD/build/core-linux" "$@"
-cmake --build build/native --parallel
-cmake --install build/native --prefix dist/linux-x64
+echo "[2/3] Build"
+cmake --build build --parallel
+
+echo "[3/3] Collect"
+cmake --install build --prefix dist/linux-x64
 
 ls -l dist/linux-x64
