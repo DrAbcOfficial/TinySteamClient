@@ -1,33 +1,22 @@
 # TinySteamClient
 
 A minimal `steamclient64.dll` / `steamclient.so` for GoldSrc dedicated servers, built on
-[SteamKit2](https://github.com/SteamRE/SteamKit). It replaces Valve's client without needing Steam installed
-or `tier0_s64.dll` / `vstdlib_s64.dll`.
+[SteamKit2](https://github.com/SteamRE/SteamKit).
 
 ## Build
 
-Needs the .NET 10 SDK, CMake and a C++ compiler (clang on Linux).
+Needs the .NET 10 SDK, CMake and a C++ compiler.
 
 ```
 build.cmd          ; Windows → dist\win-x64\steamclient64.dll
 ./build.sh         ; Linux   → dist/linux-x64/steamclient.so
 ```
 
-`build.cmd clean` / `./build.sh clean` deletes all intermediates first. If `dotnet` is not in `PATH`, set
-`DOTNET` to its full path.
-
-The build produces one file. Put it next to the server executable, beside `steam_api64.dll` /
-`libsteam_api.so`; nothing else is needed.
 
 ## Limitations
 
 - **Dedicated servers only.** A client-style init (`SteamAPI_Init`) in the same process makes the shim load
   Valve's own `steamclient64.dll` from the Steam installation, which shadows this module by name.
-- If this module fails to load, the shim silently falls back to the `steamclient64.dll` in the Steam
-  installation (without Steam installed it reports `Could not determine Steam client install directory.`).
-  If tier0/vstdlib suddenly become required again, Valve's module is the one that got loaded.
-- The module stays loaded for the life of the process (.NET runtimes cannot be unloaded); a shutdown and a
-  fresh init on map change are expected and work: the same module starts another session.
 - No player-side interfaces (`ISteamUser`, `ISteamFriends`, …): they return nothing.
 - No call results: `GetAPICallResult` always reports failure, and `GetServerReputation`,
   `AssociateWithClan` and `ComputeNewPlayerCompatibility` return invalid handles.
