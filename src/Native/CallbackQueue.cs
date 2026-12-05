@@ -1,0 +1,105 @@
+using System.Runtime.InteropServices;
+
+namespace TinySteamClient.Native;
+
+/// <summary>Callback ids as steam_api_internal.h declares them (k_iSteamUserCallbacks + n, k_iSteamGameServerCallbacks + n).</summary>
+internal enum CallbackId
+{
+    SteamServersConnected = 101,
+    SteamServerConnectFailure = 102,
+    SteamServersDisconnected = 103,
+    GSPolicyResponse = 115,
+    ValidateAuthTicketResponse = 143,
+    GSClientApprove = 201,
+    GSClientDeny = 202,
+    GSClientKick = 203,
+    GSClientGroupStatus = 208,
+}
+
+/// <summary>
+/// Hands callbacks to the SDK shim the way Valve's client does: Steam_BGetCallback hands out a
+/// pointer to a native copy of the payload, the shim dispatches it, and only then calls
+/// Steam_FreeLastCallback.
+/// </summary>
+internal sealed unsafe class CallbackQueue
+{
+    private readonly record struct Entry(int User, int Id, nint Payload, int Size);
+
+    private readonly Queue<Entry> queue = new();
+    private Entry last;
+    private int userHandle;
+
+    public CallbackQueue(int userHandle)
+    {
+        this.userHandle = userHandle;
+    }
+
+    /// <summary>Queues a copy of <paramref name="payload"/>, which may live on the caller's stack.</summary>
+    public void Post(CallbackId id, ReadOnlySpan<byte> payload)
+    {
+        nint memory = (nint)NativeMemory.AllocZeroed((nuint)Math.Max(payload.Length, 1));
+        payload.CopyTo(new Span<byte>((void*)memory, payload.Length));
+        lock (queue)
+        {
+            queue.Enqueue(new Entry(userHandle, (int)id, memory, payload.Length));
+        }
+    }
+
+    /// <summary>Queues a callback without a payload (SteamServersConnected_t).</summary>
+    public void PostEmpty(CallbackId id)
+    {
+        // The empty struct is still one byte wide.
+        nint memory = (nint)NativeMemory.AllocZeroed(1);
+        lock (queue)
+        {
+            queue.Enqueue(new Entry(userHandle, (int)id, memory, 1));
+        }
+    }
+
+    public bool TryGet(out int user, out int id, out nint payload, out int size)
+    {
+        lock (queue)
+        {
+            // The previous callback has to be released before the next one is fetched.
+            if (last.Payload != 0 || !queue.TryDequeue(out Entry entry))
+            {
+                user = 0;
+                id = 0;
+                payload = 0;
+                size = 0;
+                return false;
+            }
+
+            last = entry;
+            user = entry.User;
+            id = entry.Id;
+            payload = entry.Payload;
+            size = entry.Size;
+            return true;
+        }
+    }
+
+    public void Release()
+    {
+        lock (queue)
+        {
+            if (last.Payload != 0)
+            {
+                NativeMemory.Free((void*)last.Payload);
+                last = default;
+            }
+        }
+    }
+
+    /// <summary>Drops everything that was queued but never delivered, e.g. after a logoff.</summary>
+    public void Clear()
+    {
+        lock (queue)
+        {
+            while (queue.TryDequeue(out Entry entry))
+            {
+                NativeMemory.Free((void*)entry.Payload);
+            }
+        }
+    }
+}

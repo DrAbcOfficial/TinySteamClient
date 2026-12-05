@@ -1,0 +1,675 @@
+using System.Collections.Concurrent;
+using System.IO.Hashing;
+using System.Net;
+using System.Runtime.InteropServices;
+using SteamKit2;
+using SteamKit2.Discovery;
+using SteamKit2.Internal;
+
+namespace TinySteamClient.Steam;
+
+/// <summary>
+/// The Steam side of one game server: an anonymous logon to the Steam network through SteamKit,
+/// status heartbeats and ticket checks. Everything happens on a single pump thread; the engine
+/// only flips the wanted state and drops work into a queue.
+/// </summary>
+internal sealed class SteamBackend : ClientMsgHandler
+{
+    private enum Phase
+    {
+        Idle,
+        Connecting,
+        Connected,
+        LoggedOn,
+        LoggingOff,
+    }
+
+    private const int PumpIntervalMilliseconds = 20;
+    private const int ConnectBudgetMilliseconds = 30_000;
+    private const int LogOnBudgetMilliseconds = 30_000;
+    /// <summary>
+    /// How long a logoff may wait for Steam's acknowledgement. The engine closes the Steam session
+    /// on every map change, on its main thread, so this is kept short.
+    /// </summary>
+    private const int LogOffGraceMilliseconds = 300;
+    /// <summary>Attempts that fail quietly before the engine is told once; retries continue regardless.</summary>
+    private const int FailuresBeforeNotice = 3;
+    private const int DefaultHeartbeatSeconds = 240;
+
+    private static readonly int[] RetryDelaySeconds = [2, 5, 15, 30, 60, 120, 300];
+
+    /// <summary>What goes into the ticket field for a legacy connect blob: 0 blob, 1 length-prefixed token, 2 token.</summary>
+    private static readonly int s_ticketMode = Runtime.GetEnvInt("TINYSTEAM_TICKET_MODE", 0);
+    private static readonly uint s_ticketType = unchecked((uint)Runtime.GetEnvInt("TINYSTEAM_TICKET_TYPE", 0));
+
+    /// <summary>TINYSTEAM_TRACE_MSGS=1 logs every message Steam sends, for investigating protocol questions.</summary>
+    private static readonly bool s_traceMessages = Runtime.GetEnvInt("TINYSTEAM_TRACE_MSGS", 0) != 0;
+
+    private readonly GameServerSession owner;
+    private readonly uint appId;
+    private readonly SteamClient client;
+    private readonly SteamGameServer gameServer;
+    private readonly CmServerList serverList = CmServerList.Instance;
+    private readonly Action<string, string>? logListener;
+    private readonly BlockingCollection<Action> inbox = new();
+    private readonly object startLock = new();
+    private Thread? thread;
+    private volatile bool stopping;
+    private volatile bool wantLogOn;
+
+    // Pump-thread state.
+    private Phase phase;
+    private ServerRecord? currentServer;
+    private int failures;
+    private long phaseEnteredAt;
+    private long retryAt;
+    private bool logOnPending;
+
+    public SteamBackend(GameServerSession owner, uint appId)
+    {
+        this.owner = owner;
+        this.appId = appId;
+
+        // TCP only: no websocket upgrade and therefore no TLS stack to depend on. The CM list is
+        // ours (CmServerList): SteamKit must not query the Web API itself, that would block the
+        // pump thread for as long as the request takes.
+        SteamConfiguration configuration = SteamConfiguration.Create(b => b
+            .WithDirectoryFetch(false)
+            .WithProtocolTypes(ProtocolTypes.Tcp)
+            .WithConnectionTimeout(TimeSpan.FromSeconds(10))
+            .WithServerListProvider(CmServerList.Instance));
+
+        client = new SteamClient(configuration);
+        // A refresh that completes later installs its list through the inbox, on the pump thread.
+        serverList.Updated += OnServerListUpdated;
+        // The constructor registers SteamKit's own handlers (SteamUser, SteamGameServer, ...).
+        gameServer = client.GetRequiredHandler<SteamGameServer>();
+        client.AddHandler(this);
+
+        if (Runtime.LoggingEnabled)
+        {
+            // SteamKit's log is process-wide: the listener has to go again when this backend stops,
+            // or the next session logs every line twice.
+            DebugLog.Enabled = true;
+            logListener = (category, message) => Runtime.Log($"[steamkit:{category}] {message}");
+            DebugLog.AddListener(logListener);
+        }
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Called from the engine's threads
+    // ---------------------------------------------------------------------------------------
+
+    public void Start()
+    {
+        lock (startLock)
+        {
+            if (thread != null)
+            {
+                return;
+            }
+
+            stopping = false;
+            thread = new Thread(Run) { IsBackground = true, Name = "TinySteamClient pump" };
+            thread.Start();
+        }
+
+        // Off the pump thread: the logon does not wait for this.
+        CmServerList.Instance.StartRefresh();
+    }
+
+    private void OnServerListUpdated()
+    {
+        IReadOnlyCollection<ServerRecord> records = serverList.Current;
+        DateTime at = serverList.LastServerListRefresh;
+        try
+        {
+            inbox.Add(() => client.Servers.ReplaceList(records, writeProvider: false, at));
+        }
+        catch (Exception)
+        {
+            // The inbox is closed: this backend is shutting down.
+        }
+    }
+
+    public void SetWantLogOn(bool value)
+    {
+        wantLogOn = value;
+        if (value)
+        {
+            retryAt = 0;
+        }
+    }
+
+    public void SubmitTicket(LegacyTicket ticket) => inbox.Add(() => SendLegacyTicket(ticket));
+
+    /// <summary>Any ticket handed to BeginAuthSession: Steam expects it back verbatim with its CRC.</summary>
+    public void SubmitRawTicket(ulong steamId, byte[] ticket, uint app)
+    {
+        inbox.Add(() => SendAuthList(new CMsgAuthTicket
+        {
+            steamid = steamId,
+            gameid = app,
+            ticket_crc = Crc32.HashToUInt32(ticket),
+            ticket = ticket,
+        }, app));
+    }
+
+    public void RequestGroupStatus(ulong user, ulong group)
+    {
+        inbox.Add(() =>
+        {
+            ClientMsg<MsgGSGetUserGroupStatus> request = new()
+            {
+                Body = { SteamIdUser = new SteamID(user), SteamIdGroup = new SteamID(group) },
+            };
+            client.Send(request);
+        });
+    }
+
+    /// <summary>Logs off if needed, then stops the pump. Blocks the caller for at most a few seconds.</summary>
+    public void Shutdown()
+    {
+        wantLogOn = false;
+        Thread? worker = thread;
+        if (worker == null)
+        {
+            return;
+        }
+
+        stopping = true;
+        serverList.Updated -= OnServerListUpdated;
+        serverList.CancelRefresh();
+        inbox.CompleteAdding();
+        if (worker == Thread.CurrentThread)
+        {
+            return;
+        }
+
+        worker.Join(TimeSpan.FromSeconds(8));
+        if (worker.IsAlive)
+        {
+            client.Disconnect();
+            worker.Join(TimeSpan.FromSeconds(3));
+        }
+
+        lock (startLock)
+        {
+            thread = null;
+        }
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Pump thread
+    // ---------------------------------------------------------------------------------------
+
+    private void Run()
+    {
+        try
+        {
+            while (!stopping)
+            {
+                bool worked = Drain();
+                try
+                {
+                    CallbackMsg? callback = client.GetCallback();
+                    if (callback != null)
+                    {
+                        HandleCallback(callback);
+                        worked = true;
+                    }
+                }
+                catch (Exception e)
+                {
+                    Runtime.Log("Steam callback failed: " + e);
+                }
+
+                try
+                {
+                    Tick();
+                }
+                catch (Exception e)
+                {
+                    Runtime.Log("Steam tick failed: " + e);
+                }
+
+                if (!worked)
+                {
+                    Thread.Sleep(PumpIntervalMilliseconds);
+                }
+            }
+        }
+        catch (Exception e)
+        {
+            Runtime.Log("Steam pump crashed: " + e);
+        }
+        finally
+        {
+            if (phase == Phase.LoggedOn || phase == Phase.LoggingOff)
+            {
+                // Give the logoff a moment to be acknowledged, as the real client does. When the
+                // engine already asked for a logoff, the request is out and only the reply is pending.
+                if (phase == Phase.LoggedOn)
+                {
+                    gameServer.LogOff();
+                }
+
+                long deadline = Environment.TickCount64 + LogOffGraceMilliseconds;
+                while (phase != Phase.Idle && Environment.TickCount64 < deadline)
+                {
+                    Thread.Sleep(20);
+                    Drain();
+                    CallbackMsg? callback;
+                    while ((callback = client.GetCallback()) != null)
+                    {
+                        HandleCallback(callback);
+                    }
+                }
+            }
+
+            client.Disconnect();
+            if (logListener != null)
+            {
+                DebugLog.RemoveListener(logListener);
+            }
+
+            Runtime.Log("Steam pump stopped");
+        }
+    }
+
+    private bool Drain()
+    {
+        bool worked = false;
+        while (inbox.TryTake(out Action? action))
+        {
+            try
+            {
+                action();
+                worked = true;
+            }
+            catch (Exception e)
+            {
+                Runtime.Log("Steam queued work failed: " + e);
+            }
+        }
+
+        return worked;
+    }
+
+    private void Tick()
+    {
+        long now = Environment.TickCount64;
+
+        if (!wantLogOn)
+        {
+            switch (phase)
+            {
+                case Phase.LoggedOn:
+                    BeginLogOff();
+                    break;
+                case Phase.LoggingOff when now - phaseEnteredAt > LogOffGraceMilliseconds:
+                case Phase.Connecting or Phase.Connected:
+                    client.Disconnect();
+                    break;
+            }
+
+            return;
+        }
+
+        switch (phase)
+        {
+            case Phase.Idle when now >= retryAt:
+                currentServer = PickServer();
+                Runtime.Log($"Steam: connecting{(currentServer != null ? " to " + ServerMemory.Describe(currentServer) : "")}");
+                client.Connect(currentServer);
+                phase = Phase.Connecting;
+                phaseEnteredAt = now;
+                break;
+
+            case Phase.Connecting when now - phaseEnteredAt > ConnectBudgetMilliseconds:
+                ReportFailure(EResult.Timeout);
+                client.Disconnect();
+                break;
+
+            case Phase.Connected when !logOnPending && now >= retryAt:
+                BeginLogOn();
+                break;
+
+            case Phase.Connected when logOnPending && now - phaseEnteredAt > LogOnBudgetMilliseconds:
+                ReportFailure(EResult.Timeout);
+                client.Disconnect();
+                break;
+
+            case Phase.LoggedOn:
+                if (owner.TakeStatusSendRequest())
+                {
+                    SendStatus();
+                }
+
+                break;
+        }
+    }
+
+    private void BeginLogOn()
+    {
+        Runtime.Log($"Steam: logging on anonymously for app {appId}");
+        logOnPending = true;
+        phaseEnteredAt = Environment.TickCount64;
+        gameServer.LogOnAnonymous(appId);
+    }
+
+    private void BeginLogOff()
+    {
+        logOnPending = false;
+        phase = Phase.LoggingOff;
+        phaseEnteredAt = Environment.TickCount64;
+        owner.OnLoggedOff(EResult.OK);
+        gameServer.LogOff();
+    }
+
+    /// <summary>The next CM to try: one that has not failed recently, if the list offers any.</summary>
+    private ServerRecord? PickServer()
+    {
+        try
+        {
+            // In memory already, see CmServerList: this never waits on the network.
+            return ServerMemory.Pick(client.Servers.GetAllEndPoints());
+        }
+        catch (Exception e)
+        {
+            Runtime.Log("Steam: could not choose a CM, leaving it to SteamKit: " + e.Message);
+            return null;
+        }
+    }
+
+    /// <param name="refused">Steam answered the logon with an error, so the server itself is fine.</param>
+    private void ReportFailure(EResult result, bool refused = false)
+    {
+        failures++;
+        if (currentServer != null && !refused)
+        {
+            ServerMemory.MarkBad(currentServer);
+        }
+
+        // The first attempts fail quietly; once it is clear this takes a while the engine is told
+        // once, with m_bStillRetrying set because the attempts go on in the background.
+        bool notified = failures == FailuresBeforeNotice;
+        if (notified)
+        {
+            owner.OnLogOnAttemptFailed(result);
+        }
+
+        retryAt = Environment.TickCount64 + RetryDelaySeconds[Math.Min(failures, RetryDelaySeconds.Length - 1)] * 1000L;
+        Runtime.Log($"Steam: attempt {failures} failed with {result}{(notified ? " (engine notified)" : "")}");
+    }
+
+    private void HandleCallback(CallbackMsg callback)
+    {
+        long now = Environment.TickCount64;
+        switch (callback)
+        {
+            case SteamClient.ConnectedCallback:
+                Runtime.Log("Steam: connected to a CM");
+                phase = Phase.Connected;
+                phaseEnteredAt = now;
+                retryAt = 0;
+                if (wantLogOn)
+                {
+                    BeginLogOn();
+                }
+
+                break;
+
+            case SteamClient.DisconnectedCallback disconnected:
+                bool wasLoggedOn = phase == Phase.LoggedOn || phase == Phase.LoggingOff;
+                logOnPending = false;
+                phase = Phase.Idle;
+                if (!disconnected.UserInitiated || wasLoggedOn)
+                {
+                    Runtime.Log($"Steam: disconnected (initiated by us: {disconnected.UserInitiated})");
+                }
+
+                if (!disconnected.UserInitiated && currentServer != null)
+                {
+                    ServerMemory.MarkBad(currentServer);
+                }
+
+                if (wantLogOn && !wasLoggedOn && !disconnected.UserInitiated)
+                {
+                    ReportFailure(EResult.NoConnection);
+                }
+                else if (wasLoggedOn)
+                {
+                    owner.OnLoggedOff(EResult.NoConnection);
+                    if (wantLogOn)
+                    {
+                        failures++;
+                        retryAt = now + RetryDelaySeconds[Math.Min(failures, RetryDelaySeconds.Length - 1)] * 1000L;
+                    }
+                }
+
+                break;
+
+            case SteamUser.LoggedOnCallback logOn:
+                logOnPending = false;
+                if (logOn.Result == EResult.OK)
+                {
+                    if (currentServer != null)
+                    {
+                        ServerMemory.MarkGood(currentServer);
+                    }
+
+                    failures = 0;
+                    phase = Phase.LoggedOn;
+                    phaseEnteredAt = now;
+                    Runtime.Log($"Steam: logged on, game server SteamID {logOn.ClientSteamID} public IP {logOn.PublicIP}");
+                    owner.OnLogOnSucceeded(logOn.ClientSteamID?.ConvertToUInt64() ?? 0, ToUInt32(logOn.PublicIP), logOn.OutOfGameSecsPerHeartbeat, logOn.IPCountryCode ?? string.Empty);
+                    // Through the regular path, which also schedules the next heartbeat.
+                    owner.ForceMasterServerHeartbeat();
+                }
+                else
+                {
+                    Runtime.Log($"Steam: logon refused: {logOn.Result} (extended {logOn.ExtendedResult})");
+                    ReportFailure(logOn.Result, refused: true);
+                    phase = Phase.Connected;
+                    phaseEnteredAt = now;
+                    client.Disconnect();
+                }
+
+                break;
+
+            case SteamUser.LoggedOffCallback loggedOff:
+                logOnPending = false;
+                phase = Phase.Connected;
+                phaseEnteredAt = now;
+                Runtime.Log($"Steam: logged off by Steam: {loggedOff.Result}");
+                owner.OnLoggedOff(loggedOff.Result);
+                if (wantLogOn)
+                {
+                    ReportFailure(loggedOff.Result);
+                }
+
+                client.Disconnect();
+                break;
+
+            case SteamGameServer.StatusReplyCallback policy:
+                owner.OnPolicyResponse(policy.IsSecure);
+                break;
+
+            case SteamGameServer.TicketAuthCallback ticket:
+                // The answer to BeginAuthSession: reported through ValidateAuthTicketResponse_t only.
+                Runtime.Log($"Steam: ticket auth complete for {ticket.SteamID}: {ticket.AuthSessionResponse} (state {ticket.State})");
+                owner.OnTicketVerdict(ticket.SteamID.ConvertToUInt64(), (int)ticket.AuthSessionResponse);
+                break;
+        }
+    }
+
+    /// <summary>
+    /// The host-order IPv4 value as an address. The status message carries it as the four bytes in
+    /// network order, and SteamKit converts an IPAddress it is handed exactly that way.
+    /// </summary>
+    private static IPAddress? ToIPAddress(uint hostOrder)
+    {
+        return hostOrder == 0 ? null : new IPAddress(new byte[] { (byte)(hostOrder >> 24), (byte)(hostOrder >> 16), (byte)(hostOrder >> 8), (byte)hostOrder });
+    }
+
+    private static uint ToUInt32(IPAddress? address)
+    {
+        if (address == null || address.AddressFamily != System.Net.Sockets.AddressFamily.InterNetwork)
+        {
+            return 0;
+        }
+
+        byte[] b = address.GetAddressBytes();
+        return (uint)(b[0] << 24 | b[1] << 16 | b[2] << 8 | b[3]);
+    }
+
+    private void SendStatus()
+    {
+        ServerStatus status = owner.CaptureStatus();
+        EServerFlags flags = status.AdvertiseActive ? EServerFlags.Active : EServerFlags.Private;
+        if (status.SecureRequested)
+        {
+            flags |= EServerFlags.Secure;
+        }
+
+        if (status.Dedicated)
+        {
+            flags |= EServerFlags.Dedicated;
+        }
+
+        if (OperatingSystem.IsLinux())
+        {
+            flags |= EServerFlags.Linux;
+        }
+
+        if (status.Passworded)
+        {
+            flags |= EServerFlags.Passworded;
+        }
+
+        gameServer.SendStatus(new SteamGameServer.StatusDetails
+        {
+            AppID = status.AppId,
+            ServerFlags = flags,
+            GameDirectory = status.GameDirectory,
+            Address = ToIPAddress(status.Address),
+            Port = status.GamePort,
+            QueryPort = status.QueryPort,
+            Version = status.Version,
+        });
+        Runtime.Log($"Steam: status heartbeat sent (flags {flags})");
+    }
+
+    private void SendLegacyTicket(LegacyTicket ticket)
+    {
+        byte[] payload;
+        switch (s_ticketMode)
+        {
+            case 1:
+                payload = [20, 0, 0, 0, .. ticket.Token];
+                break;
+            case 2:
+                payload = ticket.Token;
+                break;
+            default:
+                payload = ticket.Blob;
+                break;
+        }
+
+        SendAuthList(new CMsgAuthTicket
+        {
+            steamid = ticket.SteamID,
+            gameid = appId,
+            ticket_crc = Crc32.HashToUInt32(payload),
+            ticket = payload,
+            ticket_type = s_ticketType,
+        }, appId);
+        Runtime.Log($"Steam: legacy ticket for {ticket.SteamID} submitted (mode {s_ticketMode}, {payload.Length} bytes)");
+    }
+
+    /// <summary>The message a game server sends to have Steam judge tickets it was handed.</summary>
+    private void SendAuthList(CMsgAuthTicket ticket, uint app)
+    {
+        if (phase != Phase.LoggedOn)
+        {
+            Runtime.Log("Steam: ticket dropped, not logged on");
+            return;
+        }
+
+        ClientMsgProtobuf<CMsgClientAuthList> auth = new(EMsg.ClientAuthList, SteamKitProtobuf.Model);
+        auth.Body.tickets.Add(ticket);
+        auth.Body.app_ids.Add(app);
+        auth.SourceJobID = client.GetNextJobID();
+        client.Send(auth);
+        Runtime.Log($"Steam: -> ClientAuthList: ticket {ticket.ticket.Length} bytes, type {ticket.ticket_type}, crc {ticket.ticket_crc:X8}, game {ticket.gameid}, app_ids [{string.Join(", ", auth.Body.app_ids)}]");
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Steam messages without a SteamKit handler
+    // ---------------------------------------------------------------------------------------
+
+    public override void HandleMsg(IPacketMsg packetMsg)
+    {
+        if (s_traceMessages)
+        {
+            Runtime.Log($"Steam: <- {packetMsg.MsgType} ({(uint)packetMsg.MsgType}){(packetMsg.IsProto ? " proto" : "")}");
+        }
+
+        switch (packetMsg.MsgType)
+        {
+            case EMsg.ClientAuthListAck:
+            {
+                // Steam's receipt of the tickets: the CRCs it now holds for this connection.
+                CMsgClientAuthListAck ack = new ClientMsgProtobuf<CMsgClientAuthListAck>(packetMsg, SteamKitProtobuf.Model).Body;
+                Runtime.Log($"Steam: ClientAuthListAck holds {ack.ticket_crc.Count} ticket(s): [{string.Join(", ", ack.ticket_crc.Select(crc => crc.ToString("X8")))}]");
+                break;
+            }
+
+            case EMsg.GSApprove:
+            {
+                CMsgGSApprove body = new ClientMsgProtobuf<CMsgGSApprove>(packetMsg, SteamKitProtobuf.Model).Body;
+                Runtime.Log($"Steam: GSApprove {body.steam_id} (owner {body.owner_steam_id})");
+                owner.OnClientApproved(body.steam_id, body.owner_steam_id);
+                break;
+            }
+
+            case EMsg.GSDeny:
+            {
+                CMsgGSDeny body = new ClientMsgProtobuf<CMsgGSDeny>(packetMsg, SteamKitProtobuf.Model).Body;
+                Runtime.Log($"Steam: GSDeny {body.steam_id} reason {body.edeny_reason} '{body.deny_string}'");
+                owner.OnClientDenied(body.steam_id, body.edeny_reason, body.deny_string);
+                break;
+            }
+
+            case EMsg.GSKick:
+            {
+                CMsgGSKick body = new ClientMsgProtobuf<CMsgGSKick>(packetMsg, SteamKitProtobuf.Model).Body;
+                Runtime.Log($"Steam: GSKick {body.steam_id} reason {body.edeny_reason}");
+                owner.OnClientKicked(body.steam_id, body.edeny_reason);
+                break;
+            }
+
+            case EMsg.GSDisconnectNotice:
+            {
+                CMsgGSDisconnectNotice body = new ClientMsgProtobuf<CMsgGSDisconnectNotice>(packetMsg, SteamKitProtobuf.Model).Body;
+                Runtime.Log($"Steam: user {body.steam_id} lost its Steam connection");
+                break;
+            }
+
+            case EMsg.GameServerOutOfDate:
+            {
+                CMsgGameServerOutOfDate body = new ClientMsgProtobuf<CMsgGameServerOutOfDate>(packetMsg, SteamKitProtobuf.Model).Body;
+                owner.OnRestartRequested(body.message);
+                break;
+            }
+
+            case EMsg.GSGetUserGroupStatusResponse:
+            {
+                MsgGSGetUserGroupStatusResponse body = new ClientMsg<MsgGSGetUserGroupStatusResponse>(packetMsg).Body;
+                owner.OnGroupStatus(body.SteamIdUser.ConvertToUInt64(), body.SteamIdGroup.ConvertToUInt64(), body.ClanRelationship == EClanRelationship.Member, body.ClanRank is EClanRank.Owner or EClanRank.Officer);
+                break;
+            }
+        }
+    }
+}
