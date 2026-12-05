@@ -24,24 +24,34 @@ if(NOT TINYSTEAM_DOTNET)
   message(FATAL_ERROR "dotnet was not found in PATH; set DOTNET to the .NET SDK's dotnet executable.")
 endif()
 
+# The architecture the wrapper is compiled for. The Visual Studio generator reports the processor of
+# the host in CMAKE_SYSTEM_PROCESSOR, so "-A ARM64" on an x64 runner would look like an x64 build;
+# the platform the generator was asked to build for is what counts there.
+set(TINYSTEAM_TARGET_ARCH "${CMAKE_SYSTEM_PROCESSOR}")
+if(APPLE AND CMAKE_OSX_ARCHITECTURES)
+  list(GET CMAKE_OSX_ARCHITECTURES 0 TINYSTEAM_TARGET_ARCH)
+elseif(WIN32 AND CMAKE_VS_PLATFORM_NAME)
+  set(TINYSTEAM_TARGET_ARCH "${CMAKE_VS_PLATFORM_NAME}")
+endif()
+
 # The RID the publish targets: TINYSTEAM_RID, otherwise the platform and architecture CMake sees.
 if(NOT TINYSTEAM_RID)
   if(WIN32)
     if(CMAKE_SIZEOF_VOID_P EQUAL 4)
       set(TINYSTEAM_RID win-x86)
-    elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(ARM64|arm64|aarch64)$")
+    elseif(TINYSTEAM_TARGET_ARCH MATCHES "^(ARM64|arm64|aarch64)$")
       set(TINYSTEAM_RID win-arm64)
     else()
       set(TINYSTEAM_RID win-x64)
     endif()
   elseif(APPLE)
-    if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(arm64|aarch64)$")
+    if(TINYSTEAM_TARGET_ARCH MATCHES "^(arm64|aarch64)$")
       set(TINYSTEAM_RID osx-arm64)
     else()
       set(TINYSTEAM_RID osx-x64)
     endif()
   elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-    if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
+    if(TINYSTEAM_TARGET_ARCH MATCHES "^(aarch64|arm64)$")
       set(TINYSTEAM_RID linux-arm64)
     else()
       set(TINYSTEAM_RID linux-x64)
@@ -59,11 +69,6 @@ set(TINYSTEAM_RID_OS "${CMAKE_MATCH_1}")
 set(TINYSTEAM_RID_ARCH "${CMAKE_MATCH_2}")
 if(NOT TINYSTEAM_RID_MATCH)
   message(FATAL_ERROR "TINYSTEAM_RID is \"${TINYSTEAM_RID}\"; it names a platform and an architecture, e.g. win-x64.")
-endif()
-
-set(TINYSTEAM_TARGET_ARCH "${CMAKE_SYSTEM_PROCESSOR}")
-if(APPLE AND CMAKE_OSX_ARCHITECTURES)
-  list(GET CMAKE_OSX_ARCHITECTURES 0 TINYSTEAM_TARGET_ARCH)
 endif()
 
 if(TINYSTEAM_RID_OS STREQUAL "win")
@@ -136,7 +141,7 @@ add_subdirectory(native)
 # to date, and a change to the wrapper alone only relinks.
 add_custom_target(tinysteam_core ALL
   COMMAND "${TINYSTEAM_DOTNET}" publish "${CMAKE_CURRENT_SOURCE_DIR}/Core/TinySteamClient.csproj"
-          -c Release -r "${TINYSTEAM_RID}" -o "${TINYSTEAM_CORE_DIR}" --nologo -v q
+          -c Release -r "${TINYSTEAM_RID}" -o "${TINYSTEAM_CORE_DIR}" --nologo -v n
           "-p:NativeBinary=${TINYSTEAM_CORE_DIR}/${TINYSTEAM_CLIENT_BINARY}"
           "-p:TINYSTEAM_WRAPPER_OBJ=$<TARGET_OBJECTS:tinysteam_client>"
           "-p:IlcExportUnmanagedEntrypoints=false"
