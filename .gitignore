@@ -6,6 +6,7 @@ dist/
 
 # IDE
 .vs/
+out/
 .idea/
 *.user
 *.suo
