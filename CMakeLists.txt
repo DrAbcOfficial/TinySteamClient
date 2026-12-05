@@ -24,13 +24,38 @@ if(NOT TINYSTEAM_DOTNET)
   message(FATAL_ERROR "dotnet was not found in PATH; set DOTNET to the .NET SDK's dotnet executable.")
 endif()
 
-# The .NET publish takes a runtime identifier where CMake has a system name.
-if(CMAKE_SYSTEM_NAME STREQUAL "Windows")
-  set(TINYSTEAM_RID win-x64)
-elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-  set(TINYSTEAM_RID linux-x64)
-else()
-  message(FATAL_ERROR "TinySteamClient is published for win-x64 and linux-x64, not for ${CMAKE_SYSTEM_NAME}.")
+# The RID the publish targets: TINYSTEAM_RID, otherwise the platform and architecture CMake sees.
+if(NOT TINYSTEAM_RID)
+  if(WIN32)
+    if(CMAKE_SIZEOF_VOID_P EQUAL 4)
+      set(TINYSTEAM_RID win-x86)
+    elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(ARM64|arm64|aarch64)$")
+      set(TINYSTEAM_RID win-arm64)
+    else()
+      set(TINYSTEAM_RID win-x64)
+    endif()
+  elseif(APPLE)
+    if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(arm64|aarch64)$")
+      set(TINYSTEAM_RID osx-arm64)
+    else()
+      set(TINYSTEAM_RID osx-x64)
+    endif()
+  elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
+      set(TINYSTEAM_RID linux-arm64)
+    else()
+      set(TINYSTEAM_RID linux-x64)
+    endif()
+  else()
+    message(FATAL_ERROR "TinySteamClient is not published for ${CMAKE_SYSTEM_NAME}.")
+  endif()
+endif()
+
+# Stamped into the core (and into the Windows file version resource). Empty keeps the project's own.
+set(TINYSTEAM_VERSION "" CACHE STRING "Version to stamp into the core, e.g. 1.2.3")
+set(TINYSTEAM_VERSION_ARG)
+if(TINYSTEAM_VERSION)
+  set(TINYSTEAM_VERSION_ARG "-p:Version=${TINYSTEAM_VERSION}")
 endif()
 
 # Where the library is published to.
@@ -38,7 +63,13 @@ set(TINYSTEAM_CORE_DIR "${CMAKE_BINARY_DIR}/core" CACHE PATH "Directory steamcli
 
 # The file a game ships: the name the SDK shim asks for.
 if(WIN32)
-  set(TINYSTEAM_CLIENT_BINARY "steamclient64.dll")
+  if(CMAKE_SIZEOF_VOID_P EQUAL 4)
+    set(TINYSTEAM_CLIENT_BINARY "steamclient.dll")
+  else()
+    set(TINYSTEAM_CLIENT_BINARY "steamclient64.dll")
+  endif()
+elseif(APPLE)
+  set(TINYSTEAM_CLIENT_BINARY "steamclient.dylib")
 else()
   set(TINYSTEAM_CLIENT_BINARY "steamclient.so")
 endif()
@@ -55,6 +86,7 @@ add_custom_target(tinysteam_core ALL
           "-p:NativeBinary=${TINYSTEAM_CORE_DIR}/${TINYSTEAM_CLIENT_BINARY}"
           "-p:TINYSTEAM_WRAPPER_OBJ=$<TARGET_OBJECTS:tinysteam_client>"
           "-p:IlcExportUnmanagedEntrypoints=false"
+          ${TINYSTEAM_VERSION_ARG}
   WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
   COMMENT "Publishing the core and the wrapper as one ${TINYSTEAM_CLIENT_BINARY} (${TINYSTEAM_RID})"
   VERBATIM)
