@@ -21,6 +21,8 @@ internal sealed partial class GameServerSession
     /// <summary>SteamIDs that were submitted through BeginAuthSession and want a 143 verdict.</summary>
     private readonly HashSet<ulong> verdictSubscribers = [];
 
+    /// <summary>What a status heartbeat carries. Takes <see cref="sync"/>; called once per heartbeat
+    /// from the pump thread, so it must stay a copy of ten fields.</summary>
     public ServerStatus CaptureStatus()
     {
         lock (sync)
@@ -233,7 +235,6 @@ internal sealed partial class GameServerSession
 
     public void Shutdown()
     {
-        SteamBackend? target;
         lock (sync)
         {
             if (disposed)
@@ -244,6 +245,11 @@ internal sealed partial class GameServerSession
             disposed = true;
             loggedOn = false;
             steamID = 0;
+        }
+
+        SteamBackend? target;
+        lock (backendLock)
+        {
             target = backend;
             backend = null;
         }

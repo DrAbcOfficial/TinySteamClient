@@ -22,7 +22,10 @@ internal static class Program
         Run("PayloadWriter", PayloadWriterTests.Run);
         Run("GameServerSession", SessionTests.Run);
         Run("GameServerSession: A2S challenge", SessionTests.Challenge);
-        Run("NativeText, CallbackQueue, Runtime, AppIdentity", SupportTests.Run);
+        Run("Concurrency: queries, setters and the pump path", ConcurrencyTests.Queries);
+        Run("Concurrency: the reply queue's bound", ConcurrencyTests.ReplyQueueBound);
+        Run("Concurrency: the callback queue", ConcurrencyTests.Callbacks);
+        Run("NativeText, CallbackQueue, Runtime, AppIdentity, Utils, ServerMemory", SupportTests.Run);
 
         Console.WriteLine($"{s_passed} passed, {s_failed} failed");
         return s_failed == 0 ? 0 : 1;

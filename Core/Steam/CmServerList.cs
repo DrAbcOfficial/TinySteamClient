@@ -59,10 +59,12 @@ internal sealed class CmServerList : IServerListProvider
     /// <summary>Raised on a thread pool thread after a background refresh replaced the list.</summary>
     public event Action? Updated;
 
+    /// <summary>The list and the moment it was refreshed, published as one. A reader therefore never
+    /// sees the new list with the old time or the other way round, and needs no lock at all.</summary>
+    private sealed record State(IReadOnlyCollection<ServerRecord> Records, DateTime RefreshedAtUtc);
+
     private readonly string path;
-    private readonly Lock gate = new();
-    private IReadOnlyCollection<ServerRecord> records;
-    private DateTime refreshedAtUtc;
+    private volatile State current;
     private int refreshing;
     private int refreshWanted;
     private CancellationTokenSource? cancellation;
@@ -73,41 +75,21 @@ internal sealed class CmServerList : IServerListProvider
         ServerRecord[] cached = Load(path);
         if (cached.Length > 0)
         {
-            records = cached;
-            refreshedAtUtc = File.GetLastWriteTimeUtc(path);
+            current = new State(cached, File.GetLastWriteTimeUtc(path));
             Runtime.Log($"CM server list: {cached.Length} servers from the cache {path}");
         }
         else
         {
-            records = s_snapshot;
             // Older than anything, so that the first session asks the Web API.
-            refreshedAtUtc = DateTime.MinValue;
-            Runtime.Log($"CM server list: no cache at {path}, starting with the built-in {records.Count} servers");
+            current = new State(s_snapshot, DateTime.MinValue);
+            Runtime.Log($"CM server list: no cache at {path}, starting with the built-in {s_snapshot.Length} servers");
         }
     }
 
     /// <summary>The list as it is now.</summary>
-    public IReadOnlyCollection<ServerRecord> Current
-    {
-        get
-        {
-            lock (gate)
-            {
-                return records;
-            }
-        }
-    }
+    public IReadOnlyCollection<ServerRecord> Current => current.Records;
 
-    public DateTime LastServerListRefresh
-    {
-        get
-        {
-            lock (gate)
-            {
-                return refreshedAtUtc;
-            }
-        }
-    }
+    public DateTime LastServerListRefresh => current.RefreshedAtUtc;
 
     public bool NeedsRefresh => DateTime.UtcNow - LastServerListRefresh > RefreshAfter;
 
@@ -298,11 +280,8 @@ internal sealed class CmServerList : IServerListProvider
         }
 
         var list = merged;
-        lock (gate)
-        {
-            records = list;
-            refreshedAtUtc = DateTime.UtcNow;
-        }
+        // One volatile write: the list and its time reach a reader together.
+        current = new State(list, DateTime.UtcNow);
 
         await SaveAsync(list).ConfigureAwait(false);
         Updated?.Invoke();

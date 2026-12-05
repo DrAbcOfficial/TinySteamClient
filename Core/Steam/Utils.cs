@@ -13,12 +13,16 @@ internal static class Utils
 
     private static readonly nint s_english = NativeText.Intern("english");
     private static readonly long s_loadedAt = Environment.TickCount64;
-    private static string s_ipCountry = string.Empty;
+
+    /// <summary>The country as the engine is handed it. Interned when it is set, so that reading it
+    /// costs neither a lock nor a dictionary lookup; nint is no volatile type, hence the explicit
+    /// reads and writes.</summary>
+    private static nint s_ipCountry = NativeText.Intern(string.Empty);
 
     /// <summary>Country of the public IP as reported at logon; empty until then.</summary>
     public static string IpCountryCode
     {
-        set => Volatile.Write(ref s_ipCountry, value ?? string.Empty);
+        set => Volatile.Write(ref s_ipCountry, NativeText.Intern(value ?? string.Empty));
     }
 
     public static uint SecondsSinceAppActive => (uint)((Environment.TickCount64 - s_loadedAt) / 1000);
@@ -28,7 +32,7 @@ internal static class Utils
     public static uint ServerRealTime => unchecked((uint)DateTimeOffset.UtcNow.ToUnixTimeSeconds());
 
     /// <summary>A NUL-terminated pointer that stays valid for the life of the core.</summary>
-    public static nint IpCountry => NativeText.Intern(Volatile.Read(ref s_ipCountry));
+    public static nint IpCountry => Volatile.Read(ref s_ipCountry);
 
     public static uint AppId => AppIdentity.Current;
 
