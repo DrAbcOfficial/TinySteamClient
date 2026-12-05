@@ -7,21 +7,26 @@ namespace TinySteamClient.Steam;
 /// InitiateGameConnection_DEPRECATED (and by GoldsrcNetClient.SteamKitAuthProvider):
 /// <code>
 /// u32 tokenLength = 20 | GC token: nonce u64 | steamID u64 | tokenTime u32
-/// u32 certLength   | App Ownership Certificate v4, 178 bytes:
-///                    u32 headerLength = 50 | u32 version = 4 | u64 steamID | u32 appID | u32 externalIP
+/// u32 certLength   | App Ownership Certificate v4: a header, then an RSA-1024 signature over it (128 bytes):
+///                    u32 headerLength | u32 version = 4 | u64 steamID | u32 appID | u32 externalIP
 ///                    | u32 internalIP | u32 flags | u32 timeGenerated | u32 timeExpires
-///                    | u16 licenseCount | u32 licenses[] | u16 dlcCount | u16 reserved
-///                    | RSA-1024 signature over the header (128 bytes)
+///                    | u16 licenseCount | u32 licenses[] | u16 dlcCount | DLC entries | u16 reserved
 /// </code>
+/// The header is as long as its first field says: the license and DLC lists belong to the account and
+/// the app, so the certificate has no fixed size. 46 bytes with neither (the fixed fields, the two
+/// counts and the reserved word), 50 for a Spacewar certificate with one license, 62 for a Sven Co-op
+/// certificate with one license and two DLC entries. The signature covers exactly the header, so the
+/// declared length is what gets hashed.
 /// The certificate is signed by Valve and checked locally; whether the token was really issued to
 /// this user and not used before is something only Steam can answer.
 /// </summary>
 internal sealed class LegacyTicket
 {
     public const int TokenLength = 20;
-    public const int CertificateHeaderLength = 50;
     public const int SignatureLength = 128;
-    public const int CertificateLength = CertificateHeaderLength + SignatureLength;
+
+    /// <summary>The smallest header there is: no license, no DLC.</summary>
+    public const int CertificateHeaderMinLength = 46;
 
     public uint Version { get; init; }
 
@@ -44,10 +49,10 @@ internal sealed class LegacyTicket
     /// <summary>The 20-byte game connect token: nonce, SteamID, issue time.</summary>
     public byte[] Token { get; init; } = [];
 
-    /// <summary>The 50 signed bytes of the certificate.</summary>
+    /// <summary>The signed header of the certificate: as long as its own first field says.</summary>
     public byte[] CertificateHeader { get; init; } = [];
 
-    /// <summary>The certificate signature as transmitted.</summary>
+    /// <summary>The certificate signature: the 128 bytes that follow the header.</summary>
     public byte[] Signature { get; init; } = [];
 
     /// <summary>The complete blob as the client sent it.</summary>
@@ -55,40 +60,37 @@ internal sealed class LegacyTicket
 
     public static bool TryParse(ReadOnlySpan<byte> blob, out LegacyTicket ticket, out string error)
     {
-        const int HeaderLength = 4 + TokenLength + 4;
+        ticket = null!;
 
-        if (blob.Length < HeaderLength + CertificateLength)
-        {
-            error = $"auth blob is {blob.Length} bytes, expected at least {HeaderLength + CertificateLength}";
-            ticket = null!;
-            return false;
-        }
+        // The length fields in front of the token and of the certificate.
+        const int BlobHeaderLength = 4 + TokenLength + 4;
 
-        if (BinaryPrimitives.ReadUInt32LittleEndian(blob) != TokenLength)
+        if (blob.Length < BlobHeaderLength || BinaryPrimitives.ReadUInt32LittleEndian(blob) != TokenLength)
         {
             error = "auth blob token length is not 20";
-            ticket = null!;
             return false;
         }
 
-        if (BinaryPrimitives.ReadUInt32LittleEndian(blob.Slice(4 + TokenLength)) != CertificateLength)
+        // The certificate follows whole: anything shorter than a bare header with its signature is
+        // not one, and longer than the rest of the blob it cannot be.
+        uint certificateLength = BinaryPrimitives.ReadUInt32LittleEndian(blob[(BlobHeaderLength - 4)..]);
+        int certificateMinLength = CertificateHeaderMinLength + SignatureLength;
+        if (certificateLength < certificateMinLength || certificateLength > blob.Length - BlobHeaderLength)
         {
-            error = "auth blob certificate length is not 178";
-            ticket = null!;
+            error = $"auth blob declares a {certificateLength}-byte certificate after {blob.Length - BlobHeaderLength} bytes, expected {certificateMinLength} or more";
             return false;
         }
 
-        ReadOnlySpan<byte> certificate = blob.Slice(HeaderLength, CertificateLength);
-        uint declaredHeader = BinaryPrimitives.ReadUInt32LittleEndian(certificate);
-        if (declaredHeader != CertificateHeaderLength)
+        ReadOnlySpan<byte> certificate = blob.Slice(BlobHeaderLength, (int)certificateLength);
+        uint headerLength = BinaryPrimitives.ReadUInt32LittleEndian(certificate);
+        if (headerLength < CertificateHeaderMinLength || headerLength > certificate.Length - SignatureLength)
         {
-            error = $"auth blob certificate header length is {declaredHeader}, expected {CertificateHeaderLength}";
-            ticket = null!;
+            error = $"auth blob certificate header length is {headerLength}, expected {CertificateHeaderMinLength} to {certificate.Length - SignatureLength}";
             return false;
         }
 
         ReadOnlySpan<byte> token = blob.Slice(4, TokenLength);
-        ReadOnlySpan<byte> header = certificate[..CertificateHeaderLength];
+        ReadOnlySpan<byte> header = certificate[..(int)headerLength];
         ticket = new LegacyTicket
         {
             Version = BinaryPrimitives.ReadUInt32LittleEndian(header[4..]),
@@ -100,8 +102,8 @@ internal sealed class LegacyTicket
             TimeIssued = BinaryPrimitives.ReadUInt32LittleEndian(header[32..]),
             TimeExpires = BinaryPrimitives.ReadUInt32LittleEndian(header[36..]),
             Token = token.ToArray(),
-            CertificateHeader = certificate[..CertificateHeaderLength].ToArray(),
-            Signature = certificate[CertificateHeaderLength..].ToArray(),
+            CertificateHeader = header.ToArray(),
+            Signature = certificate.Slice(header.Length, SignatureLength).ToArray(),
             Blob = blob.ToArray(),
         };
 
