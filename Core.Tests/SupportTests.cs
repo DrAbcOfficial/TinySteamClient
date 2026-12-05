@@ -1,4 +1,7 @@
+using SteamKit2;
+using SteamKit2.Discovery;
 using TinySteamClient.Native;
+using TinySteamClient.Steam;
 
 namespace TinySteamClient.Tests;
 
@@ -50,5 +53,30 @@ internal static unsafe class SupportTests
         Check.Equal(70u, AppIdentity.Current, "Set");
         AppIdentity.Set(0);
         Check.Equal(70u, AppIdentity.Current, "Set(0) keeps the value");
+
+        // The country: interned when it is set, so that reading it is neither a lock nor a lookup.
+        Utils.IpCountryCode = "DE";
+        nint country = Utils.IpCountry;
+        Check.Equal("DE", NativeText.Read(country), "the country the engine is handed");
+        Check.Equal(country, Utils.IpCountry, "and reading it again hands out the same pointer");
+        Utils.IpCountryCode = "US";
+        Check.Equal("US", NativeText.Read(Utils.IpCountry), "a new country replaces it");
+
+        // The CM endpoints an attempt failed on: one that never failed beats one that did, the
+        // oldest failure beats a newer one, and a websocket endpoint is never a candidate.
+        ServerRecord tcp1 = ServerRecord.CreateServer("192.0.2.1", 27017, ProtocolTypes.Tcp);
+        ServerRecord tcp2 = ServerRecord.CreateServer("192.0.2.2", 27017, ProtocolTypes.Tcp);
+        ServerRecord tcp3 = ServerRecord.CreateServer("192.0.2.3", 27017, ProtocolTypes.Tcp);
+        ServerRecord socket = ServerRecord.CreateServer("192.0.2.4", 27017, ProtocolTypes.WebSocket);
+
+        Check.True(ReferenceEquals(tcp1, ServerMemory.Pick([tcp1, tcp2, tcp3, socket])), "the first of a list nothing failed on");
+        ServerMemory.MarkBad(tcp1);
+        Check.True(ReferenceEquals(tcp2, ServerMemory.Pick([tcp1, tcp2, tcp3, socket])), "a failed endpoint is passed over");
+        ServerMemory.MarkBad(tcp2);
+        ServerMemory.MarkBad(tcp3);
+        Check.True(ReferenceEquals(tcp1, ServerMemory.Pick([tcp1, tcp2, tcp3, socket])), "the oldest failure comes first once all of them failed");
+        Check.True(ReferenceEquals(tcp1, ServerMemory.Pick([socket, tcp1])), "a websocket endpoint is never picked");
+        ServerMemory.MarkGood(tcp1);
+        Check.True(ReferenceEquals(tcp1, ServerMemory.Pick([tcp1, tcp2, tcp3])), "a good endpoint is picked again");
     }
 }

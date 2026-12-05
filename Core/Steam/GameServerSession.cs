@@ -1,6 +1,5 @@
 using System.Buffers.Binary;
 using System.Diagnostics;
-using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using TinySteamClient.Native;
 
@@ -11,10 +10,29 @@ namespace TinySteamClient.Steam;
 /// The Steam side lives in <see cref="SteamBackend"/> on its own thread and reports back through the
 /// methods in GameServerSession.Steam.cs. CoreApi.cs is the only caller of the engine-facing methods.
 /// </summary>
+/// <remarks>
+/// Three locks. None is ever held while another is, and none is ever held across I/O, a log line, a
+/// callback or a call into SteamKit:
+/// <list type="bullet">
+/// <item><description><c>sync</c> guards the server description, the players, the key/values, the
+/// ticket and auth-session bookkeeping and the heartbeat schedule. The engine, the pump thread and
+/// SteamKit's connection thread all take it, so under it there is field access and copying out the
+/// state a reply describes - nothing else. A server-browser reply is built after the lock is gone.</description></item>
+/// <item><description><c>outgoingLock</c> guards the queued server-browser replies alone, so that
+/// filling or draining that queue never waits for the description.</description></item>
+/// <item><description><c>backendLock</c> guards creating and releasing <c>backend</c>: constructing
+/// one touches SteamKit, the CM list cache and the log.</description></item>
+/// </list>
+/// A member whose name ends in nothing in particular may still require <c>sync</c> to be held; the
+/// ones that do say so.
+/// </remarks>
 internal sealed partial class GameServerSession
 {
     private const int InitFlagSecure = 0x2;
-    private const int MaxQueuedPackets = 256;
+
+    /// <summary>How many server-browser replies may wait for the engine; a flood beyond that is dropped.</summary>
+    internal const int MaxQueuedPackets = 256;
+
     private const int StatusSettleMilliseconds = 5000;
 
     /// <summary>How long a game connect token is remembered after it was used once.</summary>
@@ -45,7 +63,17 @@ internal sealed partial class GameServerSession
 
     public CallbackQueue Callbacks { get; } = new(Runtime.HSteamUser);
 
-    private readonly object sync = new();
+    /// <summary>The server description, the players, the key/values, the ticket and auth-session
+    /// bookkeeping and the heartbeat schedule. See the remarks on the class for what may happen
+    /// under it.</summary>
+    private readonly Lock sync = new();
+
+    /// <summary>The queued server-browser replies.</summary>
+    private readonly Lock outgoingLock = new();
+
+    /// <summary>Creating and releasing <see cref="backend"/>.</summary>
+    private readonly Lock backendLock = new();
+
     private readonly Dictionary<ulong, Player> players = [];
     private readonly List<(string Name, string Value)> keyValues = [];
     private readonly Queue<(byte[] Data, uint Ip, ushort Port)> outgoing = new();
@@ -56,14 +84,20 @@ internal sealed partial class GameServerSession
     private readonly byte[] challengeKey = RandomNumberGenerator.GetBytes(32);
 
     private SteamBackend? backend;
-    private bool disposed;
+
+    /// <summary>Written under <see cref="sync"/>, read without it by the server-browser path.</summary>
+    private volatile bool disposed;
 
     // Steam session state
     private volatile bool loggedOn;
-    private bool secure;
+
+    /// <summary>Written under <see cref="sync"/>, read without it by <see cref="Secure"/>.</summary>
+    private volatile bool secure;
     private bool policyReported;
     private ulong steamID;
-    private uint publicIP;
+
+    /// <summary>Written under <see cref="sync"/>, read without it by <see cref="PublicIP"/>.</summary>
+    private volatile uint publicIP;
     private int heartbeatSeconds;
     private long nextStatusSendAt;
     private long statusDirtySince = -1;
@@ -83,7 +117,9 @@ internal sealed partial class GameServerSession
     private string gameTags = string.Empty;
     private string spectatorServerName = string.Empty;
     private bool passwordProtected;
-    private bool advertiseActive;
+
+    /// <summary>Written under <see cref="sync"/>, read without it by the server-browser path.</summary>
+    private volatile bool advertiseActive;
     private ushort spectatorPort;
     private int maxPlayers;
     private int botPlayers;
@@ -103,26 +139,35 @@ internal sealed partial class GameServerSession
     /// </summary>
     public bool InitGameServer(uint ip, ushort port, ushort query, uint flags, uint app, string? versionText)
     {
+        // Resolving the AppID may read steam_appid.txt, and the log line below writes a file:
+        // neither belongs under sync.
+        uint resolved = app != 0 ? app : AppIdentity.Current;
+
+        string effectiveVersion;
         lock (sync)
         {
             gameIp = ip;
             gamePort = port;
             queryPort = query;
             secureRequested = (flags & InitFlagSecure) != 0;
-            appId = app != 0 ? app : AppIdentity.Current;
+            appId = resolved;
             if (versionText is { Length: > 0 })
             {
                 version = versionText;
             }
+
+            effectiveVersion = version;
         }
 
-        AppIdentity.Set(appId);
-        Runtime.Log($"InitGameServer: appid={appId} game={FormatAddress(gameIp)}:{gamePort} query={(query == 0xFFFF ? "shared" : query)} flags=0x{flags:X} version={version}");
+        AppIdentity.Set(resolved);
+        Runtime.Log($"InitGameServer: appid={resolved} game={FormatAddress(ip)}:{port} query={(query == 0xFFFF ? "shared" : query)} flags=0x{flags:X} version={effectiveVersion}");
 
         SteamBackend created;
-        lock (sync)
+        lock (backendLock)
         {
-            backend ??= new SteamBackend(this, appId);
+            // Constructing a backend touches SteamKit, the CM list cache and the log: under its
+            // own lock, never under sync.
+            backend ??= new SteamBackend(this, resolved);
             created = backend;
         }
 
@@ -142,44 +187,24 @@ internal sealed partial class GameServerSession
 
     public void LogOff()
     {
-        SteamBackend? target;
         lock (sync)
         {
             loggedOn = false;
             steamID = 0;
             secure = false;
-            target = backend;
         }
 
-        target?.SetWantLogOn(false);
+        Volatile.Read(ref backend)?.SetWantLogOn(false);
     }
 
     public bool LoggedOn => loggedOn;
 
-    public bool Secure
-    {
-        get
-        {
-            lock (sync)
-            {
-                return secure;
-            }
-        }
-    }
+    public bool Secure => secure;
 
     public ulong SteamId => Volatile.Read(ref steamID);
 
     /// <summary>Public IPv4 address in host order, as reported by Steam at logon; 0 until then.</summary>
-    public uint PublicIP
-    {
-        get
-        {
-            lock (sync)
-            {
-                return publicIP;
-            }
-        }
-    }
+    public uint PublicIP => publicIP;
 
     public bool RestartRequested => restartRequested;
 
@@ -263,14 +288,21 @@ internal sealed partial class GameServerSession
 
     public void SetAdvertiseServerActive(bool value)
     {
+        bool changed;
         lock (sync)
         {
-            if (advertiseActive != value)
+            changed = advertiseActive != value;
+            if (changed)
             {
                 advertiseActive = value;
                 MarkStatusDirty();
-                Runtime.Log("SetAdvertiseServerActive(" + value + ")");
             }
+        }
+
+        // Outside the lock: a log line is a write to the file.
+        if (changed)
+        {
+            Runtime.Log("SetAdvertiseServerActive(" + value + ")");
         }
     }
 
@@ -283,24 +315,31 @@ internal sealed partial class GameServerSession
         }
 
         uint app = AppIdentity.Current;
-        SteamBackend? target = backend;
+        SteamBackend? target = Volatile.Read(ref backend);
+
+        bool connected;
         lock (sync)
         {
-            if (!loggedOn)
+            connected = loggedOn;
+            if (connected)
             {
-                // The SDK has no "not connected" result here; the verdict callback carries it instead
-                // (k_EAuthSessionResponseUserNotConnectedToSteam).
-                PostValidateAuthTicket(steamId, 1, 0);
-                return EBeginAuthSessionResultOK;
-            }
+                // A session of this user is still open: only EndAuthSession closes it.
+                if (!authSessions.Add(steamId))
+                {
+                    return EBeginAuthSessionResultDuplicateRequest;
+                }
 
-            // A session of this user is still open: only EndAuthSession closes it.
-            if (!authSessions.Add(steamId))
-            {
-                return EBeginAuthSessionResultDuplicateRequest;
+                verdictSubscribers.Add(steamId);
             }
+        }
 
-            verdictSubscribers.Add(steamId);
+        if (!connected)
+        {
+            // The SDK has no "not connected" result here; the verdict callback carries it instead
+            // (k_EAuthSessionResponseUserNotConnectedToSteam). Queued outside the lock: posting one
+            // allocates and takes the callback queue's own lock.
+            PostValidateAuthTicket(steamId, 1, 0);
+            return EBeginAuthSessionResultOK;
         }
 
         try
@@ -327,7 +366,7 @@ internal sealed partial class GameServerSession
 
     public bool RequestUserGroupStatus(ulong user, ulong group)
     {
-        SteamBackend? target = backend;
+        SteamBackend? target = Volatile.Read(ref backend);
         if (target == null)
         {
             return false;
@@ -367,7 +406,7 @@ internal sealed partial class GameServerSession
             return false;
         }
 
-        SteamBackend? target = backend;
+        SteamBackend? target = Volatile.Read(ref backend);
         lock (sync)
         {
             if (disposed)
@@ -440,6 +479,12 @@ internal sealed partial class GameServerSession
     /// A server browser query. Any reply is queued for GetNextOutgoingPacket, addressed to the
     /// sender exactly as the engine named it: srcIp in host order, srcPort as handed over.
     /// </summary>
+    /// <remarks>
+    /// The state a reply describes is copied out under <c>sync</c>; the reply itself is built once
+    /// that lock is gone and queued under <c>outgoingLock</c>. A burst of queries therefore holds up
+    /// neither the heartbeat, nor the setters, nor SteamKit's connection thread - and the two locks
+    /// are never held at the same time.
+    /// </remarks>
     public bool HandleIncomingPacket(ReadOnlySpan<byte> data, uint srcIp, ushort srcPort)
     {
         // The connectionless header. Byte by byte: a "\xFF" in a C# string is U+00FF, which as a
@@ -449,77 +494,53 @@ internal sealed partial class GameServerSession
             return false;
         }
 
-        lock (sync)
+        // A cheap early-out for a flooded queue; EnqueueReply enforces the bound again.
+        if (QueueIsFull())
         {
-            if (disposed || outgoing.Count >= MaxQueuedPackets || (!advertiseActive && !s_a2sAlways))
-            {
-                return false;
-            }
-
-            return Answer(new Packet(data, srcIp, srcPort));
-        }
-    }
-
-    public int GetNextOutgoingPacket(Span<byte> buffer, out uint ip, out ushort port)
-    {
-        ip = 0;
-        port = 0;
-        if (buffer.IsEmpty)
-        {
-            return 0;
+            return false;
         }
 
-        lock (sync)
-        {
-            if (!outgoing.TryDequeue(out (byte[] Data, uint Ip, ushort Port) packet))
-            {
-                return 0;
-            }
-
-            // A reply cut short is not a reply: drop it rather than send a malformed one.
-            if (packet.Data.Length > buffer.Length)
-            {
-                Runtime.Log($"outgoing packet of {packet.Data.Length} bytes dropped, the engine offers {buffer.Length}");
-                return 0;
-            }
-
-            packet.Data.CopyTo(buffer);
-            ip = packet.Ip;
-            port = packet.Port;
-            return packet.Data.Length;
-        }
-    }
-
-    private readonly ref struct Packet(ReadOnlySpan<byte> data, uint ip, ushort port)
-    {
-        public readonly ReadOnlySpan<byte> Data = data;
-        public readonly uint Ip = ip;
-        public readonly ushort Port = port;
-    }
-
-    private bool Answer(in Packet request)
-    {
+        Packet request = new(data, srcIp, srcPort);
         byte type = request.Data[4];
-        ReadOnlySpan<byte> payload = request.Data[5..];
         switch (type)
         {
             case ServerQuery.A2S_INFO:
-                // A bare 'T' is the pre-Source request; the real client ignores it. Whatever
-                // follows the key (its null terminator, a challenge) does not matter: like the
-                // real client, every query is answered outright.
-                if (payload.Length < ServerQuery.InfoRequest.Length
-                    || !payload[..ServerQuery.InfoRequest.Length].SequenceEqual(ServerQuery.InfoRequest))
+                {
+                    // A bare 'T' is the pre-Source request; the real client ignores it. Whatever
+                    // follows the key (its null terminator, a challenge) does not matter: like the
+                    // real client, every query is answered outright.
+                    ReadOnlySpan<byte> payload = request.Data[5..];
+                    if (payload.Length < ServerQuery.InfoRequest.Length
+                        || !payload[..ServerQuery.InfoRequest.Length].SequenceEqual(ServerQuery.InfoRequest))
+                    {
+                        return false;
+                    }
+
+                    ServerQuery.Info info;
+                    lock (sync)
+                    {
+                        if (!AnsweringQueries)
+                        {
+                            return false;
+                        }
+
+                        info = CaptureInfo();
+                    }
+
+                    EnqueueReply(ServerQuery.InfoReply(in info, s_a2sLegacy), srcIp, srcPort);
+                    return true;
+                }
+
+            case ServerQuery.A2S_PLAYER:
+            case ServerQuery.A2S_RULES:
+                if (!AnsweringQueries)
                 {
                     return false;
                 }
 
-                Enqueue(ServerQuery.InfoReply(CaptureInfo(), s_a2sLegacy), request.Ip, request.Port);
-                return true;
-
-            case ServerQuery.A2S_PLAYER:
-            case ServerQuery.A2S_RULES:
                 if (s_a2sChallenge)
                 {
+                    // Ahead of the copy: a request that has to be refused must not cost one.
                     switch (CheckChallenge(in request))
                     {
                         case Challenge.Issued:
@@ -531,13 +552,36 @@ internal sealed partial class GameServerSession
 
                 if (type == ServerQuery.A2S_PLAYER)
                 {
-                    Enqueue(ServerQuery.PlayerReply(CapturePlayers()), request.Ip, request.Port);
+                    ServerQuery.Player[] list;
+                    lock (sync)
+                    {
+                        if (!AnsweringQueries)
+                        {
+                            return false;
+                        }
+
+                        list = CapturePlayers();
+                    }
+
+                    EnqueueReply(ServerQuery.PlayerReply(list), srcIp, srcPort);
                 }
                 else
                 {
-                    foreach (byte[] packet in ServerQuery.RuleReplies(CollectionsMarshal.AsSpan(keyValues)))
+                    (string Name, string Value)[] rules;
+                    lock (sync)
                     {
-                        Enqueue(packet, request.Ip, request.Port);
+                        if (!AnsweringQueries)
+                        {
+                            return false;
+                        }
+
+                        // A copy: the span RuleReplies takes must not outlive the lock.
+                        rules = keyValues.ToArray();
+                    }
+
+                    foreach (byte[] packet in ServerQuery.RuleReplies(rules))
+                    {
+                        EnqueueReply(packet, srcIp, srcPort);
                     }
                 }
 
@@ -546,6 +590,51 @@ internal sealed partial class GameServerSession
             default:
                 return false;
         }
+    }
+
+    /// <summary>
+    /// Whether a server browser query is answered at all. Two volatile fields, so no lock: the
+    /// state a reply describes is still taken under <c>sync</c>, which is where consistency matters.
+    /// </summary>
+    private bool AnsweringQueries => !disposed && (advertiseActive || s_a2sAlways);
+
+    public int GetNextOutgoingPacket(Span<byte> buffer, out uint ip, out ushort port)
+    {
+        ip = 0;
+        port = 0;
+        if (buffer.IsEmpty)
+        {
+            return 0;
+        }
+
+        (byte[] Data, uint Ip, ushort Port) packet;
+        lock (outgoingLock)
+        {
+            if (!outgoing.TryDequeue(out packet))
+            {
+                return 0;
+            }
+        }
+
+        // Outside the lock: a reply cut short is not a reply: drop it rather than send a malformed
+        // one. Neither the drop nor the copy into the engine's buffer needs to hold anything.
+        if (packet.Data.Length > buffer.Length)
+        {
+            Runtime.Log($"outgoing packet of {packet.Data.Length} bytes dropped, the engine offers {buffer.Length}");
+            return 0;
+        }
+
+        packet.Data.CopyTo(buffer);
+        ip = packet.Ip;
+        port = packet.Port;
+        return packet.Data.Length;
+    }
+
+    private readonly ref struct Packet(ReadOnlySpan<byte> data, uint ip, ushort port)
+    {
+        public readonly ReadOnlySpan<byte> Data = data;
+        public readonly uint Ip = ip;
+        public readonly ushort Port = port;
     }
 
     private enum Challenge
@@ -565,7 +654,8 @@ internal sealed partial class GameServerSession
     /// the challenge sent for it (S2A_CHALLENGE); a request without one gets the challenge, a
     /// request with a wrong one nothing. The real client does not ask for a challenge. The
     /// handshake is what keeps a nine-byte query from turning into a kilobyte reply for a forged
-    /// source address.
+    /// source address. Needs nothing from the session - the key is fixed for the life of the
+    /// process - so the HMAC runs without a lock.
     /// </summary>
     private Challenge CheckChallenge(in Packet request)
     {
@@ -576,7 +666,7 @@ internal sealed partial class GameServerSession
 
         if (offered == ServerQuery.NoChallenge)
         {
-            Enqueue(ServerQuery.ChallengeReply(ChallengeFor(request.Ip, request.Port, slice)), request.Ip, request.Port);
+            EnqueueReply(ServerQuery.ChallengeReply(ChallengeFor(request.Ip, request.Port, slice)), request.Ip, request.Port);
             return Challenge.Issued;
         }
 
@@ -612,14 +702,41 @@ internal sealed partial class GameServerSession
         return CryptographicOperations.FixedTimeEquals(left, right);
     }
 
-    private void Enqueue(byte[] packet, uint ip, ushort port)
+    /// <summary>Queues a reply for GetNextOutgoingPacket. This bound is the authoritative one.</summary>
+    private void EnqueueReply(byte[] packet, uint ip, ushort port)
     {
-        if (outgoing.Count < MaxQueuedPackets)
+        lock (outgoingLock)
         {
-            outgoing.Enqueue((packet, ip, port));
+            if (outgoing.Count < MaxQueuedPackets)
+            {
+                outgoing.Enqueue((packet, ip, port));
+            }
         }
     }
 
+    private bool QueueIsFull()
+    {
+        lock (outgoingLock)
+        {
+            return outgoing.Count >= MaxQueuedPackets;
+        }
+    }
+
+    /// <summary>How many replies wait for the engine. The checks watch the bound with it: the
+    /// early-out and the enqueue are two separate critical sections, and every enqueue re-checks
+    /// the bound under <see cref="outgoingLock"/>, so the queue cannot grow past it.</summary>
+    internal int QueuedPackets
+    {
+        get
+        {
+            lock (outgoingLock)
+            {
+                return outgoing.Count;
+            }
+        }
+    }
+
+    /// <summary>What an A2S_INFO reply describes. Requires <see cref="sync"/> to be held.</summary>
     private ServerQuery.Info CaptureInfo()
     {
         return new ServerQuery.Info
@@ -646,6 +763,7 @@ internal sealed partial class GameServerSession
         };
     }
 
+    /// <summary>A copy of the player list an A2S_PLAYER reply describes. Requires <see cref="sync"/>.</summary>
     private ServerQuery.Player[] CapturePlayers()
     {
         long now = Stopwatch.GetTimestamp();
@@ -670,10 +788,18 @@ internal sealed partial class GameServerSession
 
     private SteamBackend? EnsureBackend()
     {
-        SteamBackend? target;
+        uint app;
         lock (sync)
         {
-            backend ??= new SteamBackend(this, appId);
+            app = appId;
+        }
+
+        SteamBackend? target;
+        lock (backendLock)
+        {
+            // Constructing a backend touches SteamKit, the CM list cache and the log: under its own
+            // lock, never under sync.
+            backend ??= new SteamBackend(this, app);
             target = backend;
         }
 
@@ -681,6 +807,11 @@ internal sealed partial class GameServerSession
         return target;
     }
 
+    /// <summary>
+    /// Sets one description field and marks the status dirty when it changed. Takes
+    /// <see cref="sync"/> itself, so that the six engine setters cannot forget to: a setter that
+    /// wrote the field without it would race the snapshot a server browser reply is built from.
+    /// </summary>
     private void SetDescription(ref string field, string? text)
     {
         string value = text ?? string.Empty;
@@ -694,6 +825,7 @@ internal sealed partial class GameServerSession
         }
     }
 
+    /// <summary>Requires <see cref="sync"/>: the first change of a burst is what starts the settle time.</summary>
     private void MarkStatusDirty()
     {
         if (statusDirtySince < 0)
@@ -735,7 +867,8 @@ internal sealed partial class GameServerSession
         return null;
     }
 
-    /// <summary>Tokens are issued once: a second connection presenting the same one is a replay.</summary>
+    /// <summary>Tokens are issued once: a second connection presenting the same one is a replay.
+    /// Takes <see cref="sync"/> itself; nothing in it touches anything but the two containers.</summary>
     private bool IsReplayedToken(LegacyTicket ticket)
     {
         (ulong, ulong) key = (ticket.TokenNonce, ticket.SteamID);

@@ -11,10 +11,9 @@ namespace TinySteamClient.Steam;
 internal static class ServerMemory
 {
     private static readonly TimeSpan Memory = TimeSpan.FromMinutes(5);
+    private static readonly Lock s_gate = new();
     private static readonly Dictionary<string, DateTime> s_badSince = new(StringComparer.OrdinalIgnoreCase);
     private static string? s_lastAttempt;
-
-    private static object Sync => s_badSince;
 
     public static string Describe(ServerRecord record) => $"{record.GetHost()}:{record.GetPort()}";
 
@@ -22,9 +21,10 @@ internal static class ServerMemory
     public static ServerRecord? Pick(IReadOnlyCollection<ServerRecord> candidates)
     {
         DateTime now = DateTime.UtcNow;
-        lock (Sync)
+        lock (s_gate)
         {
             ServerRecord? best = null;
+            string? bestName = null;
             DateTime bestFailedAt = DateTime.MaxValue;
             foreach (ServerRecord candidate in candidates)
             {
@@ -33,24 +33,28 @@ internal static class ServerMemory
                     continue;
                 }
 
-                DateTime failedAt = s_badSince.TryGetValue(Describe(candidate), out DateTime since) && now - since < Memory ? since : DateTime.MinValue;
+                // Described once per candidate: this walks the whole list on every attempt, and the
+                // name is needed for the lookup and for both comparisons.
+                string name = Describe(candidate);
+                DateTime failedAt = s_badSince.TryGetValue(name, out DateTime since) && now - since < Memory ? since : DateTime.MinValue;
                 if (best == null
                     || failedAt < bestFailedAt
-                    || (failedAt == bestFailedAt && Describe(best) == s_lastAttempt && Describe(candidate) != s_lastAttempt))
+                    || (failedAt == bestFailedAt && bestName == s_lastAttempt && name != s_lastAttempt))
                 {
                     best = candidate;
+                    bestName = name;
                     bestFailedAt = failedAt;
                 }
             }
 
-            s_lastAttempt = best != null ? Describe(best) : null;
+            s_lastAttempt = bestName;
             return best;
         }
     }
 
     public static void MarkBad(ServerRecord record)
     {
-        lock (Sync)
+        lock (s_gate)
         {
             s_badSince[Describe(record)] = DateTime.UtcNow;
         }
@@ -58,7 +62,7 @@ internal static class ServerMemory
 
     public static void MarkGood(ServerRecord record)
     {
-        lock (Sync)
+        lock (s_gate)
         {
             s_badSince.Remove(Describe(record));
         }
