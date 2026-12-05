@@ -93,7 +93,7 @@ internal static class ServerQuery
         WriteByte(stream, info.MaxPlayers);
         WriteByte(stream, info.Bots);
         stream.WriteByte(info.Dedicated ? (byte)'d' : (byte)'l');
-        stream.WriteByte(OperatingSystem.IsWindows() ? (byte)'w' : (byte)'l');
+        stream.WriteByte(OperatingSystem.IsMacOS() ? (byte)'m' : OperatingSystem.IsWindows() ? (byte)'w' : (byte)'l');
         stream.WriteByte(info.Passworded ? (byte)1 : (byte)0);
         stream.WriteByte(info.Secure ? (byte)1 : (byte)0);
         WriteString(stream, info.Version);

@@ -147,9 +147,19 @@ internal static unsafe class Runtime
 
             // Re-opening our own file by path with RTLD_NODELETE pins it in the loader's namespace.
             string? path = FindMappedPath(anchor);
-            if (path == null && dladdr(anchor, out DlInfo info) != 0 && info.FileName != 0)
+            if (path == null)
             {
-                path = Marshal.PtrToStringUTF8(info.FileName);
+                if (OperatingSystem.IsMacOS())
+                {
+                    if (dladdrLibc(anchor, out DlInfo info) != 0 && info.FileName != 0)
+                    {
+                        path = Marshal.PtrToStringUTF8(info.FileName);
+                    }
+                }
+                else if (dladdr(anchor, out DlInfo info) != 0 && info.FileName != 0)
+                {
+                    path = Marshal.PtrToStringUTF8(info.FileName);
+                }
             }
 
             if (path == null)
@@ -157,7 +167,14 @@ internal static unsafe class Runtime
                 throw new Exception("could not determine the path of this module");
             }
 
-            dlopen(path, RTLD_NOW | RTLD_NODELETE);
+            if (OperatingSystem.IsMacOS())
+            {
+                dlopenLibc(path, RTLD_NOW | RTLD_NODELETE);
+            }
+            else
+            {
+                dlopen(path, RTLD_NOW | RTLD_NODELETE);
+            }
         }
         catch (Exception e)
         {
@@ -286,6 +303,13 @@ internal static unsafe class Runtime
 
     [DllImport("kernel32.dll", ExactSpelling = true, SetLastError = true)]
     private static extern int GetModuleHandleExW(uint dwFlags, nint lpModuleName, out nint phModule);
+
+    // macOS has no libc.so.6: its libc is libSystem and dlopen / dladdr come from there directly.
+    [DllImport("libc", EntryPoint = "dlopen")]
+    private static extern nint dlopenLibc(string filename, int flags);
+
+    [DllImport("libc", EntryPoint = "dladdr")]
+    private static extern int dladdrLibc(nint address, out DlInfo info);
 
     [DllImport("libc.so.6")]
     private static extern nint dlopen(string filename, int flags);

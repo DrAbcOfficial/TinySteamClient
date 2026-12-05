@@ -30,14 +30,11 @@ if(TINYSTEAM_SDK_DIR)
   endif()
 endif()
 
-# An object library: the publish does the linking.
+# An object library: the publish does the linking. 32-bit Windows gets the 32-bit library Valve's
+# 32-bit shim looks for (steamclient.dll); everything else is 64-bit.
 add_library(tinysteam_client OBJECT src/steamclient.cpp)
 
-if(WIN32)
-  if(NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
-    message(FATAL_ERROR "steamclient64 is a 64-bit library; configure the project for x64.")
-  endif()
-else()
+if(NOT WIN32)
   # Nothing of the wrapper is exported but the entry points it marks itself, and it ends up in a
   # shared library.
   set_target_properties(tinysteam_client PROPERTIES
