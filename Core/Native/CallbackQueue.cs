@@ -21,18 +21,12 @@ internal enum CallbackId
 /// pointer to a native copy of the payload, the shim dispatches it, and only then calls
 /// Steam_FreeLastCallback.
 /// </summary>
-internal sealed unsafe class CallbackQueue
+internal sealed unsafe class CallbackQueue(int userHandle)
 {
     private readonly record struct Entry(int User, int Id, nint Payload, int Size);
 
     private readonly Queue<Entry> queue = new();
     private Entry last;
-    private readonly int userHandle;
-
-    public CallbackQueue(int userHandle)
-    {
-        this.userHandle = userHandle;
-    }
 
     /// <summary>Queues a copy of <paramref name="payload"/>, which may live on the caller's stack.</summary>
     public void Post(CallbackId id, ReadOnlySpan<byte> payload)

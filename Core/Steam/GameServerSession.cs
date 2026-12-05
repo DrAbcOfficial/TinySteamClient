@@ -2,7 +2,6 @@ using System.Buffers.Binary;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
-using SteamKit2;
 using TinySteamClient.Native;
 
 namespace TinySteamClient.Steam;
@@ -47,10 +46,10 @@ internal sealed partial class GameServerSession
     public CallbackQueue Callbacks { get; } = new(Runtime.HSteamUser);
 
     private readonly object sync = new();
-    private readonly Dictionary<ulong, Player> players = new();
-    private readonly List<(string Name, string Value)> keyValues = new();
+    private readonly Dictionary<ulong, Player> players = [];
+    private readonly List<(string Name, string Value)> keyValues = [];
     private readonly Queue<(byte[] Data, uint Ip, ushort Port)> outgoing = new();
-    private readonly HashSet<(ulong Nonce, ulong SteamId)> usedTokens = new();
+    private readonly HashSet<(ulong Nonce, ulong SteamId)> usedTokens = [];
     private readonly Queue<((ulong Nonce, ulong SteamId) Token, long UsedAt)> usedTokenOrder = new();
 
     /// <summary>What A2S challenges are made of: nobody but this process can compute one for a sender.</summary>

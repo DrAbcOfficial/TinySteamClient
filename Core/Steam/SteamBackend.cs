@@ -1,10 +1,9 @@
-using System.Collections.Concurrent;
-using System.IO.Hashing;
-using System.Net;
-using System.Runtime.InteropServices;
 using SteamKit2;
 using SteamKit2.Discovery;
 using SteamKit2.Internal;
+using System.Collections.Concurrent;
+using System.IO.Hashing;
+using System.Net;
 
 namespace TinySteamClient.Steam;
 
@@ -52,8 +51,8 @@ internal sealed class SteamBackend : ClientMsgHandler
     private readonly SteamGameServer gameServer;
     private readonly CmServerList serverList = CmServerList.Instance;
     private readonly Action<string, string>? logListener;
-    private readonly BlockingCollection<Action> inbox = new();
-    private readonly object startLock = new();
+    private readonly BlockingCollection<Action> inbox = [];
+    private readonly Lock startLock = new();
     private Thread? thread;
     private volatile bool stopping;
     private volatile bool wantLogOn;
@@ -521,7 +520,7 @@ internal sealed class SteamBackend : ClientMsgHandler
     /// </summary>
     private static IPAddress? ToIPAddress(uint hostOrder)
     {
-        return hostOrder == 0 ? null : new IPAddress(new byte[] { (byte)(hostOrder >> 24), (byte)(hostOrder >> 16), (byte)(hostOrder >> 8), (byte)hostOrder });
+        return hostOrder == 0 ? null : new IPAddress([(byte)(hostOrder >> 24), (byte)(hostOrder >> 16), (byte)(hostOrder >> 8), (byte)hostOrder]);
     }
 
     private static uint ToUInt32(IPAddress? address)
@@ -574,20 +573,12 @@ internal sealed class SteamBackend : ClientMsgHandler
 
     private void SendLegacyTicket(LegacyTicket ticket)
     {
-        byte[] payload;
-        switch (s_ticketMode)
+        byte[] payload = s_ticketMode switch
         {
-            case 1:
-                payload = [.. BitConverter.GetBytes(ticket.Token.Length), .. ticket.Token];
-                break;
-            case 2:
-                payload = ticket.Token;
-                break;
-            default:
-                payload = ticket.Blob;
-                break;
-        }
-
+            1 => [.. BitConverter.GetBytes(ticket.Token.Length), .. ticket.Token],
+            2 => ticket.Token,
+            _ => ticket.Blob,
+        };
         SendAuthList(new CMsgAuthTicket
         {
             steamid = ticket.SteamID,
@@ -633,57 +624,57 @@ internal sealed class SteamBackend : ClientMsgHandler
         switch (packetMsg.MsgType)
         {
             case EMsg.ClientAuthListAck:
-            {
-                // Steam's receipt of the tickets: the CRCs it now holds for this connection.
-                CMsgClientAuthListAck ack = new ClientMsgProtobuf<CMsgClientAuthListAck>(packetMsg, SteamKitProtobuf.Model).Body;
-                Runtime.Log($"Steam: ClientAuthListAck holds {ack.ticket_crc.Count} ticket(s): [{string.Join(", ", ack.ticket_crc.Select(crc => crc.ToString("X8")))}]");
-                break;
-            }
+                {
+                    // Steam's receipt of the tickets: the CRCs it now holds for this connection.
+                    CMsgClientAuthListAck ack = new ClientMsgProtobuf<CMsgClientAuthListAck>(packetMsg, SteamKitProtobuf.Model).Body;
+                    Runtime.Log($"Steam: ClientAuthListAck holds {ack.ticket_crc.Count} ticket(s): [{string.Join(", ", ack.ticket_crc.Select(crc => crc.ToString("X8")))}]");
+                    break;
+                }
 
             case EMsg.GSApprove:
-            {
-                CMsgGSApprove body = new ClientMsgProtobuf<CMsgGSApprove>(packetMsg, SteamKitProtobuf.Model).Body;
-                Runtime.Log($"Steam: GSApprove {body.steam_id} (owner {body.owner_steam_id})");
-                owner.OnClientApproved(body.steam_id, body.owner_steam_id);
-                break;
-            }
+                {
+                    CMsgGSApprove body = new ClientMsgProtobuf<CMsgGSApprove>(packetMsg, SteamKitProtobuf.Model).Body;
+                    Runtime.Log($"Steam: GSApprove {body.steam_id} (owner {body.owner_steam_id})");
+                    owner.OnClientApproved(body.steam_id, body.owner_steam_id);
+                    break;
+                }
 
             case EMsg.GSDeny:
-            {
-                CMsgGSDeny body = new ClientMsgProtobuf<CMsgGSDeny>(packetMsg, SteamKitProtobuf.Model).Body;
-                Runtime.Log($"Steam: GSDeny {body.steam_id} reason {body.edeny_reason} '{body.deny_string}'");
-                owner.OnClientDenied(body.steam_id, body.edeny_reason, body.deny_string);
-                break;
-            }
+                {
+                    CMsgGSDeny body = new ClientMsgProtobuf<CMsgGSDeny>(packetMsg, SteamKitProtobuf.Model).Body;
+                    Runtime.Log($"Steam: GSDeny {body.steam_id} reason {body.edeny_reason} '{body.deny_string}'");
+                    owner.OnClientDenied(body.steam_id, body.edeny_reason, body.deny_string);
+                    break;
+                }
 
             case EMsg.GSKick:
-            {
-                CMsgGSKick body = new ClientMsgProtobuf<CMsgGSKick>(packetMsg, SteamKitProtobuf.Model).Body;
-                Runtime.Log($"Steam: GSKick {body.steam_id} reason {body.edeny_reason}");
-                owner.OnClientKicked(body.steam_id, body.edeny_reason);
-                break;
-            }
+                {
+                    CMsgGSKick body = new ClientMsgProtobuf<CMsgGSKick>(packetMsg, SteamKitProtobuf.Model).Body;
+                    Runtime.Log($"Steam: GSKick {body.steam_id} reason {body.edeny_reason}");
+                    owner.OnClientKicked(body.steam_id, body.edeny_reason);
+                    break;
+                }
 
             case EMsg.GSDisconnectNotice:
-            {
-                CMsgGSDisconnectNotice body = new ClientMsgProtobuf<CMsgGSDisconnectNotice>(packetMsg, SteamKitProtobuf.Model).Body;
-                Runtime.Log($"Steam: user {body.steam_id} lost its Steam connection");
-                break;
-            }
+                {
+                    CMsgGSDisconnectNotice body = new ClientMsgProtobuf<CMsgGSDisconnectNotice>(packetMsg, SteamKitProtobuf.Model).Body;
+                    Runtime.Log($"Steam: user {body.steam_id} lost its Steam connection");
+                    break;
+                }
 
             case EMsg.GameServerOutOfDate:
-            {
-                CMsgGameServerOutOfDate body = new ClientMsgProtobuf<CMsgGameServerOutOfDate>(packetMsg, SteamKitProtobuf.Model).Body;
-                owner.OnRestartRequested(body.message);
-                break;
-            }
+                {
+                    CMsgGameServerOutOfDate body = new ClientMsgProtobuf<CMsgGameServerOutOfDate>(packetMsg, SteamKitProtobuf.Model).Body;
+                    owner.OnRestartRequested(body.message);
+                    break;
+                }
 
             case EMsg.GSGetUserGroupStatusResponse:
-            {
-                MsgGSGetUserGroupStatusResponse body = new ClientMsg<MsgGSGetUserGroupStatusResponse>(packetMsg).Body;
-                owner.OnGroupStatus(body.SteamIdUser.ConvertToUInt64(), body.SteamIdGroup.ConvertToUInt64(), body.ClanRelationship == EClanRelationship.Member, body.ClanRank is EClanRank.Owner or EClanRank.Officer);
-                break;
-            }
+                {
+                    MsgGSGetUserGroupStatusResponse body = new ClientMsg<MsgGSGetUserGroupStatusResponse>(packetMsg).Body;
+                    owner.OnGroupStatus(body.SteamIdUser.ConvertToUInt64(), body.SteamIdGroup.ConvertToUInt64(), body.ClanRelationship == EClanRelationship.Member, body.ClanRank is EClanRank.Owner or EClanRank.Officer);
+                    break;
+                }
         }
     }
 }

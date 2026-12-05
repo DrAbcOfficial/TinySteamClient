@@ -1,9 +1,9 @@
-using System.Globalization;
-using System.Net;
-using System.Net.Sockets;
 using SteamKit2;
 using SteamKit2.Discovery;
 using SteamKit2.Internal;
+using System.Globalization;
+using System.Net;
+using System.Net.Sockets;
 
 namespace TinySteamClient.Steam;
 
@@ -50,7 +50,7 @@ internal sealed class CmServerList : IServerListProvider
             "155.133.249.180:27017",  "155.133.238.179:27017",  "155.133.238.195:27017",  "155.133.244.34:27017",  "155.133.244.50:27017",
     ];
 
-    private static readonly ServerRecord[] s_snapshot = Snapshot.Select(CreateTcp).ToArray();
+    private static readonly ServerRecord[] s_snapshot = [.. Snapshot.Select(CreateTcp)];
     private static readonly CmServerList s_instance = new(DefaultPath());
 
     /// <summary>The list of this process.</summary>
@@ -60,7 +60,7 @@ internal sealed class CmServerList : IServerListProvider
     public event Action? Updated;
 
     private readonly string path;
-    private readonly object gate = new();
+    private readonly Lock gate = new();
     private IReadOnlyCollection<ServerRecord> records;
     private DateTime refreshedAtUtc;
     private int refreshing;
@@ -70,12 +70,12 @@ internal sealed class CmServerList : IServerListProvider
     private CmServerList(string path)
     {
         this.path = path;
-        IReadOnlyCollection<ServerRecord> cached = Load(path);
-        if (cached.Count > 0)
+        ServerRecord[] cached = Load(path);
+        if (cached.Length > 0)
         {
             records = cached;
             refreshedAtUtc = File.GetLastWriteTimeUtc(path);
-            Runtime.Log($"CM server list: {cached.Count} servers from the cache {path}");
+            Runtime.Log($"CM server list: {cached.Length} servers from the cache {path}");
         }
         else
         {
@@ -223,10 +223,9 @@ internal sealed class CmServerList : IServerListProvider
         IReadOnlyCollection<ServerRecord> list = await SteamDirectory.LoadAsync(configuration, token).ConfigureAwait(false);
 
         // The answer mixes "netfilter" (TCP) and websocket entries; this core speaks TCP only.
-        List<ServerRecord> tcp = list
+        List<ServerRecord> tcp = [.. list
             .Where(record => (record.ProtocolTypes & ProtocolTypes.Tcp) != 0)
-            .Select(record => ServerRecord.CreateServer(record.GetHost(), record.GetPort(), ProtocolTypes.Tcp))
-            .ToList();
+            .Select(record => ServerRecord.CreateServer(record.GetHost(), record.GetPort(), ProtocolTypes.Tcp))];
         return tcp.Count > 0 ? tcp : throw new Exception("the Web API listed no TCP servers");
     }
 
@@ -284,7 +283,7 @@ internal sealed class CmServerList : IServerListProvider
         // short: a handful of endpoints near the requester. The snapshot stays behind it as a
         // reserve, so that a list never gets smaller than the built-in one.
         HashSet<string> seen = new(StringComparer.OrdinalIgnoreCase);
-        List<ServerRecord> merged = new(fresh);
+        List<ServerRecord> merged = [.. fresh];
         foreach (ServerRecord record in fresh)
         {
             seen.Add($"{record.GetHost()}:{record.GetPort()}");
@@ -298,7 +297,7 @@ internal sealed class CmServerList : IServerListProvider
             }
         }
 
-        IReadOnlyCollection<ServerRecord> list = merged;
+        var list = merged;
         lock (gate)
         {
             records = list;
@@ -315,15 +314,14 @@ internal sealed class CmServerList : IServerListProvider
     // wrote as well.
     // ---------------------------------------------------------------------------------------
 
-    private static IReadOnlyCollection<ServerRecord> Load(string path)
+    private static ServerRecord[] Load(string path)
     {
         try
         {
             using FileStream stream = File.OpenRead(path);
-            return SteamKitProtobuf.Model.Deserialize<BasicServerList>(stream)
+            return [.. SteamKitProtobuf.Model.Deserialize<BasicServerList>(stream)
                 .Servers
-                .Select(item => ServerRecord.CreateServer(item.Address, item.Port, item.Protocols))
-                .ToArray();
+                .Select(item => ServerRecord.CreateServer(item.Address, item.Port, item.Protocols))];
         }
         catch (Exception e)
         {

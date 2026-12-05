@@ -1,5 +1,4 @@
 using System.Globalization;
-using TinySteamClient.Steam;
 
 namespace TinySteamClient;
 
@@ -12,7 +11,7 @@ internal static class AppIdentity
 {
     private const string FileName = "steam_appid.txt";
 
-    private static readonly object s_lock = new();
+    private static readonly Lock s_lock = new();
     private static uint s_current;
     private static volatile bool s_resolved;
 
@@ -51,8 +50,7 @@ internal static class AppIdentity
                 return;
             }
 
-            uint appId = 0;
-            if (!TryParse(Runtime.GetEnv("TINYSTEAM_APPID"), out appId)
+            if (!TryParse(Runtime.GetEnv("TINYSTEAM_APPID"), out uint appId)
                 && !TryParse(ReadFile(), out appId)
                 && !TryParse(Runtime.GetEnv("SteamAppId"), out appId)
                 && !TryParse(Runtime.GetEnv("SteamGameId"), out appId, mask: 0xFFFFFF))

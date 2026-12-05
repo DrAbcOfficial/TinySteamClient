@@ -1,8 +1,5 @@
-using System.Buffers.Binary;
-using System.Diagnostics;
-using System.Runtime.InteropServices;
-using System.Text;
 using SteamKit2;
+using System.Buffers.Binary;
 using TinySteamClient.Native;
 
 namespace TinySteamClient.Steam;
@@ -19,10 +16,10 @@ internal sealed partial class GameServerSession
     private const int EDenyLoggedInElseWhere = 6;
 
     /// <summary>SteamIDs with an open BeginAuthSession, until EndAuthSession.</summary>
-    private readonly HashSet<ulong> authSessions = new();
+    private readonly HashSet<ulong> authSessions = [];
 
     /// <summary>SteamIDs that were submitted through BeginAuthSession and want a 143 verdict.</summary>
-    private readonly HashSet<ulong> verdictSubscribers = new();
+    private readonly HashSet<ulong> verdictSubscribers = [];
 
     public ServerStatus CaptureStatus()
     {
@@ -133,8 +130,7 @@ internal sealed partial class GameServerSession
             return;
         }
 
-        Span<byte> payload = stackalloc byte[1]; // GSPolicyResponse_t
-        payload[0] = isSecure ? (byte)1 : (byte)0;
+        Span<byte> payload = [isSecure ? (byte)1 : (byte)0]; // GSPolicyResponse_t
         Callbacks.Post(CallbackId.GSPolicyResponse, payload);
     }
 

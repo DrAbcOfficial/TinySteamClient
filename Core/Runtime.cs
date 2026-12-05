@@ -21,8 +21,8 @@ internal static class Runtime
     /// <summary>Consecutive write failures after which the log file is given up on.</summary>
     private const int LogFailuresBeforeGivingUp = 3;
 
-    private static readonly object s_initLock = new();
-    private static readonly object s_logLock = new();
+    private static readonly Lock s_initLock = new();
+    private static readonly Lock s_logLock = new();
     private static GameServerSession? s_gameServer;
     private static CallbackQueue? s_lastCallbacks;
     private static volatile bool s_initialized;
