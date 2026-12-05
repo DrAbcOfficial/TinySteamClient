@@ -58,6 +58,8 @@ if(WIN32)
   set_property(TARGET tinysteam_client PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded")
   target_compile_definitions(tinysteam_client PRIVATE _CRT_SECURE_NO_WARNINGS NOMINMAX WIN32_LEAN_AND_MEAN)
   target_compile_options(tinysteam_client PRIVATE /W4)
+else()
+  target_compile_options(tinysteam_client PRIVATE -Wall -Wextra)
 endif()
 
 # Given the real SDK, prove that include/steamworks.h states the SDK's declarations.
@@ -66,4 +68,7 @@ if(TINYSTEAM_SDK_DIR)
   target_compile_features(tinysteam_steamworks_check PRIVATE cxx_std_17)
   target_include_directories(tinysteam_steamworks_check SYSTEM PRIVATE "${TINYSTEAM_SDK_DIR}")
   target_include_directories(tinysteam_steamworks_check PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+  # ctest --test-dir <build> -R steamworks, with the SDK's directory configured in.
+  enable_testing()
+  add_test(NAME steamworks_check COMMAND tinysteam_steamworks_check)
 endif()

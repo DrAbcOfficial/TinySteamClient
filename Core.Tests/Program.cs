@@ -1,0 +1,45 @@
+namespace TinySteamClient.Tests;
+
+/// <summary>Runs the checks one by one and reports; the exit code is the number of failures, capped at 1.</summary>
+internal static class Program
+{
+    private static int s_passed;
+    private static int s_failed;
+
+    private static int Main()
+    {
+        // Read once, by the static initialisers of the classes under test.
+        Environment.SetEnvironmentVariable("TINYSTEAM_A2S_CHALLENGE", "1");
+        Environment.SetEnvironmentVariable("TINYSTEAM_APPID", "480");
+
+        Run("CoreApi: struct layout", CoreApiTests.Layout);
+        Run("CoreApi: A2S exports", CoreApiTests.Exports);
+        Run("CertificateVerifier", CertificateVerifierTests.Run);
+        Run("LegacyTicket", LegacyTicketTests.Run);
+        Run("ServerQuery: info", ServerQueryTests.Info);
+        Run("ServerQuery: players and rules", ServerQueryTests.PlayersAndRules);
+        Run("ServerQuery: challenge reply", ServerQueryTests.Challenge);
+        Run("PayloadWriter", PayloadWriterTests.Run);
+        Run("GameServerSession", SessionTests.Run);
+        Run("GameServerSession: A2S challenge", SessionTests.Challenge);
+        Run("NativeText, CallbackQueue, Runtime, AppIdentity", SupportTests.Run);
+
+        Console.WriteLine($"{s_passed} passed, {s_failed} failed");
+        return s_failed == 0 ? 0 : 1;
+    }
+
+    private static void Run(string name, Action test)
+    {
+        try
+        {
+            test();
+            s_passed++;
+            Console.WriteLine("PASS " + name);
+        }
+        catch (Exception e)
+        {
+            s_failed++;
+            Console.WriteLine("FAIL " + name + ": " + e.Message);
+        }
+    }
+}

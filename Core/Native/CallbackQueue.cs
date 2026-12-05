@@ -27,7 +27,7 @@ internal sealed unsafe class CallbackQueue
 
     private readonly Queue<Entry> queue = new();
     private Entry last;
-    private int userHandle;
+    private readonly int userHandle;
 
     public CallbackQueue(int userHandle)
     {
@@ -91,7 +91,11 @@ internal sealed unsafe class CallbackQueue
         }
     }
 
-    /// <summary>Drops everything that was queued but never delivered, e.g. after a logoff.</summary>
+    /// <summary>
+    /// Drops everything that was queued but never delivered, e.g. after a logoff. The callback the
+    /// shim was handed last stays: its payload is valid until the matching FreeLastCallback, which
+    /// Runtime.LastCallbacks lets reach this queue after the session is gone.
+    /// </summary>
     public void Clear()
     {
         lock (queue)

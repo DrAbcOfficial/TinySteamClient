@@ -28,6 +28,7 @@ internal sealed class LegacyTicket
     /// <summary>The smallest header there is: no license, no DLC.</summary>
     public const int CertificateHeaderMinLength = 46;
 
+    /// <summary>The certificate's version, 4 for every App Ownership Certificate in a connect blob.</summary>
     public uint Version { get; init; }
 
     /// <summary>The account the certificate was issued to. This is the identity to trust.</summary>
@@ -91,9 +92,19 @@ internal sealed class LegacyTicket
 
         ReadOnlySpan<byte> token = blob.Slice(4, TokenLength);
         ReadOnlySpan<byte> header = certificate[..(int)headerLength];
+
+        // The signature covers the version, so a signed header of another version is a
+        // certificate of another kind: its fields are not the ones read below.
+        uint version = BinaryPrimitives.ReadUInt32LittleEndian(header[4..]);
+        if (version != 4)
+        {
+            error = $"auth blob certificate is version {version}, only 4 is known";
+            return false;
+        }
+
         ticket = new LegacyTicket
         {
-            Version = BinaryPrimitives.ReadUInt32LittleEndian(header[4..]),
+            Version = version,
             SteamID = BinaryPrimitives.ReadUInt64LittleEndian(header[8..]),
             TokenNonce = BinaryPrimitives.ReadUInt64LittleEndian(token),
             TokenSteamID = BinaryPrimitives.ReadUInt64LittleEndian(token[8..]),

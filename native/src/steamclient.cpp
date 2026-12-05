@@ -12,6 +12,8 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 #include "steamworks.h"
@@ -42,6 +44,50 @@ bool OwnsSession(HSteamUser user, HSteamPipe pipe)
 {
     return user != 0 && user == g_user.load(std::memory_order_acquire)
         && pipe == g_pipe.load(std::memory_order_acquire);
+}
+
+// The struct the core fills in for a callback lines up with the one the shim gets.
+static_assert(offsetof(TinySteamCallbackMsg, user) == offsetof(CallbackMsg_t, m_hSteamUser)
+    && offsetof(TinySteamCallbackMsg, id) == offsetof(CallbackMsg_t, m_iCallback)
+    && offsetof(TinySteamCallbackMsg, payload) == offsetof(CallbackMsg_t, m_pubParam)
+    && offsetof(TinySteamCallbackMsg, size) == offsetof(CallbackMsg_t, m_cubParam),
+    "TinySteamCallbackMsg must mirror CallbackMsg_t");
+
+// One object serves every version of an interface whose history is a row of appended methods: a
+// caller built against an older header reaches the same methods through the leading slots of the
+// vtable. Valve's own client works the same way, through one adapter class per version
+// (CAdapterSteamClient006 to 023, CAdapterSteamGameServer002 to 016, CAdapterSteamUtils001 to 011
+// in steamclient64.dll); the ranges below are those sets, cut off at the version this header
+// declares. Anything newer or malformed is refused, and the request is logged.
+bool IsInterfaceVersion(const char* version, const char* name, int oldest, int newest)
+{
+    if (version == nullptr)
+        return false;
+
+    const size_t length = strlen(name);
+    if (strncmp(version, name, length) != 0)
+        return false;
+
+    const char* digits = version + length;
+    if (digits[0] < '0' || digits[0] > '9' || digits[1] < '0' || digits[1] > '9'
+        || digits[2] < '0' || digits[2] > '9' || digits[3] != '\0')
+        return false;
+
+    const int number = (digits[0] - '0') * 100 + (digits[1] - '0') * 10 + (digits[2] - '0');
+    return number >= oldest && number <= newest;
+}
+
+bool IsSteamClientVersion(const char* version) { return IsInterfaceVersion(version, "SteamClient", 6, 23); }
+bool IsGameServerVersion(const char* version) { return IsInterfaceVersion(version, "SteamGameServer", 2, 15); }
+bool IsUtilsVersion(const char* version) { return IsInterfaceVersion(version, "SteamUtils", 1, 11); }
+
+// What the shim asked for, and whether it was served.
+void LogInterfaceRequest(const char* version, bool served)
+{
+    char line[160];
+    std::snprintf(line, sizeof line, "shim asks for \"%s\": %s", version != nullptr ? version : "(null)",
+        served ? "served" : "not available");
+    TinySteam_Log(line);
 }
 
 // The three objects live as long as the process, like the interfaces of Valve's client.
@@ -224,7 +270,22 @@ class CSteamClient final : public ISteamClient
 {
 public:
     HSteamPipe CreateSteamPipe() override { return 0; }        // no IPC pipe to a Steam client exists here
-    bool BReleaseSteamPipe(HSteamPipe hSteamPipe)override { return hSteamPipe == g_pipe.load(); }
+
+    bool BReleaseSteamPipe(HSteamPipe hSteamPipe)override
+    {
+        if (hSteamPipe == 0 || hSteamPipe != g_pipe.load())
+            return false;
+
+        // The pipe is the session. A shim that lets go of the pipe without releasing its user
+        // still gets the session ended, or the next CreateLocalUser would find it taken.
+        const int32_t user = g_user.exchange(0);
+        if (user != 0)
+            TinySteam_ReleaseUser(hSteamPipe, user);
+
+        g_pipe.store(0);
+        return true;
+    }
+
     HSteamUser ConnectToGlobalUser(HSteamPipe)override { return 0; }    // needs a running Steam client
 
     HSteamUser CreateLocalUser(HSteamPipe* phSteamPipe, EAccountType eAccountType) override
@@ -256,26 +317,29 @@ public:
 
     ISteamGameServer* GetISteamGameServer(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) override
     {
-        return OwnsSession(hSteamUser, hSteamPipe) && pchVersion != nullptr
-            && strcmp(pchVersion, STEAMGAMESERVER_INTERFACE_VERSION) == 0 ? &g_gameServer : nullptr;
+        ISteamGameServer* result = GameServerFor(hSteamUser, hSteamPipe, pchVersion);
+        LogInterfaceRequest(pchVersion, result != nullptr);
+        return result;
     }
 
     ISteamUtils* GetISteamUtils(HSteamPipe hSteamPipe, const char* pchVersion) override
     {
-        return hSteamPipe == g_pipe.load() && pchVersion != nullptr && strcmp(pchVersion, STEAMUTILS_INTERFACE_VERSION) == 0
-            ? &g_utils : nullptr;
+        ISteamUtils* result = UtilsFor(hSteamPipe, pchVersion);
+        LogInterfaceRequest(pchVersion, result != nullptr);
+        return result;
     }
 
     void* GetISteamGenericInterface(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) override
     {
         // The SDK shim fetches the game server itself, and SteamUtils, through this one.
-        if (pchVersion == nullptr)
-            return nullptr;
-        if (strcmp(pchVersion, STEAMGAMESERVER_INTERFACE_VERSION) == 0)
-            return GetISteamGameServer(hSteamUser, hSteamPipe, pchVersion);
-        if (strcmp(pchVersion, STEAMUTILS_INTERFACE_VERSION) == 0)
-            return GetISteamUtils(hSteamPipe, pchVersion);
-        return nullptr;
+        void* result = nullptr;
+        if (IsGameServerVersion(pchVersion))
+            result = GameServerFor(hSteamUser, hSteamPipe, pchVersion);
+        else if (IsUtilsVersion(pchVersion))
+            result = UtilsFor(hSteamPipe, pchVersion);
+
+        LogInterfaceRequest(pchVersion, result != nullptr);
+        return result;
     }
 
     void SetLocalIPBinding(const SteamIPAddress_t&, uint16)override {}
@@ -308,24 +372,22 @@ public:
     ISteamParties* GetISteamParties(HSteamUser, HSteamPipe, const char*)override { return nullptr; }
     ISteamRemotePlay* GetISteamRemotePlay(HSteamUser, HSteamPipe, const char*)override { return nullptr; }
     void DestroyAllInterfaces() override {}
+
+private:
+    // The lookups themselves; the public methods log what was asked for.
+    static ISteamGameServer* GameServerFor(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion)
+    {
+        return OwnsSession(hSteamUser, hSteamPipe) && IsGameServerVersion(pchVersion) ? &g_gameServer : nullptr;
+    }
+
+    static ISteamUtils* UtilsFor(HSteamPipe hSteamPipe, const char* pchVersion)
+    {
+        // Pipe 0 is never a pipe, and is what the session leaves behind when it is released.
+        return hSteamPipe != 0 && hSteamPipe == g_pipe.load() && IsUtilsVersion(pchVersion) ? &g_utils : nullptr;
+    }
 };
 
 CSteamClient g_client;
-
-// SteamClient018 to 023 only appended interface getters, so the 023 object answers all of them.
-bool IsSupportedSteamClientVersion(const char* version)
-{
-    static const char* const supported[] = {
-        "SteamClient017", "SteamClient018", "SteamClient019", "SteamClient020", "SteamClient021", "SteamClient022",
-        STEAMCLIENT_INTERFACE_VERSION,
-    };
-    for (const char* candidate : supported)
-    {
-        if (strcmp(version, candidate) == 0)
-            return true;
-    }
-    return false;
-}
 
 } // namespace
 
@@ -342,8 +404,10 @@ bool IsSupportedSteamClientVersion(const char* version)
 TINYSTEAM_EXPORT void* CreateInterface(const char* pchVersion, int* pReturnCode)
 {
     void* result = nullptr;
-    if (pchVersion != nullptr && TinySteam_AbiVersion() == TINYSTEAM_ABI_VERSION && IsSupportedSteamClientVersion(pchVersion))
+    if (TinySteam_AbiVersion() == TINYSTEAM_ABI_VERSION && IsSteamClientVersion(pchVersion))
         result = &g_client;
+
+    LogInterfaceRequest(pchVersion, result != nullptr);
 
     if (pReturnCode != nullptr)
         *pReturnCode = result != nullptr ? 0 : -1;    // IFACE_OK / IFACE_FAILED
@@ -389,11 +453,15 @@ namespace
 // again on the next start. The .NET runtime cannot be unloaded, so this module stays mapped for the
 // life of the process instead; the next load simply returns the same module. Done from a load-time
 // initializer rather than DllMain: the .NET SDK's link step, which puts the wrapper and the runtime
-// into one library, brings the DllMain of its own on Windows.
+// into one library, brings the DllMain of its own on Windows. TINYSTEAM_NOPIN, set to any non-empty
+// value, leaves the module unpinned for hosts that never unload a library.
 struct ModulePin
 {
     ModulePin()
     {
+        if (PinningDisabled())
+            return;
+
 #if defined(_WIN32)
         // The address alone identifies the module; no name lookup is involved.
         HMODULE self = nullptr;
@@ -404,6 +472,19 @@ struct ModulePin
         Dl_info info = {};
         if (dladdr(reinterpret_cast<void*>(this), &info) != 0 && info.dli_fname != nullptr)
             dlopen(info.dli_fname, RTLD_NOW | RTLD_NODELETE);
+#endif
+    }
+
+    static bool PinningDisabled()
+    {
+#if defined(_WIN32)
+        // The return value is the length of the value: non-zero for any non-empty one, whatever
+        // fits into the buffer.
+        char value[2];
+        return GetEnvironmentVariableA("TINYSTEAM_NOPIN", value, sizeof value) != 0;
+#else
+        const char* value = std::getenv("TINYSTEAM_NOPIN");
+        return value != nullptr && value[0] != '\0';
 #endif
     }
 };

@@ -26,35 +26,43 @@ internal static class CertificateVerifier
     private static readonly byte[] s_sha1DigestInfo = Convert.FromHexString("3021300906052b0e03021a05000414");
 
     private static readonly BigInteger s_modulus = ReadBigEndian(Convert.FromHexString(ModulusHex));
+    private static readonly BigInteger s_exponent = new(PublicExponent);
 
     public static bool Verify(ReadOnlySpan<byte> signedData, ReadOnlySpan<byte> signature, out string? reason)
     {
-        if (signature.Length != ModulusBytes)
+        return Verify(signedData, signature, s_modulus, ModulusBytes, s_exponent, out reason);
+    }
+
+    /// <summary>The same check against a key named by the caller; the tests bring their own.</summary>
+    internal static bool Verify(ReadOnlySpan<byte> signedData, ReadOnlySpan<byte> signature, BigInteger modulus, int modulusBytes,
+        BigInteger exponent, out string? reason)
+    {
+        if (signature.Length != modulusBytes)
         {
-            reason = $"certificate signature is {signature.Length} bytes, expected {ModulusBytes}";
+            reason = $"certificate signature is {signature.Length} bytes, expected {modulusBytes}";
             return false;
         }
 
         BigInteger value = ReadBigEndian(signature);
-        if (value >= s_modulus)
+        if (value >= modulus)
         {
             reason = "certificate signature is out of range";
             return false;
         }
 
         // RSASSA-PKCS1-v1_5: EM = 0x00 0x01 PS 0x00 DigestInfo || hash, with PS being 0xFF bytes.
-        int padding = ModulusBytes - 3 - s_sha1DigestInfo.Length - SHA1.HashSizeInBytes;
-        byte[] expected = new byte[ModulusBytes];
+        int padding = modulusBytes - 3 - s_sha1DigestInfo.Length - SHA1.HashSizeInBytes;
+        byte[] expected = new byte[modulusBytes];
         expected[1] = 0x01;
         expected.AsSpan(2, padding).Fill(0xFF);
         s_sha1DigestInfo.CopyTo(expected.AsSpan(3 + padding));
         SHA1.HashData(signedData).CopyTo(expected.AsSpan(3 + padding + s_sha1DigestInfo.Length));
 
-        byte[] encoded = BigInteger.ModPow(value, PublicExponent, s_modulus)
+        byte[] encoded = BigInteger.ModPow(value, exponent, modulus)
             .ToByteArray(isUnsigned: true, isBigEndian: true);
-        Span<byte> block = stackalloc byte[ModulusBytes];
+        Span<byte> block = stackalloc byte[modulusBytes];
         block.Clear();
-        encoded.CopyTo(block[(ModulusBytes - encoded.Length)..]);
+        encoded.CopyTo(block[(modulusBytes - encoded.Length)..]);
 
         if (!CryptographicOperations.FixedTimeEquals(block, expected))
         {

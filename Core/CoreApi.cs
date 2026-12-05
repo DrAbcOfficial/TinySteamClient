@@ -13,7 +13,7 @@ namespace TinySteamClient;
 internal static unsafe class CoreApi
 {
     /// <summary>Must equal TINYSTEAM_ABI_VERSION in tinysteam.h.</summary>
-    private const uint AbiVersion = 1;
+    private const uint AbiVersion = 2;
 
     private const int EBeginAuthSessionResultInvalidTicket = 1;
 
@@ -27,8 +27,12 @@ internal static unsafe class CoreApi
         public int Size;
     }
 
-    /// <summary>tinysteam.h TinySteamIPAddress: IPv4 in the first four bytes (host order), then the type.</summary>
-    [StructLayout(LayoutKind.Sequential)]
+    /// <summary>
+    /// tinysteam.h TinySteamIPAddress: IPv4 in the first four bytes (host order), then the type.
+    /// Pack = 4 keeps the struct at the 20 bytes of the native one: with the default packing the
+    /// two 8-byte members align it to 24, and the caller only owns 20 (CoreApiTests checks the size).
+    /// </summary>
+    [StructLayout(LayoutKind.Sequential, Pack = 4)]
     public struct IPAddress
     {
         public ulong Low;
@@ -42,6 +46,16 @@ internal static unsafe class CoreApi
 
     [UnmanagedCallersOnly(EntryPoint = "TinySteam_AbiVersion")]
     public static uint GetAbiVersion() => AbiVersion;
+
+    [UnmanagedCallersOnly(EntryPoint = "TinySteam_Log")]
+    public static void Log(nint message)
+    {
+        string? text = NativeText.Read(message);
+        if (text != null)
+        {
+            Runtime.Log(text);
+        }
+    }
 
     [UnmanagedCallersOnly(EntryPoint = "TinySteam_CreateLocalUser")]
     public static int CreateLocalUser(int* outPipe, int accountType)
@@ -108,10 +122,12 @@ internal static unsafe class CoreApi
     {
         try
         {
-            GameServerSession? session = Runtime.GameServer;
-            if (session != null && pipe == Runtime.HSteamPipe)
+            // A session that was released between BGetCallback and this call still owns the payload
+            // the shim was handed: the queue of the latest session stays reachable for it.
+            CallbackQueue? callbacks = Runtime.GameServer?.Callbacks ?? Runtime.LastCallbacks;
+            if (callbacks != null && pipe == Runtime.HSteamPipe)
             {
-                session.Callbacks.Release();
+                callbacks.Release();
             }
         }
         catch (Exception e)
@@ -212,8 +228,17 @@ internal static unsafe class CoreApi
             return EBeginAuthSessionResultInvalidTicket;
         }
 
-        return Safe("BeginAuthSession", EBeginAuthSessionResultInvalidTicket,
-            s => s.BeginAuthSession(new ReadOnlySpan<byte>((void*)ticket, ticketSize), steamId));
+        try
+        {
+            GameServerSession? session = Runtime.GameServer;
+            return session != null
+                ? session.BeginAuthSession(new ReadOnlySpan<byte>((void*)ticket, ticketSize), steamId)
+                : EBeginAuthSessionResultInvalidTicket;
+        }
+        catch (Exception e)
+        {
+            return Failed("BeginAuthSession", e, EBeginAuthSessionResultInvalidTicket);
+        }
     }
 
     [UnmanagedCallersOnly(EntryPoint = "TinySteam_GS_EndAuthSession")]
@@ -246,8 +271,15 @@ internal static unsafe class CoreApi
             return 0;
         }
 
-        return Safe("HandleIncomingPacket", 0,
-            s => s.HandleIncomingPacket(new ReadOnlySpan<byte>((void*)data, size), srcIp, srcPort) ? 1 : 0);
+        try
+        {
+            GameServerSession? session = Runtime.GameServer;
+            return session != null && session.HandleIncomingPacket(new ReadOnlySpan<byte>((void*)data, size), srcIp, srcPort) ? 1 : 0;
+        }
+        catch (Exception e)
+        {
+            return Failed("HandleIncomingPacket", e, 0);
+        }
     }
 
     [UnmanagedCallersOnly(EntryPoint = "TinySteam_GS_GetNextOutgoingPacket")]

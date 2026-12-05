@@ -64,6 +64,7 @@ internal sealed class CmServerList : IServerListProvider
     private IReadOnlyCollection<ServerRecord> records;
     private DateTime refreshedAtUtc;
     private int refreshing;
+    private int refreshWanted;
     private CancellationTokenSource? cancellation;
 
     private CmServerList(string path)
@@ -126,11 +127,21 @@ internal sealed class CmServerList : IServerListProvider
     // Background refresh
     // ---------------------------------------------------------------------------------------
 
-    /// <summary>Asks the Web API for the current list, unless it is fresh or a refresh is already running.</summary>
+    /// <summary>
+    /// Asks the Web API for the current list, unless it is fresh or a refresh is already running.
+    /// A request that finds one running is remembered: the session that cancelled it (a restart
+    /// ends the refresh of the one before) must not leave the next one without a refresh.
+    /// </summary>
     public void StartRefresh()
     {
-        if (!NeedsRefresh || Interlocked.CompareExchange(ref refreshing, 1, 0) != 0)
+        if (!NeedsRefresh)
         {
+            return;
+        }
+
+        if (Interlocked.CompareExchange(ref refreshing, 1, 0) != 0)
+        {
+            Volatile.Write(ref refreshWanted, 1);
             return;
         }
 
@@ -190,6 +201,12 @@ internal sealed class CmServerList : IServerListProvider
             Interlocked.CompareExchange(ref cancellation, null, source);
             source.Dispose();
             Interlocked.Exchange(ref refreshing, 0);
+
+            // Somebody asked while this one was running: go again unless the list is fresh by now.
+            if (Interlocked.Exchange(ref refreshWanted, 0) == 1)
+            {
+                StartRefresh();
+            }
         }
     }
 
@@ -325,7 +342,13 @@ internal sealed class CmServerList : IServerListProvider
         {
             try
             {
-                Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+                // A bare file name has no directory to create.
+                string? directory = Path.GetDirectoryName(path);
+                if (!string.IsNullOrEmpty(directory))
+                {
+                    Directory.CreateDirectory(directory);
+                }
+
                 string temporary = path + ".tmp";
                 BasicServerList list = new();
                 foreach (ServerRecord endpoint in endpoints)

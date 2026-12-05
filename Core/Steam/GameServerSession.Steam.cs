@@ -12,10 +12,14 @@ internal sealed partial class GameServerSession
 {
     private const int EBeginAuthSessionResultOK = 0;
     private const int EBeginAuthSessionResultInvalidTicket = 1;
+    private const int EBeginAuthSessionResultDuplicateRequest = 2;
 
     private const int EDenyNoLicense = 4;
     private const int EDenyCheater = 5;
     private const int EDenyLoggedInElseWhere = 6;
+
+    /// <summary>SteamIDs with an open BeginAuthSession, until EndAuthSession.</summary>
+    private readonly HashSet<ulong> authSessions = new();
 
     /// <summary>SteamIDs that were submitted through BeginAuthSession and want a 143 verdict.</summary>
     private readonly HashSet<ulong> verdictSubscribers = new();
@@ -28,7 +32,11 @@ internal sealed partial class GameServerSession
         }
     }
 
-    /// <summary>True when the heartbeat is due or a burst of state changes has settled.</summary>
+    /// <summary>
+    /// True when the heartbeat is due, or when the state changed since the last status went out
+    /// and StatusSettleMilliseconds have passed since the first of those changes: a burst is
+    /// reported once, and a steady stream of changes at most once per interval.
+    /// </summary>
     public bool TakeStatusSendRequest()
     {
         long now = NowMilliseconds;

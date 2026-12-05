@@ -22,6 +22,9 @@ internal sealed partial class GameServerSession
     private const int TokenMemoryMilliseconds = 30 * 60_000;
     private const int MaxRememberedTokens = 4096;
 
+    /// <summary>How long an A2S challenge stays valid; a request is accepted in the slice it was issued in and the next.</summary>
+    private const long ChallengeLifetimeMilliseconds = 30_000;
+
     /// <summary>Largest blob the engine may hand over in a single call: a connect blob or a server browser query.</summary>
     public const int MaxBlobBytes = 1024;
 
@@ -30,6 +33,7 @@ internal sealed partial class GameServerSession
 
     private static readonly bool s_a2sAlways = Runtime.GetEnv("TINYSTEAM_A2S_ALWAYS") != null;
     private static readonly bool s_a2sLegacy = Runtime.GetEnv("TINYSTEAM_A2S_LEGACY") != null;
+    private static readonly bool s_a2sChallenge = Runtime.GetEnv("TINYSTEAM_A2S_CHALLENGE") != null;
     private static readonly byte s_protocol = (byte)Math.Clamp(Runtime.GetEnvInt("TINYSTEAM_PROTOCOL", 48), 0, 255);
 
     /// <summary>The player record behind each SteamID the game told us about.</summary>
@@ -48,6 +52,9 @@ internal sealed partial class GameServerSession
     private readonly Queue<(byte[] Data, uint Ip, ushort Port)> outgoing = new();
     private readonly HashSet<(ulong Nonce, ulong SteamId)> usedTokens = new();
     private readonly Queue<((ulong Nonce, ulong SteamId) Token, long UsedAt)> usedTokenOrder = new();
+
+    /// <summary>What A2S challenges are made of: nobody but this process can compute one for a sender.</summary>
+    private readonly byte[] challengeKey = RandomNumberGenerator.GetBytes(32);
 
     private SteamBackend? backend;
     private bool disposed;
@@ -288,10 +295,25 @@ internal sealed partial class GameServerSession
                 return EBeginAuthSessionResultOK;
             }
 
+            // A session of this user is still open: only EndAuthSession closes it.
+            if (!authSessions.Add(steamId))
+            {
+                return EBeginAuthSessionResultDuplicateRequest;
+            }
+
             verdictSubscribers.Add(steamId);
         }
 
-        target?.SubmitRawTicket(steamId, ticket.ToArray(), app);
+        try
+        {
+            target?.SubmitRawTicket(steamId, ticket.ToArray(), app);
+        }
+        catch (Exception)
+        {
+            EndAuthSession(steamId);
+            throw;
+        }
+
         return EBeginAuthSessionResultOK;
     }
 
@@ -299,6 +321,7 @@ internal sealed partial class GameServerSession
     {
         lock (sync)
         {
+            authSessions.Remove(steamId);
             verdictSubscribers.Remove(steamId);
         }
     }
@@ -355,6 +378,7 @@ internal sealed partial class GameServerSession
 
             steamId = ticket.SteamID;
             players[ticket.SteamID] = new Player { ConnectedAt = Stopwatch.GetTimestamp() };
+            MarkStatusDirty();
         }
 
         Runtime.Log($"SendUserConnectAndAuthenticate: steamID={ticket.SteamID:X17} app={ticket.AppId} from {FormatAddress(clientIp)}, handing ticket to Steam");
@@ -369,6 +393,7 @@ internal sealed partial class GameServerSession
         {
             ulong steamId = (1ul << 56) | (4ul << 52) | (1ul << 32) | nextBotAccount++;
             players[steamId] = new Player { ConnectedAt = Stopwatch.GetTimestamp() };
+            MarkStatusDirty();
             return steamId;
         }
     }
@@ -377,7 +402,10 @@ internal sealed partial class GameServerSession
     {
         lock (sync)
         {
-            players.Remove(steamId);
+            if (players.Remove(steamId))
+            {
+                MarkStatusDirty();
+            }
         }
     }
 
@@ -449,11 +477,17 @@ internal sealed partial class GameServerSession
                 return 0;
             }
 
-            int length = Math.Min(packet.Data.Length, buffer.Length);
-            packet.Data.AsSpan(0, length).CopyTo(buffer);
+            // A reply cut short is not a reply: drop it rather than send a malformed one.
+            if (packet.Data.Length > buffer.Length)
+            {
+                Runtime.Log($"outgoing packet of {packet.Data.Length} bytes dropped, the engine offers {buffer.Length}");
+                return 0;
+            }
+
+            packet.Data.CopyTo(buffer);
             ip = packet.Ip;
             port = packet.Port;
-            return length;
+            return packet.Data.Length;
         }
     }
 
@@ -473,7 +507,7 @@ internal sealed partial class GameServerSession
             case ServerQuery.A2S_INFO:
                 // A bare 'T' is the pre-Source request; the real client ignores it. Whatever
                 // follows the key (its null terminator, a challenge) does not matter: like the
-                // real client and TinyHalflifeServer, every query is answered outright.
+                // real client, every query is answered outright.
                 if (payload.Length < ServerQuery.InfoRequest.Length
                     || !payload[..ServerQuery.InfoRequest.Length].SequenceEqual(ServerQuery.InfoRequest))
                 {
@@ -485,6 +519,17 @@ internal sealed partial class GameServerSession
 
             case ServerQuery.A2S_PLAYER:
             case ServerQuery.A2S_RULES:
+                if (s_a2sChallenge)
+                {
+                    switch (CheckChallenge(in request))
+                    {
+                        case Challenge.Issued:
+                            return true;
+                        case Challenge.Refused:
+                            return false;
+                    }
+                }
+
                 if (type == ServerQuery.A2S_PLAYER)
                 {
                     Enqueue(ServerQuery.PlayerReply(CapturePlayers()), request.Ip, request.Port);
@@ -502,6 +547,70 @@ internal sealed partial class GameServerSession
             default:
                 return false;
         }
+    }
+
+    private enum Challenge
+    {
+        /// <summary>The request echoes a challenge of this sender: it gets its reply.</summary>
+        Accepted,
+
+        /// <summary>The request has no challenge yet: it was answered with one.</summary>
+        Issued,
+
+        /// <summary>The request carries a challenge that is not this sender's: it gets nothing.</summary>
+        Refused,
+    }
+
+    /// <summary>
+    /// With TINYSTEAM_A2S_CHALLENGE set, A2S_PLAYER and A2S_RULES answer only a request that echoes
+    /// the challenge sent for it (S2A_CHALLENGE); a request without one gets the challenge, a
+    /// request with a wrong one nothing. The real client does not ask for a challenge. The
+    /// handshake is what keeps a nine-byte query from turning into a kilobyte reply for a forged
+    /// source address.
+    /// </summary>
+    private Challenge CheckChallenge(in Packet request)
+    {
+        long slice = NowMilliseconds / ChallengeLifetimeMilliseconds;
+        uint offered = request.Data.Length >= 9
+            ? BinaryPrimitives.ReadUInt32LittleEndian(request.Data[5..])
+            : ServerQuery.NoChallenge;
+
+        if (offered == ServerQuery.NoChallenge)
+        {
+            Enqueue(ServerQuery.ChallengeReply(ChallengeFor(request.Ip, request.Port, slice)), request.Ip, request.Port);
+            return Challenge.Issued;
+        }
+
+        // The slice may have rolled over since the challenge was handed out.
+        return SameChallenge(offered, ChallengeFor(request.Ip, request.Port, slice))
+            || SameChallenge(offered, ChallengeFor(request.Ip, request.Port, slice - 1))
+            ? Challenge.Accepted
+            : Challenge.Refused;
+    }
+
+    /// <summary>The challenge of a sender in a time slice: it takes the key of this process to compute it.</summary>
+    private uint ChallengeFor(uint ip, ushort port, long slice)
+    {
+        Span<byte> input = stackalloc byte[16];
+        BinaryPrimitives.WriteUInt32LittleEndian(input, ip);
+        BinaryPrimitives.WriteUInt16LittleEndian(input[4..], port);
+        BinaryPrimitives.WriteInt64LittleEndian(input[8..], slice);
+
+        Span<byte> hash = stackalloc byte[32];
+        HMACSHA256.HashData(challengeKey, input, hash);
+        uint challenge = BinaryPrimitives.ReadUInt32LittleEndian(hash);
+
+        // 0xFFFFFFFF is the protocol's "no challenge yet", and never one that is handed out.
+        return challenge == ServerQuery.NoChallenge ? challenge - 1 : challenge;
+    }
+
+    private static bool SameChallenge(uint offered, uint expected)
+    {
+        Span<byte> left = stackalloc byte[4];
+        Span<byte> right = stackalloc byte[4];
+        BinaryPrimitives.WriteUInt32LittleEndian(left, offered);
+        BinaryPrimitives.WriteUInt32LittleEndian(right, expected);
+        return CryptographicOperations.FixedTimeEquals(left, right);
     }
 
     private void Enqueue(byte[] packet, uint ip, ushort port)
