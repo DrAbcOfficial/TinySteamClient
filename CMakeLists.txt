@@ -2,15 +2,18 @@ cmake_minimum_required(VERSION 3.21)
 
 project(TinySteamClient LANGUAGES CXX)
 
-# TinySteamClient as one CMake project: the .NET core and the C++ wrapper that the Steamworks SDK
-# shim loads, meeting in the C ABI of include/tinysteam.h.
+# TinySteamClient as one CMake project that produces one file: steamclient64.dll on Windows,
+# steamclient.so elsewhere. The .NET core (Core/TinySteamClient.csproj, Native AOT) and the C++
+# wrapper that the Steamworks SDK shim loads (native/) meet in the C ABI of include/tinysteam.h and
+# are linked into that file by the .NET SDK itself.
 #
-#   tinysteam_core     publishes Core/TinySteamClient.csproj (Native AOT) into <build>/core
-#   tinysteam_client   the wrapper in native/, built against the core's import library
+#   tinysteam_client   compiles the wrapper in native/ to an object file
+#   tinysteam_core     publishes the core; the publish links the wrapper's object file and the
+#                     runtime into <build>/core/steamclient64.dll
 #
-# cmake --build publishes the core first and then builds the wrapper; cmake --install puts the two
-# files side by side, ready to drop next to the server executable. build.cmd (Windows) and build.sh
-# (Linux) do exactly that and collect the result in dist/.
+# cmake --build builds the wrapper first and then publishes; cmake --install puts the file next to
+# the server executable. build.cmd (Windows) and build.sh (Linux) do exactly that and collect the
+# result in dist/.
 
 # The dotnet executable that publishes the core: DOTNET names it, otherwise it is looked up in PATH.
 if(DEFINED ENV{DOTNET})
@@ -30,26 +33,32 @@ else()
   message(FATAL_ERROR "TinySteamClient is published for win-x64 and linux-x64, not for ${CMAKE_SYSTEM_NAME}.")
 endif()
 
-# Where the core is published and linked from. Configured on its own (cmake -S native), native/ reads
-# the same variable to find the core that was published here.
-set(TINYSTEAM_CORE_DIR "${CMAKE_BINARY_DIR}/core" CACHE PATH "Directory the .NET core is published to and linked from")
-# The target native/ waits for, so that the core need not exist at configure time.
-set(TINYSTEAM_CORE_TARGET tinysteam_core)
+# Where the library is published to.
+set(TINYSTEAM_CORE_DIR "${CMAKE_BINARY_DIR}/core" CACHE PATH "Directory steamclient64.dll / steamclient.so is published to")
 
-set(TINYSTEAM_PUBLISH
-  COMMAND "${TINYSTEAM_DOTNET}" publish "${CMAKE_CURRENT_SOURCE_DIR}/Core/TinySteamClient.csproj"
-          -c Release -r "${TINYSTEAM_RID}" -o "${TINYSTEAM_CORE_DIR}" --nologo -v q)
-if(NOT WIN32)
-  # NativeAOT names the library after the assembly, without the usual lib prefix. The linker wants it.
-  list(APPEND TINYSTEAM_PUBLISH
-    COMMAND "${CMAKE_COMMAND}" -E rename "${TINYSTEAM_CORE_DIR}/TinySteamCore.so" "${TINYSTEAM_CORE_DIR}/libTinySteamCore.so"
-    COMMAND "${CMAKE_COMMAND}" -E rm -f "${TINYSTEAM_CORE_DIR}/TinySteamCore.so.dbg")
+# The file a game ships: the name the SDK shim asks for.
+if(WIN32)
+  set(TINYSTEAM_CLIENT_BINARY "steamclient64.dll")
+else()
+  set(TINYSTEAM_CLIENT_BINARY "steamclient.so")
 endif()
 
-# Runs on every build; dotnet itself skips what is up to date.
-add_custom_target(tinysteam_core ${TINYSTEAM_PUBLISH}
-  WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
-  COMMENT "Publishing the .NET core (${TINYSTEAM_RID})"
-  VERBATIM)
-
 add_subdirectory(native)
+
+# The wrapper's object file goes to the publish, which links it into the library together with the
+# core. The final link is the .NET SDK's own: its build targets know the runtime libraries and the
+# linker flags, none of which is repeated here. Runs on every build; dotnet itself skips what is up
+# to date, and a change to the wrapper alone only relinks.
+add_custom_target(tinysteam_core ALL
+  COMMAND "${TINYSTEAM_DOTNET}" publish "${CMAKE_CURRENT_SOURCE_DIR}/Core/TinySteamClient.csproj"
+          -c Release -r "${TINYSTEAM_RID}" -o "${TINYSTEAM_CORE_DIR}" --nologo -v q
+          "-p:NativeBinary=${TINYSTEAM_CORE_DIR}/${TINYSTEAM_CLIENT_BINARY}"
+          "-p:TINYSTEAM_WRAPPER_OBJ=$<TARGET_OBJECTS:tinysteam_client>"
+          "-p:IlcExportUnmanagedEntrypoints=false"
+  WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+  COMMENT "Publishing the core and the wrapper as one ${TINYSTEAM_CLIENT_BINARY} (${TINYSTEAM_RID})"
+  VERBATIM)
+add_dependencies(tinysteam_core tinysteam_client)
+
+# Next to the server executable. The .pdb / .dbg the SDK writes beside it stay in the build tree.
+install(FILES "${TINYSTEAM_CORE_DIR}/${TINYSTEAM_CLIENT_BINARY}" DESTINATION .)

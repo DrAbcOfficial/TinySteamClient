@@ -1,8 +1,10 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
-  <!-- The core of the replacement for Valve's steamclient64.dll / steamclient.so: a Native AOT
-       library that talks to Steam through SteamKit2 and exports a plain C ABI (include/tinysteam.h).
-       The C++ wrapper in native/ turns that ABI into the Steamworks interfaces the SDK shim loads. -->
+  <!-- The core of the replacement for Valve's steamclient64.dll / steamclient.so: Native AOT code that
+       talks to Steam through SteamKit2 behind a plain C ABI (include/tinysteam.h). The C++ wrapper in
+       native/ turns that ABI into the Steamworks interfaces the SDK shim loads, and the two are one
+       file: CMake compiles the wrapper to an object file and names it in TINYSTEAM_WRAPPER_OBJ, and
+       the SDK's link step puts it and the runtime into this library. -->
   <PropertyGroup>
     <TargetFramework>net10.0</TargetFramework>
     <Nullable>enable</Nullable>
@@ -23,11 +25,20 @@
     <IlcGenerateStackTraceData>false</IlcGenerateStackTraceData>
   </PropertyGroup>
 
-  <!-- The C++ wrapper in native/ links against the import library the linker emits for the exports. -->
-  <Target Name="PublishImportLibrary" AfterTargets="Publish"
-          Condition="'$(NativeLib)' == 'Shared' and '$(NativeOutputPath)' != '' and $([MSBuild]::IsOSPlatform('Windows'))">
-    <Copy SourceFiles="$(NativeOutputPath)$(TargetName).lib" DestinationFolder="$(PublishDir)" SkipUnchangedFiles="true" />
-  </Target>
+  <ItemGroup>
+    <NativeLibrary Include="$(TINYSTEAM_WRAPPER_OBJ)" Condition="'$(TINYSTEAM_WRAPPER_OBJ)' != ''" />
+  </ItemGroup>
+
+  <!-- The entry points the SDK shim resolves from the finished library. On Windows they come out of
+       the wrapper's __declspec(dllexport); elsewhere the SDK's version script keeps in only what ilc
+       writes down, so name them for it. -->
+  <ItemGroup Condition="'$(TINYSTEAM_WRAPPER_OBJ)' != '' and '$(TargetOS)' != 'win'">
+    <IlcArg Include="--export-dynamic-symbol:CreateInterface" />
+    <IlcArg Include="--export-dynamic-symbol:Steam_BGetCallback" />
+    <IlcArg Include="--export-dynamic-symbol:Steam_FreeLastCallback" />
+    <IlcArg Include="--export-dynamic-symbol:Steam_GetAPICallResult" />
+    <IlcArg Include="--export-dynamic-symbol:Steam_ReleaseThreadLocalMemory" />
+  </ItemGroup>
 
   <ItemGroup>
     <!-- The newest SteamKit2 on nuget.org. 4.0.0 is still in beta there, hence the pre-release version. -->

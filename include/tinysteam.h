@@ -1,10 +1,11 @@
 /*
  * TinySteamCore - the C ABI of the .NET core inside TinySteamClient.
  *
- * The core is a Native AOT library (TinySteamCore.dll / libTinySteamCore.so) that talks to Steam
- * through SteamKit. This header is its complete native surface: plain functions with integer and
- * pointer arguments, nothing that depends on a C++ compiler. The C++ wrapper in native/ builds the
- * Steamworks interface objects on top of it, so every C++ calling convention stays with the compiler.
+ * The core is Native AOT code that talks to Steam through SteamKit, linked into the same library as
+ * its user (steamclient64.dll / steamclient.so). This header is its complete native surface: plain
+ * functions with integer and pointer arguments, nothing that depends on a C++ compiler. The C++
+ * wrapper in native/ builds the Steamworks interface objects on top of it, so every C++ calling
+ * convention stays with the compiler.
  *
  * Every function may be called from any thread and never raises. A game server session is created by
  * TinySteam_CreateLocalUser and identified by the (pipe, user) pair it hands out. The TinySteam_GS_*
@@ -16,7 +17,11 @@
 
 #include <stdint.h>
 
-#if defined(_WIN32)
+/* TINYSTEAM_STATIC: the core is linked into the library, so its functions are neither imported
+   nor exported. The other spellings are for a core built as a library of its own. */
+#if defined(TINYSTEAM_STATIC)
+#define TINYSTEAM_API
+#elif defined(_WIN32)
 #if defined(TINYSTEAM_CORE_EXPORTS)
 #define TINYSTEAM_API __declspec(dllexport)
 #else
