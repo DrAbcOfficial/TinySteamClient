@@ -1,0 +1,37 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- The core of the replacement for Valve's steamclient64.dll / steamclient.so: a Native AOT
+       library that talks to Steam through SteamKit2 and exports a plain C ABI (include/tinysteam.h).
+       The C++ wrapper in native/ turns that ABI into the Steamworks interfaces the SDK shim loads. -->
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <LangVersion>latest</LangVersion>
+    <RootNamespace>TinySteamClient</RootNamespace>
+    <AssemblyName>TinySteamCore</AssemblyName>
+    <Version>0.1.0</Version>
+    <SelfContained>true</SelfContained>
+    <PublishAot>true</PublishAot>
+    <NativeLib>Shared</NativeLib>
+    <StripSymbols>true</StripSymbols>
+    <Optimize>true</Optimize>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <UseSystemResourceKeys>true</UseSystemResourceKeys>
+    <StackTraceSupport>false</StackTraceSupport>
+    <IlcGenerateStackTraceData>false</IlcGenerateStackTraceData>
+  </PropertyGroup>
+
+  <!-- The C++ wrapper in native/ links against the import library the linker emits for the exports. -->
+  <Target Name="PublishImportLibrary" AfterTargets="Publish"
+          Condition="'$(NativeLib)' == 'Shared' and '$(NativeOutputPath)' != '' and $([MSBuild]::IsOSPlatform('Windows'))">
+    <Copy SourceFiles="$(NativeOutputPath)$(TargetName).lib" DestinationFolder="$(PublishDir)" SkipUnchangedFiles="true" />
+  </Target>
+
+  <ItemGroup>
+    <!-- The newest SteamKit2 on nuget.org. 4.0.0 is still in beta there, hence the pre-release version. -->
+    <PackageReference Include="SteamKit2" Version="4.0.0-beta.2" />
+  </ItemGroup>
+
+</Project>

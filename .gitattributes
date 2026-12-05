@@ -1,0 +1,10 @@
+# Text files are stored with LF; Windows batch files need CRLF to be runnable.
+* text=auto
+*.sh text eol=lf
+*.cmd text eol=crlf
+*.bat text eol=crlf
+
+*.dll binary
+*.lib binary
+*.so binary
+*.nupkg binary
