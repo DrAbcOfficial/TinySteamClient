@@ -25,6 +25,16 @@
     <IlcGenerateStackTraceData>false</IlcGenerateStackTraceData>
   </PropertyGroup>
 
+  <!-- Build-time constants. CMake generates them from Core/BuildConstants.cs.in and names the file
+       here; the defaults in Core/BuildConstants.cs are compiled only without it. -->
+  <PropertyGroup Condition="'$(TINYSTEAM_CONSTANTS_FILE)' != ''">
+    <DefineConstants>$(DefineConstants);TINYSTEAM_BUILD_CONSTANTS</DefineConstants>
+  </PropertyGroup>
+
+  <ItemGroup Condition="'$(TINYSTEAM_CONSTANTS_FILE)' != ''">
+    <Compile Include="$(TINYSTEAM_CONSTANTS_FILE)" />
+  </ItemGroup>
+
   <ItemGroup>
     <NativeLibrary Include="$(TINYSTEAM_WRAPPER_OBJ)" Condition="'$(TINYSTEAM_WRAPPER_OBJ)' != ''" />
   </ItemGroup>

@@ -19,10 +19,10 @@ namespace TinySteamClient.Steam;
 internal sealed partial class GameServerSession
 {
     /// <summary>How many server-browser replies may wait for the engine; a flood beyond that is dropped.</summary>
-    internal const int MaxQueuedPackets = 256;
+    internal const int MaxQueuedPackets = BuildConstants.A2SMaxQueuedPackets;
 
     /// <summary>How long an A2S challenge stays valid; a request is accepted in the slice it was issued in and the next.</summary>
-    private const long ChallengeLifetimeMilliseconds = 30_000;
+    private const long ChallengeLifetimeMilliseconds = BuildConstants.A2SChallengeSeconds * 1000L;
 
     private static readonly bool s_a2sAlways = Runtime.GetEnv("TINYSTEAM_A2S_ALWAYS") != null;
     private static readonly bool s_a2sLegacy = Runtime.GetEnv("TINYSTEAM_A2S_LEGACY") != null;

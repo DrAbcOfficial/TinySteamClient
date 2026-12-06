@@ -32,14 +32,14 @@ internal sealed partial class GameServerSession
     private const int StatusSettleMilliseconds = 5000;
 
     /// <summary>How long a game connect token is remembered after it was used once.</summary>
-    private const int TokenMemoryMilliseconds = 30 * 60_000;
-    private const int MaxRememberedTokens = 4096;
+    private const int TokenMemoryMilliseconds = BuildConstants.TokenMemoryMinutes * 60_000;
+    private const int MaxRememberedTokens = BuildConstants.MaxRememberedTokens;
 
     /// <summary>Largest blob the engine may hand over in a single call: a connect blob or a server browser query.</summary>
-    public const int MaxBlobBytes = 1024;
+    public const int MaxBlobBytes = BuildConstants.MaxBlobBytes;
 
     /// <summary>Largest ticket handed to BeginAuthSession.</summary>
-    public const int MaxTicketBytes = 4096;
+    public const int MaxTicketBytes = BuildConstants.MaxTicketBytes;
 
     /// <summary>The player record behind each SteamID the game told us about.</summary>
     private sealed class Player

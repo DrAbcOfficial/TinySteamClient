@@ -20,13 +20,24 @@ namespace TinySteamClient.Steam.Network;
 /// </remarks>
 internal sealed class CmServerList : IServerListProvider
 {
-    /// <summary>How long a list is used as it is before the Web API is asked again.</summary>
-    public static readonly TimeSpan RefreshAfter = TimeSpan.FromHours(24);
+    /// <summary>How long a list is used as it is before the Web API is asked again (TINYSTEAM_CMLIST_MAXAGE, in hours).</summary>
+    public static readonly TimeSpan RefreshAfter = TimeSpan.FromHours(Math.Clamp(Runtime.GetEnvInt("TINYSTEAM_CMLIST_MAXAGE", 24), 1, 8760));
 
-    private static readonly TimeSpan RequestTimeout = TimeSpan.FromSeconds(8);
-    private static readonly TimeSpan AddressTimeout = TimeSpan.FromSeconds(4);
+    /// <summary>TINYSTEAM_CMLIST_OFFLINE: never ask the Web API. The cache file is all there is, so without one no CM is ever reached.</summary>
+    private static readonly bool s_offline = Runtime.GetEnvInt("TINYSTEAM_CMLIST_OFFLINE", 0) != 0;
+
+    /// <summary>TINYSTEAM_WEBAPI_TIMEOUT: how long one request to the Web API may take, in seconds.</summary>
+    private static readonly int s_requestTimeoutSeconds = Math.Clamp(Runtime.GetEnvInt("TINYSTEAM_WEBAPI_TIMEOUT", 8), 1, 120);
+
+    /// <summary>TINYSTEAM_WEBAPI_ADDR_TIMEOUT: how long one address of the host may take, in seconds; never more than the request itself.</summary>
+    private static readonly int s_addressTimeoutSeconds = Math.Min(Math.Clamp(Runtime.GetEnvInt("TINYSTEAM_WEBAPI_ADDR_TIMEOUT", 4), 1, 120), s_requestTimeoutSeconds);
+
+    private static readonly TimeSpan RequestTimeout = TimeSpan.FromSeconds(s_requestTimeoutSeconds);
+    private static readonly TimeSpan AddressTimeout = TimeSpan.FromSeconds(s_addressTimeoutSeconds);
     private static readonly TimeSpan RetryDelay = TimeSpan.FromSeconds(5);
-    private const int Attempts = 3;
+
+    /// <summary>TINYSTEAM_WEBAPI_ATTEMPTS: how often the Web API is asked before a refresh is given up on.</summary>
+    private static readonly int Attempts = Math.Clamp(Runtime.GetEnvInt("TINYSTEAM_WEBAPI_ATTEMPTS", 3), 1, 10);
 
     private static readonly CmServerList s_instance = new(DefaultPath());
 
@@ -61,6 +72,11 @@ internal sealed class CmServerList : IServerListProvider
             current = new State([], DateTime.MinValue);
             Runtime.Log($"CM server list: no cache at {path}, the Web API is asked for one");
         }
+
+        if (s_offline)
+        {
+            Runtime.Log("CM server list: TINYSTEAM_CMLIST_OFFLINE is set, the Web API is not asked");
+        }
     }
 
     /// <summary>The list as it is now.</summary>
@@ -93,7 +109,7 @@ internal sealed class CmServerList : IServerListProvider
     /// </summary>
     public void StartRefresh()
     {
-        if (!NeedsRefresh)
+        if (s_offline || !NeedsRefresh)
         {
             return;
         }
@@ -125,6 +141,8 @@ internal sealed class CmServerList : IServerListProvider
     {
         try
         {
+            Runtime.Log($"CM server list: asking the Web API (timeout {s_requestTimeoutSeconds}s per request, {s_addressTimeoutSeconds}s per address, {Attempts} attempt(s))");
+
             for (int attempt = 1; attempt <= Attempts; attempt++)
             {
                 try

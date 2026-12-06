@@ -16,8 +16,8 @@ internal static class Runtime
     public const int HSteamPipe = 1;
     public const int HSteamUser = 1;
 
-    /// <summary>Consecutive write failures after which the log file is given up on.</summary>
-    private const int LogFailuresBeforeGivingUp = 3;
+    /// <summary>Consecutive write failures after which the log file is given up on (TINYSTEAM_LOG_FAILURES).</summary>
+    private static readonly int s_logFailuresBeforeGivingUp = Math.Clamp(GetEnvInt("TINYSTEAM_LOG_FAILURES", 3), 1, 100);
 
     private static readonly Lock s_initLock = new();
     private static readonly Lock s_logLock = new();
@@ -161,7 +161,7 @@ internal static class Runtime
                 // A line that cannot be written is not worth an exception per line afterwards:
                 // reopen on the next one, and give up after a few failures in a row.
                 CloseWriter();
-                if (++s_logFailures >= LogFailuresBeforeGivingUp)
+                if (++s_logFailures >= s_logFailuresBeforeGivingUp)
                 {
                     s_logPath = null;
                     ReportConsole("TinySteamClient: disabling log file: " + e.Message);
