@@ -1,3 +1,4 @@
+using SteamKit2;
 using TinySteamClient.Native;
 
 namespace TinySteamClient.Steam;
@@ -9,7 +10,7 @@ namespace TinySteamClient.Steam;
 internal static class Utils
 {
     /// <summary>k_EUniversePublic</summary>
-    public const int ConnectedUniverse = 1;
+    public static int ConnectedUniverse => (int)EUniverse.Public;
 
     private static readonly nint s_english = NativeText.Intern("english");
     private static readonly long s_loadedAt = Environment.TickCount64;

@@ -2,7 +2,8 @@ using System.Runtime.InteropServices;
 
 namespace TinySteamClient.Native;
 
-/// <summary>Callback ids as steam_api_internal.h declares them (k_iSteamUserCallbacks + n, k_iSteamGameServerCallbacks + n).</summary>
+/// <summary>Callback ids as steam_api_internal.h declares them (k_iSteamUserCallbacks + n, k_iSteamGameServerCallbacks + n).
+/// SteamKit has no enum for them.</summary>
 internal enum CallbackId
 {
     SteamServersConnected = 101,

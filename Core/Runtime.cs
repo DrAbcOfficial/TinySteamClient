@@ -1,3 +1,4 @@
+using SteamKit2;
 using System.Globalization;
 using System.Text;
 using TinySteamClient.Native;
@@ -14,9 +15,6 @@ internal static class Runtime
     /// <summary>The pipe and user handed to the SDK shim for the game server session.</summary>
     public const int HSteamPipe = 1;
     public const int HSteamUser = 1;
-
-    private const int AccountTypeGameServer = 3;
-    private const int AccountTypeAnonGameServer = 4;
 
     /// <summary>Consecutive write failures after which the log file is given up on.</summary>
     private const int LogFailuresBeforeGivingUp = 3;
@@ -51,7 +49,7 @@ internal static class Runtime
         GameServerSession session;
         lock (s_initLock)
         {
-            if (accountType is not (AccountTypeGameServer or AccountTypeAnonGameServer) || s_gameServer != null)
+            if (accountType is not ((int)EAccountType.GameServer or (int)EAccountType.AnonGameServer) || s_gameServer != null)
             {
                 pipe = 0;
                 return 0;

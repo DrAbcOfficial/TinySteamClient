@@ -15,6 +15,7 @@ internal static unsafe class CoreApi
     /// <summary>Must equal TINYSTEAM_ABI_VERSION in tinysteam.h.</summary>
     private const uint AbiVersion = 2;
 
+    // EBeginAuthSessionResult; SteamKit has no enum for it.
     private const int EBeginAuthSessionResultInvalidTicket = 1;
 
     /// <summary>tinysteam.h TinySteamCallbackMsg.</summary>

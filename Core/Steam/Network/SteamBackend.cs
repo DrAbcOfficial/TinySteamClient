@@ -534,7 +534,7 @@ internal sealed class SteamBackend : ClientMsgHandler
             case SteamGameServer.TicketAuthCallback ticket:
                 // The answer to BeginAuthSession: reported through ValidateAuthTicketResponse_t only.
                 Runtime.Log($"Steam: ticket auth complete for {ticket.SteamID}: {ticket.AuthSessionResponse} (state {ticket.State})");
-                owner.OnTicketVerdict(ticket.SteamID.ConvertToUInt64(), (int)ticket.AuthSessionResponse);
+                owner.OnTicketVerdict(ticket.SteamID.ConvertToUInt64(), ticket.AuthSessionResponse);
                 break;
         }
     }
@@ -623,7 +623,7 @@ internal sealed class SteamBackend : ClientMsgHandler
             Runtime.Log("Steam: ticket dropped, not logged on");
             // Whoever waits for a verdict gets one: nobody is connected to Steam on their behalf
             // (k_EAuthSessionResponseUserNotConnectedToSteam).
-            owner.OnTicketVerdict(ticket.steamid, (int)EAuthSessionResponse.UserNotConnectedToSteam);
+            owner.OnTicketVerdict(ticket.steamid, EAuthSessionResponse.UserNotConnectedToSteam);
             return;
         }
 
@@ -668,7 +668,7 @@ internal sealed class SteamBackend : ClientMsgHandler
                 {
                     CMsgGSDeny body = new ClientMsgProtobuf<CMsgGSDeny>(packetMsg, SteamKitProtobuf.Model).Body;
                     Runtime.Log($"Steam: GSDeny {body.steam_id} reason {body.edeny_reason} '{body.deny_string}'");
-                    owner.OnClientDenied(body.steam_id, body.edeny_reason, body.deny_string);
+                    owner.OnClientDenied(body.steam_id, (EDenyReason)body.edeny_reason, body.deny_string);
                     break;
                 }
 
@@ -676,7 +676,7 @@ internal sealed class SteamBackend : ClientMsgHandler
                 {
                     CMsgGSKick body = new ClientMsgProtobuf<CMsgGSKick>(packetMsg, SteamKitProtobuf.Model).Body;
                     Runtime.Log($"Steam: GSKick {body.steam_id} reason {body.edeny_reason}");
-                    owner.OnClientKicked(body.steam_id, body.edeny_reason);
+                    owner.OnClientKicked(body.steam_id, (EDenyReason)body.edeny_reason);
                     break;
                 }
 
