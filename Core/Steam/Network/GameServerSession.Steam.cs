@@ -1,6 +1,7 @@
 using SteamKit2;
 using System.Buffers.Binary;
 using TinySteamClient.Native;
+using TinySteamClient.Steam.Network;
 
 namespace TinySteamClient.Steam;
 

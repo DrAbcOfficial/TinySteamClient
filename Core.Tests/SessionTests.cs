@@ -1,5 +1,6 @@
 using System.Buffers.Binary;
 using TinySteamClient.Steam;
+using TinySteamClient.Steam.A2S;
 
 namespace TinySteamClient.Tests;
 

@@ -1,6 +1,7 @@
 using System.Buffers.Binary;
 using System.Diagnostics;
 using System.Security.Cryptography;
+using TinySteamClient.Steam.A2S;
 
 namespace TinySteamClient.Steam;
 

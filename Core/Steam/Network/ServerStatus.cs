@@ -1,4 +1,4 @@
-namespace TinySteamClient.Steam;
+namespace TinySteamClient.Steam.Network;
 
 /// <summary>One heartbeat's worth of server state, captured under the session lock.</summary>
 internal sealed record ServerStatus(

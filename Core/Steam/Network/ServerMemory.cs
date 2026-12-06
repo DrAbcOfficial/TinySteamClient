@@ -1,7 +1,7 @@
 using SteamKit2;
 using SteamKit2.Discovery;
 
-namespace TinySteamClient.Steam;
+namespace TinySteamClient.Steam.Network;
 
 /// <summary>
 /// Remembers, for the life of the process, which CM endpoints an attempt failed on. SteamKit only

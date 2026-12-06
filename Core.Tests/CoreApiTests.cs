@@ -1,6 +1,7 @@
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using TinySteamClient.Steam;
+using TinySteamClient.Steam.A2S;
 
 namespace TinySteamClient.Tests;
 

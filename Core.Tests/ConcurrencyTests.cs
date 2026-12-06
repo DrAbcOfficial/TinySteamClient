@@ -2,6 +2,7 @@ using System.Buffers.Binary;
 using System.Collections.Concurrent;
 using TinySteamClient.Native;
 using TinySteamClient.Steam;
+using TinySteamClient.Steam.A2S;
 
 namespace TinySteamClient.Tests;
 

@@ -1,7 +1,7 @@
 using System.Buffers.Binary;
 using System.Text;
 
-namespace TinySteamClient.Steam;
+namespace TinySteamClient.Steam.A2S;
 
 /// <summary>
 /// Server browser queries, answered the way the real steamclient answers them: Source style

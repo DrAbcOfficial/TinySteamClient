@@ -4,6 +4,7 @@ using SteamKit2.Internal;
 using System.Collections.Concurrent;
 using System.IO.Hashing;
 using System.Net;
+using TinySteamClient.Steam.Network;
 
 namespace TinySteamClient.Steam;
 
