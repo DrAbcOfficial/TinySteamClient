@@ -14,7 +14,8 @@ build.cmd          ; Windows → dist\win-x64\steamclient64.dll
 
 CMake takes the target from the platform and architecture it is configured for. `TINYSTEAM_RID` names it
 explicitly and has to match: `win-x64`, `win-x86`, `win-arm64`, `linux-x64`, `linux-arm64`, `osx-x64`,
-`osx-arm64`. `TINYSTEAM_VERSION` is stamped into the Windows file version resource.
+`osx-arm64`. `TINYSTEAM_VERSION` is stamped into the Windows file version resource. The protocol sizes
+and the hard bounds of the core are cache variables as well; see [Build-time constants](#build-time-constants).
 
 | Target | File |
 | --- | --- |
@@ -50,8 +51,18 @@ explicitly and has to match: `win-x64`, `win-x86`, `win-arm64`, `linux-x64`, `li
 | Variable | Purpose |
 | --- | --- |
 | `TINYSTEAM_LOG` | Log file path; no log is written when unset |
+| `TINYSTEAM_LOG_FAILURES` | Consecutive write failures after which the log file is given up on, default `3` (1..100) |
 | `TINYSTEAM_APPID` | Overrides the AppID (default: `steam_appid.txt`, `SteamAppId`, `SteamGameId`) |
 | `TINYSTEAM_CMLIST` | CM list cache file (default `…/TinySteamClient/cmlist.bin`); without a usable cache the list is fetched from the Web API in the background |
+| `TINYSTEAM_CMLIST_OFFLINE` | Non-zero: never fetch the CM list from the Web API. Only the cache file is used, so without one no CM is ever reached |
+| `TINYSTEAM_CMLIST_MAXAGE` | Hours before the cached CM list is refreshed from the Web API, default `24` (1..8760) |
+| `TINYSTEAM_WEBAPI_TIMEOUT` | Seconds one Web API request may take, default `8` (1..120) |
+| `TINYSTEAM_WEBAPI_ADDR_TIMEOUT` | Seconds one address of the Web API host may take, default `4` (1..120, never more than `TINYSTEAM_WEBAPI_TIMEOUT`) |
+| `TINYSTEAM_WEBAPI_ATTEMPTS` | How often the Web API is asked before a refresh is given up on, default `3` (1..10) |
+| `TINYSTEAM_CONNECT_TIMEOUT` | Seconds SteamKit may take to connect to a CM, default `10` (1..120) |
+| `TINYSTEAM_CONNECT_BUDGET` | Seconds a connection attempt may take before the pump gives up on it, default `30` (1..600) |
+| `TINYSTEAM_LOGON_BUDGET` | Seconds a logon may take before the pump gives up on it, default `30` (1..600) |
+| `TINYSTEAM_RETRY_MAX` | Longest wait between two connection attempts in seconds, default `300` (1..3600) |
 | `TINYSTEAM_TICKET_MODE` | What goes into the ticket field: `0` the whole blob (default), `1` length-prefixed token, `2` token only |
 | `TINYSTEAM_TICKET_TYPE` | `CMsgAuthTicket.ticket_type`, default `0` |
 | `TINYSTEAM_TRACE_MSGS` | `1` = log every message Steam sends |
@@ -60,6 +71,36 @@ explicitly and has to match: `win-x64`, `win-x86`, `win-arm64`, `linux-x64`, `li
 | `TINYSTEAM_A2S_CHALLENGE` | Require the challenge handshake for `A2S_PLAYER` and `A2S_RULES`: a query without a challenge gets `S2A_CHALLENGE`, one that echoes it gets its reply |
 | `TINYSTEAM_PROTOCOL` | A2S_INFO protocol number, default `48` |
 | `TINYSTEAM_NOPIN` | Any non-empty value: do not pin the module in the process |
+
+Every variable is read once, when the code that uses it first runs. The ones with a range in
+parentheses are whole numbers: a value that does not parse falls back to the default, and one
+outside the range is clamped to it.
+
+## Build-time constants
+
+The protocol sizes and the hard bounds the core works within are CMake cache variables rather than
+environment variables: they never change with a deployment, so another value means another build.
+`Core/BuildConstants.cs.in` is the template they are written into, and `Core/BuildConstants.cs`
+holds the defaults, which is what `dotnet build` and the offline checks compile.
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `TINYSTEAM_A2S_MAX_DATAGRAM` | `1200` | Largest server-browser reply sent in one datagram, in bytes (256..65507) |
+| `TINYSTEAM_A2S_MAX_STRING_BYTES` | `128` | Longest string of an `A2S_INFO` reply, in bytes; seven of them plus 64 bytes have to fit `TINYSTEAM_A2S_MAX_DATAGRAM` |
+| `TINYSTEAM_A2S_MAX_QUEUED` | `256` | How many server-browser replies may wait for the engine (1..4096) |
+| `TINYSTEAM_A2S_CHALLENGE_SECONDS` | `30` | How long an A2S challenge stays valid, in seconds (1..3600) |
+| `TINYSTEAM_MAX_BLOB_BYTES` | `1024` | Largest connect blob or server-browser query the engine may hand over, in bytes (1..65536) |
+| `TINYSTEAM_MAX_TICKET_BYTES` | `4096` | Largest ticket handed to `BeginAuthSession`, in bytes (1..65536) |
+| `TINYSTEAM_TOKEN_MEMORY_MINUTES` | `30` | How long a used game connect token is remembered, in minutes (1..10080) |
+| `TINYSTEAM_MAX_TOKENS` | `4096` | How many used game connect tokens are remembered (1..1048576) |
+
+```
+cmake -S . -B build -DTINYSTEAM_MAX_BLOB_BYTES=2048
+```
+
+Configuring fails on a value that is not a whole number in its range. A reply larger than the
+buffer the engine offers to `GetNextOutgoingPacket` is dropped rather than cut, so a larger
+`TINYSTEAM_A2S_MAX_DATAGRAM` needs an engine buffer to match.
 
 ## Third party
 

@@ -115,6 +115,57 @@ endif()
 # Where the library is published to.
 set(TINYSTEAM_CORE_DIR "${CMAKE_BINARY_DIR}/core" CACHE PATH "Directory steamclient64.dll / steamclient.so is published to")
 
+# Constants fixed at build time: the protocol sizes and the hard bounds the core works within. They
+# are not deployment knobs - those are the environment variables of README.md - so they are cache
+# variables: an integrator who needs another value rebuilds with it. Core/BuildConstants.cs.in is
+# the template, and the generated file is compiled in place of the defaults in
+# Core/BuildConstants.cs.
+set(TINYSTEAM_A2S_MAX_DATAGRAM 1200 CACHE STRING "Largest server-browser reply sent in one datagram, in bytes (256..65507)")
+set(TINYSTEAM_A2S_MAX_STRING_BYTES 128 CACHE STRING "Longest string of an A2S_INFO reply, in bytes (16.., and seven of them plus 64 bytes have to fit TINYSTEAM_A2S_MAX_DATAGRAM)")
+set(TINYSTEAM_A2S_MAX_QUEUED 256 CACHE STRING "How many server-browser replies may wait for the engine (1..4096)")
+set(TINYSTEAM_A2S_CHALLENGE_SECONDS 30 CACHE STRING "How long an A2S challenge stays valid, in seconds (1..3600)")
+set(TINYSTEAM_MAX_BLOB_BYTES 1024 CACHE STRING "Largest connect blob or server-browser query the engine may hand over, in bytes (1..65536)")
+set(TINYSTEAM_MAX_TICKET_BYTES 4096 CACHE STRING "Largest ticket handed to BeginAuthSession, in bytes (1..65536)")
+set(TINYSTEAM_TOKEN_MEMORY_MINUTES 30 CACHE STRING "How long a used game connect token is remembered, in minutes (1..10080)")
+set(TINYSTEAM_MAX_TOKENS 4096 CACHE STRING "How many used game connect tokens are remembered (1..1048576)")
+
+# Every one of them is written into C# source as a literal: a value that is not a whole number
+# would not compile, and one outside its range would break something the code relies on.
+function(tinysteam_constant name minimum maximum)
+  if(NOT "${${name}}" MATCHES "^[0-9]+$")
+    message(FATAL_ERROR "${name} is \"${${name}}\"; it has to be a whole number.")
+  endif()
+  string(LENGTH "${${name}}" digits)
+  if(digits GREATER 9)
+    message(FATAL_ERROR "${name} is \"${${name}}\"; it has to be a whole number below 1000000000.")
+  endif()
+  math(EXPR value "${${name}}")
+  if(value LESS minimum OR value GREATER maximum)
+    message(FATAL_ERROR "${name} is ${value}; it has to be between ${minimum} and ${maximum}.")
+  endif()
+endfunction()
+
+tinysteam_constant(TINYSTEAM_A2S_MAX_DATAGRAM 256 65507)
+tinysteam_constant(TINYSTEAM_A2S_MAX_STRING_BYTES 16 65507)
+tinysteam_constant(TINYSTEAM_A2S_MAX_QUEUED 1 4096)
+tinysteam_constant(TINYSTEAM_A2S_CHALLENGE_SECONDS 1 3600)
+tinysteam_constant(TINYSTEAM_MAX_BLOB_BYTES 1 65536)
+tinysteam_constant(TINYSTEAM_MAX_TICKET_BYTES 1 65536)
+tinysteam_constant(TINYSTEAM_TOKEN_MEMORY_MINUTES 1 10080)
+tinysteam_constant(TINYSTEAM_MAX_TOKENS 1 1048576)
+
+# An A2S_INFO reply carries up to seven strings - name, map, folder, game, version, spectator name
+# and tags - and 36 bytes of fixed fields: all of them at their longest have to stay inside one
+# datagram, which is what the truncation is for.
+math(EXPR a2s_info_longest "7 * (${TINYSTEAM_A2S_MAX_STRING_BYTES} + 1) + 64")
+if(a2s_info_longest GREATER TINYSTEAM_A2S_MAX_DATAGRAM)
+  message(FATAL_ERROR "TINYSTEAM_A2S_MAX_STRING_BYTES ${TINYSTEAM_A2S_MAX_STRING_BYTES} makes an A2S_INFO reply of up to ${a2s_info_longest} bytes, which does not fit TINYSTEAM_A2S_MAX_DATAGRAM ${TINYSTEAM_A2S_MAX_DATAGRAM}.")
+endif()
+
+set(TINYSTEAM_GENERATED_DIR "${CMAKE_BINARY_DIR}/generated")
+file(MAKE_DIRECTORY "${TINYSTEAM_GENERATED_DIR}")
+configure_file(Core/BuildConstants.cs.in "${TINYSTEAM_GENERATED_DIR}/TinySteamBuildConstants.cs" @ONLY)
+
 # The file a game ships: the name the SDK shim asks for.
 if(WIN32)
   if(CMAKE_SIZEOF_VOID_P EQUAL 4)
@@ -144,6 +195,7 @@ add_custom_target(tinysteam_core ALL
           -c Release -r "${TINYSTEAM_RID}" -o "${TINYSTEAM_CORE_DIR}" --nologo -v n
           "-p:NativeBinary=${TINYSTEAM_CORE_DIR}/${TINYSTEAM_CLIENT_BINARY}"
           "-p:TINYSTEAM_WRAPPER_OBJ=$<TARGET_OBJECTS:tinysteam_client>"
+          "-p:TINYSTEAM_CONSTANTS_FILE=${TINYSTEAM_GENERATED_DIR}/TinySteamBuildConstants.cs"
           "-p:IlcExportUnmanagedEntrypoints=false"
           ${TINYSTEAM_VERSION_ARG}
   WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"

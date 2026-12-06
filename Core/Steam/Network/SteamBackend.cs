@@ -26,8 +26,10 @@ internal sealed class SteamBackend : ClientMsgHandler
     }
 
     private const int PumpIntervalMilliseconds = 20;
-    private const int ConnectBudgetMilliseconds = 30_000;
-    private const int LogOnBudgetMilliseconds = 30_000;
+    /// <summary>TINYSTEAM_CONNECT_BUDGET: how long a connection attempt may take before the pump gives up on it.</summary>
+    private static readonly int s_connectBudgetMilliseconds = Math.Clamp(Runtime.GetEnvInt("TINYSTEAM_CONNECT_BUDGET", 30), 1, 600) * 1000;
+    /// <summary>TINYSTEAM_LOGON_BUDGET: how long a logon may take before the pump gives up on it.</summary>
+    private static readonly int s_logOnBudgetMilliseconds = Math.Clamp(Runtime.GetEnvInt("TINYSTEAM_LOGON_BUDGET", 30), 1, 600) * 1000;
     /// <summary>
     /// How long a logoff may wait for Steam's acknowledgement. The engine closes the Steam session
     /// on every map change, on its main thread, so this is kept short.
@@ -37,7 +39,13 @@ internal sealed class SteamBackend : ClientMsgHandler
     private const int FailuresBeforeNotice = 3;
     private const int DefaultHeartbeatSeconds = 240;
 
+    /// <summary>TINYSTEAM_CONNECT_TIMEOUT: how long SteamKit may take to connect to a CM.</summary>
+    private static readonly int s_connectTimeoutSeconds = Math.Clamp(Runtime.GetEnvInt("TINYSTEAM_CONNECT_TIMEOUT", 10), 1, 120);
+
     private static readonly int[] RetryDelaySeconds = [2, 5, 15, 30, 60, 120, 300];
+
+    /// <summary>TINYSTEAM_RETRY_MAX: the longest wait between two attempts; the sequence above is cut off there.</summary>
+    private static readonly int s_retryMaxSeconds = Math.Clamp(Runtime.GetEnvInt("TINYSTEAM_RETRY_MAX", 300), 1, 3600);
 
     /// <summary>What goes into the ticket field for a legacy connect blob: 0 blob, 1 length-prefixed token, 2 token.</summary>
     private static readonly int s_ticketMode = Runtime.GetEnvInt("TINYSTEAM_TICKET_MODE", 0);
@@ -78,7 +86,7 @@ internal sealed class SteamBackend : ClientMsgHandler
         SteamConfiguration configuration = SteamConfiguration.Create(b => b
             .WithDirectoryFetch(false)
             .WithProtocolTypes(ProtocolTypes.Tcp)
-            .WithConnectionTimeout(TimeSpan.FromSeconds(10))
+            .WithConnectionTimeout(TimeSpan.FromSeconds(s_connectTimeoutSeconds))
             .WithServerListProvider(CmServerList.Instance));
 
         client = new SteamClient(configuration);
@@ -96,6 +104,8 @@ internal sealed class SteamBackend : ClientMsgHandler
             logListener = (category, message) => Runtime.Log($"[steamkit:{category}] {message}");
             DebugLog.AddListener(logListener);
         }
+
+        Runtime.Log($"Steam: connect timeout {s_connectTimeoutSeconds}s, connect budget {s_connectBudgetMilliseconds / 1000}s, logon budget {s_logOnBudgetMilliseconds / 1000}s, retry cap {s_retryMaxSeconds}s");
     }
 
     // ---------------------------------------------------------------------------------------
@@ -361,7 +371,7 @@ internal sealed class SteamBackend : ClientMsgHandler
                 phaseEnteredAt = now;
                 break;
 
-            case Phase.Connecting when now - phaseEnteredAt > ConnectBudgetMilliseconds:
+            case Phase.Connecting when now - phaseEnteredAt > s_connectBudgetMilliseconds:
                 ReportFailure(EResult.Timeout);
                 client.Disconnect();
                 break;
@@ -370,7 +380,7 @@ internal sealed class SteamBackend : ClientMsgHandler
                 BeginLogOn();
                 break;
 
-            case Phase.Connected when logOnPending && now - phaseEnteredAt > LogOnBudgetMilliseconds:
+            case Phase.Connected when logOnPending && now - phaseEnteredAt > s_logOnBudgetMilliseconds:
                 ReportFailure(EResult.Timeout);
                 client.Disconnect();
                 break;
@@ -417,6 +427,12 @@ internal sealed class SteamBackend : ClientMsgHandler
         }
     }
 
+    /// <summary>How long to wait before the next attempt: the backoff for the failures so far, cut off at TINYSTEAM_RETRY_MAX.</summary>
+    private static long RetryDelayMilliseconds(int failures)
+    {
+        return Math.Min(RetryDelaySeconds[Math.Min(failures, RetryDelaySeconds.Length - 1)], s_retryMaxSeconds) * 1000L;
+    }
+
     /// <param name="refused">Steam answered the logon with an error, so the server itself is fine.</param>
     private void ReportFailure(EResult result, bool refused = false)
     {
@@ -434,7 +450,7 @@ internal sealed class SteamBackend : ClientMsgHandler
             owner.OnLogOnAttemptFailed(result);
         }
 
-        retryAt = Environment.TickCount64 + RetryDelaySeconds[Math.Min(failures, RetryDelaySeconds.Length - 1)] * 1000L;
+        retryAt = Environment.TickCount64 + RetryDelayMilliseconds(failures);
         Runtime.Log($"Steam: attempt {failures} failed with {result}{(notified ? " (engine notified)" : "")}");
     }
 
@@ -479,7 +495,7 @@ internal sealed class SteamBackend : ClientMsgHandler
                     if (wantLogOn)
                     {
                         failures++;
-                        retryAt = now + RetryDelaySeconds[Math.Min(failures, RetryDelaySeconds.Length - 1)] * 1000L;
+                        retryAt = now + RetryDelayMilliseconds(failures);
                     }
                 }
 

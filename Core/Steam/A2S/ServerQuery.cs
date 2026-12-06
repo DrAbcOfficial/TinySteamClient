@@ -27,14 +27,14 @@ internal static class ServerQuery
     public static readonly byte[] InfoRequest = Encoding.UTF8.GetBytes("Source Engine Query");
 
     /// <summary>Largest reply sent in one datagram; rules beyond that continue in further packets.</summary>
-    private const int MaxDatagram = 1200;
+    private const int MaxDatagram = BuildConstants.A2SMaxDatagram;
 
     /// <summary>
     /// Longest string of an info reply. The engine decides how long a server name or a tag list
-    /// is, and a reply has to fit one datagram: six strings of this length and the fixed fields
-    /// stay below <see cref="MaxDatagram"/>.
+    /// is, and a reply has to fit one datagram: seven strings of this length and the fixed fields
+    /// stay below <see cref="MaxDatagram"/>, which is what the build checks for the values it is given.
     /// </summary>
-    private const int MaxInfoStringBytes = 128;
+    private const int MaxInfoStringBytes = BuildConstants.A2SMaxStringBytes;
 
     /// <summary>Everything the info reply needs, copied out of the session under its lock.</summary>
     public struct Info
