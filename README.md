@@ -51,7 +51,7 @@ explicitly and has to match: `win-x64`, `win-x86`, `win-arm64`, `linux-x64`, `li
 | --- | --- |
 | `TINYSTEAM_LOG` | Log file path; no log is written when unset |
 | `TINYSTEAM_APPID` | Overrides the AppID (default: `steam_appid.txt`, `SteamAppId`, `SteamGameId`) |
-| `TINYSTEAM_CMLIST` | CM list cache file (default `…/TinySteamClient/cmlist.bin`); the built-in snapshot is used when there is no usable cache |
+| `TINYSTEAM_CMLIST` | CM list cache file (default `…/TinySteamClient/cmlist.bin`); without a usable cache the list is fetched from the Web API in the background |
 | `TINYSTEAM_TICKET_MODE` | What goes into the ticket field: `0` the whole blob (default), `1` length-prefixed token, `2` token only |
 | `TINYSTEAM_TICKET_TYPE` | `CMsgAuthTicket.ticket_type`, default `0` |
 | `TINYSTEAM_TRACE_MSGS` | `1` = log every message Steam sends |
