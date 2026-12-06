@@ -2,6 +2,7 @@ using SteamKit2;
 using SteamKit2.Discovery;
 using TinySteamClient.Native;
 using TinySteamClient.Steam;
+using TinySteamClient.Steam.Network;
 
 namespace TinySteamClient.Tests;
 

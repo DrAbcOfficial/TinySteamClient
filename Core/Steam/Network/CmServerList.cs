@@ -4,7 +4,7 @@ using SteamKit2.Internal;
 using System.Net;
 using System.Net.Sockets;
 
-namespace TinySteamClient.Steam;
+namespace TinySteamClient.Steam.Network;
 
 /// <summary>
 /// The CM endpoints the backend connects to, shared by every session of the process.
