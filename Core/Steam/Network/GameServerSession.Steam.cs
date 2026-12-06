@@ -8,13 +8,11 @@ namespace TinySteamClient.Steam;
 /// <summary>Everything the Steam backend (<see cref="SteamBackend"/>) reports back into the session.</summary>
 internal sealed partial class GameServerSession
 {
+    // EBeginAuthSessionResult, what ISteamGameServer::BeginAuthSession returns. SteamKit has no
+    // enum for it, and EResult.DuplicateRequest is something else altogether.
     private const int EBeginAuthSessionResultOK = 0;
     private const int EBeginAuthSessionResultInvalidTicket = 1;
     private const int EBeginAuthSessionResultDuplicateRequest = 2;
-
-    private const int EDenyNoLicense = 4;
-    private const int EDenyCheater = 5;
-    private const int EDenyLoggedInElseWhere = 6;
 
     /// <summary>SteamIDs with an open BeginAuthSession, until EndAuthSession.</summary>
     private readonly HashSet<ulong> authSessions = [];
@@ -145,46 +143,46 @@ internal sealed partial class GameServerSession
         writer.Write(clientSteamId);
         writer.Write(ownerSteamId);
         Callbacks.Post(CallbackId.GSClientApprove, writer.Finish());
-        PostVerdict(clientSteamId, 0, ownerSteamId);
+        PostVerdict(clientSteamId, EAuthSessionResponse.OK, ownerSteamId);
     }
 
-    public void OnClientDenied(ulong clientSteamId, int reason, string text)
+    public void OnClientDenied(ulong clientSteamId, EDenyReason reason, string text)
     {
         // GSClientDeny_t: SteamID, reason, then m_rgchOptionalText[128], which the engine logs.
         Span<byte> payload = stackalloc byte[144];
         PayloadWriter writer = new(payload);
         writer.Write(clientSteamId);
-        writer.Write(reason);
+        writer.Write((int)reason);
         writer.WriteText(text, 128);
         Callbacks.Post(CallbackId.GSClientDeny, writer.Finish());
 
-        int response = reason switch
+        EAuthSessionResponse response = reason switch
         {
-            EDenyNoLicense => 2,            // k_EAuthSessionResponseNoLicenseOrExpired
-            EDenyCheater => 3,              // k_EAuthSessionResponseVACBanned
-            EDenyLoggedInElseWhere => 4,    // k_EAuthSessionResponseLoggedInElseWhere
-            _ => 8,                         // k_EAuthSessionResponseAuthTicketInvalid
+            EDenyReason.NoLicense => EAuthSessionResponse.NoLicenseOrExpired,
+            EDenyReason.Cheater => EAuthSessionResponse.VACBanned,
+            EDenyReason.LoggedInElseWhere => EAuthSessionResponse.LoggedInElseWhere,
+            _ => EAuthSessionResponse.AuthTicketInvalid,
         };
         PostVerdict(clientSteamId, response, 0);
     }
 
     /// <summary>Result of a BeginAuthSession ticket, delivered as ValidateAuthTicketResponse_t.</summary>
-    public void OnTicketVerdict(ulong clientSteamId, int response)
+    public void OnTicketVerdict(ulong clientSteamId, EAuthSessionResponse response)
     {
         PostVerdict(clientSteamId, response, 0);
     }
 
-    public void OnClientKicked(ulong clientSteamId, int reason)
+    public void OnClientKicked(ulong clientSteamId, EDenyReason reason)
     {
         // GSClientKick_t
         Span<byte> payload = stackalloc byte[12];
         PayloadWriter writer = new(payload);
         writer.Write(clientSteamId);
-        writer.Write(reason);
+        writer.Write((int)reason);
         Callbacks.Post(CallbackId.GSClientKick, writer.Finish());
     }
 
-    private void PostVerdict(ulong clientSteamId, int response, ulong ownerSteamId)
+    private void PostVerdict(ulong clientSteamId, EAuthSessionResponse response, ulong ownerSteamId)
     {
         lock (sync)
         {
@@ -198,12 +196,12 @@ internal sealed partial class GameServerSession
     }
 
     /// <summary>ValidateAuthTicketResponse_t</summary>
-    private void PostValidateAuthTicket(ulong clientSteamId, int response, ulong ownerSteamId)
+    private void PostValidateAuthTicket(ulong clientSteamId, EAuthSessionResponse response, ulong ownerSteamId)
     {
         Span<byte> payload = stackalloc byte[20];
         PayloadWriter writer = new(payload);
         writer.Write(clientSteamId);
-        writer.Write(response);
+        writer.Write((int)response);
         writer.Write(ownerSteamId);
         Callbacks.Post(CallbackId.ValidateAuthTicketResponse, writer.Finish());
     }

@@ -1,3 +1,4 @@
+using SteamKit2;
 using System.Diagnostics;
 using TinySteamClient.Native;
 
@@ -28,8 +29,6 @@ namespace TinySteamClient.Steam;
 /// </remarks>
 internal sealed partial class GameServerSession
 {
-    private const int InitFlagSecure = 0x2;
-
     private const int StatusSettleMilliseconds = 5000;
 
     /// <summary>How long a game connect token is remembered after it was used once.</summary>
@@ -137,7 +136,7 @@ internal sealed partial class GameServerSession
             gameIp = ip;
             gamePort = port;
             queryPort = query;
-            secureRequested = (flags & InitFlagSecure) != 0;
+            secureRequested = (flags & (uint)EServerFlags.Secure) != 0;
             appId = resolved;
             if (versionText is { Length: > 0 })
             {
@@ -324,9 +323,9 @@ internal sealed partial class GameServerSession
         if (!connected)
         {
             // The SDK has no "not connected" result here; the verdict callback carries it instead
-            // (k_EAuthSessionResponseUserNotConnectedToSteam). Queued outside the lock: posting one
-            // allocates and takes the callback queue's own lock.
-            PostValidateAuthTicket(steamId, 1, 0);
+            // (UserNotConnectedToSteam). Queued outside the lock: posting one allocates and takes
+            // the callback queue's own lock.
+            PostValidateAuthTicket(steamId, EAuthSessionResponse.UserNotConnectedToSteam, 0);
             return EBeginAuthSessionResultOK;
         }
 
@@ -335,7 +334,7 @@ internal sealed partial class GameServerSession
             // The backend went away between the check above and the hand-over: nobody will ask
             // Steam about this ticket, so the caller gets the verdict a ticket dropped while not
             // logged on gets. The session itself stays the engine's to close, as the SDK has it.
-            PostVerdict(steamId, 1, 0); // k_EAuthSessionResponseUserNotConnectedToSteam
+            PostVerdict(steamId, EAuthSessionResponse.UserNotConnectedToSteam, 0);
         }
 
         return EBeginAuthSessionResultOK;
@@ -417,7 +416,12 @@ internal sealed partial class GameServerSession
     {
         lock (sync)
         {
-            ulong steamId = (1ul << 56) | (4ul << 52) | (1ul << 32) | nextBotAccount++;
+            // Universe and account type in their fields, instance 1 (SteamKit has no enum for it)
+            // and the sequential account number in the low 32 bits.
+            ulong steamId = ((ulong)EUniverse.Public << 56)
+                | ((ulong)EAccountType.AnonGameServer << 52)
+                | (1ul << 32)
+                | nextBotAccount++;
             players[steamId] = new Player { ConnectedAt = Stopwatch.GetTimestamp() };
             MarkStatusDirty();
             return steamId;
