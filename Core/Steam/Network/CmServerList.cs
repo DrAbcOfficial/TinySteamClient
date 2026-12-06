@@ -1,7 +1,6 @@
 using SteamKit2;
 using SteamKit2.Discovery;
 using SteamKit2.Internal;
-using System.Globalization;
 using System.Net;
 using System.Net.Sockets;
 
@@ -11,11 +10,13 @@ namespace TinySteamClient.Steam;
 /// The CM endpoints the backend connects to, shared by every session of the process.
 /// </summary>
 /// <remarks>
-/// Starting a session never waits for Steam's Web API: the list comes from the cache file, or from
-/// the built-in snapshot when there is none, and the logon goes ahead with it. The Web API is
-/// asked in the background and the list is replaced once an answer has arrived. On some networks
-/// the Web API is reachable only intermittently - it sits behind a CDN whose edge servers are not
-/// all equally reachable - while the connections to the CMs themselves work fine there.
+/// Starting a session never waits for Steam's Web API: the list comes from the cache file, or is
+/// empty when there is none, and the logon goes ahead with it. The Web API is asked in the
+/// background and the list is installed once an answer has arrived; until then an attempt finds no
+/// endpoint and fails at once, and the next one after the refresh connects. On some networks the
+/// Web API is reachable only intermittently - it sits behind a CDN whose edge servers are not all
+/// equally reachable - so the request below starts with a different address on every attempt and
+/// tries the others in turn.
 /// </remarks>
 internal sealed class CmServerList : IServerListProvider
 {
@@ -27,30 +28,6 @@ internal sealed class CmServerList : IServerListProvider
     private static readonly TimeSpan RetryDelay = TimeSpan.FromSeconds(5);
     private const int Attempts = 3;
 
-    /// <summary>
-    /// Valve's global TCP CM list as ISteamDirectory/GetCMList answered it on 2026-12-05. It only
-    /// has to carry a server over its first start without a usable Web API: the backend remembers
-    /// endpoints that failed and moves on to the next, and the list is replaced by a fresh one.
-    /// </summary>
-    private static readonly string[] Snapshot =
-    [
-            "103.28.54.185:27017",  "103.28.54.171:27017",  "103.28.54.173:27017",  "103.28.54.169:27017",  "45.121.184.22:27017",  "45.121.184.23:27017",
-            "45.121.184.21:27017",  "103.28.54.162:27017",  "45.121.184.20:27017",  "103.28.54.181:27017",  "103.28.54.187:27017",  "103.28.54.178:27017",
-            "103.28.54.165:27017",  "103.10.124.123:27017",  "103.10.124.124:27017",  "103.10.124.125:27017",  "103.10.124.122:27017",  "162.254.195.71:27017",
-            "162.254.195.66:27017",  "162.254.194.36:27017",  "205.196.6.134:27017",  "205.196.6.148:27017",  "162.254.194.52:27017",  "162.254.193.74:27017",
-            "162.254.193.102:27017",  "162.254.199.163:27017",  "162.254.199.181:27017",  "162.254.192.101:27017",  "162.254.192.90:27017",  "155.133.225.20:27017",
-            "155.133.225.21:27017",  "103.10.125.42:27017",  "103.10.125.24:27017",  "155.133.224.22:27017",  "155.133.224.23:27017",  "146.66.152.39:27017",
-            "146.66.152.43:27017",  "146.66.152.38:27017",  "146.66.152.44:27017",  "162.254.196.83:27017",  "162.254.196.84:27017",  "162.254.196.67:27017",
-            "162.254.196.68:27017",  "185.25.183.36:27017",  "185.25.183.52:27017",  "185.25.182.20:27017",  "185.25.182.52:27017",  "155.133.248.39:27017",
-            "155.133.248.38:27017",  "162.254.197.38:27017",  "162.254.197.57:27017",  "162.254.197.54:27017",  "162.254.197.39:27017",  "155.133.226.75:27017",
-            "155.133.226.74:27017",  "155.133.226.78:27017",  "155.133.226.76:27017",  "155.133.246.51:27017",  "155.133.246.35:27017",  "162.254.198.46:27017",
-            "155.133.252.54:27017",  "155.133.252.40:27017",  "155.133.252.39:27017",  "162.254.198.44:27017",  "162.254.198.104:27017",  "146.66.155.38:27017",
-            "146.66.155.54:27017",  "155.133.230.52:27017",  "155.133.230.36:27017",  "185.25.180.21:27017",  "185.25.180.20:27017",  "155.133.227.39:27017",
-            "155.133.227.50:27017",  "155.133.227.55:27017",  "155.133.227.34:27017",  "155.133.255.164:27017",  "155.133.255.100:27017",  "155.133.249.164:27017",
-            "155.133.249.180:27017",  "155.133.238.179:27017",  "155.133.238.195:27017",  "155.133.244.34:27017",  "155.133.244.50:27017",
-    ];
-
-    private static readonly ServerRecord[] s_snapshot = [.. Snapshot.Select(CreateTcp)];
     private static readonly CmServerList s_instance = new(DefaultPath());
 
     /// <summary>The list of this process.</summary>
@@ -81,8 +58,8 @@ internal sealed class CmServerList : IServerListProvider
         else
         {
             // Older than anything, so that the first session asks the Web API.
-            current = new State(s_snapshot, DateTime.MinValue);
-            Runtime.Log($"CM server list: no cache at {path}, starting with the built-in {s_snapshot.Length} servers");
+            current = new State([], DateTime.MinValue);
+            Runtime.Log($"CM server list: no cache at {path}, the Web API is asked for one");
         }
     }
 
@@ -153,8 +130,8 @@ internal sealed class CmServerList : IServerListProvider
                 try
                 {
                     IReadOnlyCollection<ServerRecord> list = await FetchAsync(attempt, source.Token).ConfigureAwait(false);
-                    int total = await ApplyAsync(list).ConfigureAwait(false);
-                    Runtime.Log($"CM server list: refreshed from the Web API on attempt {attempt}: {list.Count} servers near this machine, {total} in the list");
+                    await ApplyAsync(list).ConfigureAwait(false);
+                    Runtime.Log($"CM server list: refreshed from the Web API on attempt {attempt}: {list.Count} servers near this machine");
                     return;
                 }
                 catch (OperationCanceledException) when (source.IsCancellationRequested)
@@ -258,34 +235,14 @@ internal sealed class CmServerList : IServerListProvider
         throw last ?? new SocketException((int)SocketError.ConnectionRefused);
     }
 
-    /// <summary>Installs the fresh entries in front of the snapshot reserve; returns the size of the new list.</summary>
-    private async Task<int> ApplyAsync(IReadOnlyCollection<ServerRecord> fresh)
+    /// <summary>Installs the fresh entries as the list and writes them to the cache file.</summary>
+    private async Task ApplyAsync(IReadOnlyCollection<ServerRecord> fresh)
     {
-        // The fresh answer lists what Steam considers closest to this machine, and it can be
-        // short: a handful of endpoints near the requester. The snapshot stays behind it as a
-        // reserve, so that a list never gets smaller than the built-in one.
-        HashSet<string> seen = new(StringComparer.OrdinalIgnoreCase);
-        List<ServerRecord> merged = [.. fresh];
-        foreach (ServerRecord record in fresh)
-        {
-            seen.Add($"{record.GetHost()}:{record.GetPort()}");
-        }
-
-        foreach (ServerRecord record in s_snapshot)
-        {
-            if (seen.Add($"{record.GetHost()}:{record.GetPort()}"))
-            {
-                merged.Add(record);
-            }
-        }
-
-        var list = merged;
         // One volatile write: the list and its time reach a reader together.
-        current = new State(list, DateTime.UtcNow);
+        current = new State(fresh, DateTime.UtcNow);
 
-        await SaveAsync(list).ConfigureAwait(false);
+        await SaveAsync(fresh).ConfigureAwait(false);
         Updated?.Invoke();
-        return list.Count;
     }
 
     // ---------------------------------------------------------------------------------------
@@ -366,14 +323,5 @@ internal sealed class CmServerList : IServerListProvider
         }
 
         return path;
-    }
-
-    private static ServerRecord CreateTcp(string endpoint)
-    {
-        int colon = endpoint.LastIndexOf(':');
-        return ServerRecord.CreateServer(
-            endpoint[..colon],
-            int.Parse(endpoint[(colon + 1)..], CultureInfo.InvariantCulture),
-            ProtocolTypes.Tcp);
     }
 }
