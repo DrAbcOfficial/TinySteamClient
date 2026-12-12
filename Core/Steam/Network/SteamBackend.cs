@@ -200,6 +200,13 @@ internal sealed class SteamBackend : ClientMsgHandler
     }
 
     /// <summary>
+    /// Takes the server off the master server's list, for an engine that stops advertising while
+    /// the session is logged on: what the real client does in SetAdvertiseServerActive(false).
+    /// The message names nothing, Steam knows the connection it comes on - so its body is empty.
+    /// </summary>
+    public bool RemoveFromMasterServer() => TrySubmit(SendGameServerRemove);
+
+    /// <summary>
     /// Logs off if needed, then stops the pump. The caller waits for a moment, not for the
     /// network: a pump that is in the middle of a connection attempt is left to finish on its
     /// own (SteamKit gives a connect ten seconds), and this returns without it.
@@ -515,8 +522,6 @@ internal sealed class SteamBackend : ClientMsgHandler
                     phaseEnteredAt = now;
                     Runtime.Log($"Steam: logged on, game server SteamID {logOn.ClientSteamID} public IP {logOn.PublicIP}");
                     owner.OnLogOnSucceeded(logOn.ClientSteamID?.ConvertToUInt64() ?? 0, ToUInt32(logOn.PublicIP), logOn.OutOfGameSecsPerHeartbeat, logOn.IPCountryCode ?? string.Empty);
-                    // Through the regular path, which also schedules the next heartbeat.
-                    owner.ForceMasterServerHeartbeat();
                 }
                 else
                 {
@@ -555,15 +560,6 @@ internal sealed class SteamBackend : ClientMsgHandler
         }
     }
 
-    /// <summary>
-    /// The host-order IPv4 value as an address. The status message carries it as the four bytes in
-    /// network order, and SteamKit converts an IPAddress it is handed exactly that way.
-    /// </summary>
-    private static IPAddress? ToIPAddress(uint hostOrder)
-    {
-        return hostOrder == 0 ? null : new IPAddress([(byte)(hostOrder >> 24), (byte)(hostOrder >> 16), (byte)(hostOrder >> 8), (byte)hostOrder]);
-    }
-
     private static uint ToUInt32(IPAddress? address)
     {
         if (address == null || address.AddressFamily != System.Net.Sockets.AddressFamily.InterNetwork)
@@ -578,20 +574,44 @@ internal sealed class SteamBackend : ClientMsgHandler
     private void SendStatus()
     {
         ServerStatus status = owner.CaptureStatus();
-        EServerFlags flags = status.AdvertiseActive ? EServerFlags.Active : EServerFlags.Private;
-        if (status.SecureRequested)
-        {
-            flags |= EServerFlags.Secure;
-        }
+        SteamGameServer.StatusDetails details = DescribeStatus(status, OperatingSystem.IsLinux());
+        gameServer.SendStatus(details);
+        string named = details.QueryPort == status.QueryPort ? string.Empty : $" (the engine named {status.QueryPort})";
+        Runtime.Log($"Steam: status heartbeat sent: flags 0x{(uint)details.ServerFlags:X}, game port {details.Port}, query port {details.QueryPort}{named}");
+    }
 
+    /// <summary>MASTERSERVERUPDATERPORT_USEGAMESOCKETSHARE of the SDK: server browser queries arrive on the game socket.</summary>
+    private const ushort SharedQueryPort = 0xFFFF;
+
+    /// <summary>
+    /// What one heartbeat tells Steam, laid out the way the real client lays out its GSServerType.
+    /// The server browser knows a server by nothing but this: the master server hands out what
+    /// the heartbeats said, and a server browser shows only what answers it.
+    /// </summary>
+    /// <remarks>
+    /// <list type="bullet">
+    /// <item><description>The flags are the ones the engine handed InitGameServer - the real
+    /// client stores them as they are - with the bits its own setters own: Dedicated,
+    /// Passworded, and Linux on that platform. Nothing stands in for the advertising state:
+    /// 0x20 (Private) is the LAN flag in the real client, which starts its heartbeat timer from
+    /// SetAdvertiseServerActive(true) and not before (see
+    /// <see cref="GameServerSession.TakeStatusSendRequest"/>).</description></item>
+    /// <item><description>A query port of the server's own is named as it is. 0 and the
+    /// shared-socket marker are answered with the game port, or with the spectator port of a
+    /// server that has none: as it is, the marker would have every server browser query port
+    /// 65535, and a server that never answers is never shown.</description></item>
+    /// <item><description>No address. The field exists but is deprecated, and the real client
+    /// leaves it out, so Steam lists the server under the address its connection comes from.
+    /// The IP the engine names is the address of one of its own interfaces - behind NAT a LAN
+    /// address - and is not where anyone on the internet would find the server.</description></item>
+    /// </list>
+    /// </remarks>
+    internal static SteamGameServer.StatusDetails DescribeStatus(in ServerStatus status, bool linux)
+    {
+        EServerFlags flags = unchecked((EServerFlags)status.EngineFlags);
         if (status.Dedicated)
         {
             flags |= EServerFlags.Dedicated;
-        }
-
-        if (OperatingSystem.IsLinux())
-        {
-            flags |= EServerFlags.Linux;
         }
 
         if (status.Passworded)
@@ -599,17 +619,37 @@ internal sealed class SteamBackend : ClientMsgHandler
             flags |= EServerFlags.Passworded;
         }
 
-        gameServer.SendStatus(new SteamGameServer.StatusDetails
+        if (linux)
+        {
+            flags |= EServerFlags.Linux;
+        }
+
+        uint queryPort = status.QueryPort != 0 && status.QueryPort != SharedQueryPort
+            ? status.QueryPort
+            : status.GamePort != 0 ? status.GamePort : status.SpectatorPort;
+
+        return new SteamGameServer.StatusDetails
         {
             AppID = status.AppId,
             ServerFlags = flags,
             GameDirectory = status.GameDirectory,
-            Address = ToIPAddress(status.Address),
             Port = status.GamePort,
-            QueryPort = status.QueryPort,
+            QueryPort = queryPort,
             Version = status.Version,
-        });
-        Runtime.Log($"Steam: status heartbeat sent (flags {flags})");
+        };
+    }
+
+    private void SendGameServerRemove()
+    {
+        if (phase != Phase.LoggedOn || !client.IsConnected)
+        {
+            Runtime.Log("Steam: server removal dropped, not logged on");
+            return;
+        }
+
+        ClientMsgProtobuf<CMsgGameServerRemove> remove = new(EMsg.AMGameServerRemove, SteamKitProtobuf.Model);
+        client.Send(remove);
+        Runtime.Log("Steam: -> AMGameServerRemove");
     }
 
     private void SendLegacyTicket(LegacyTicket ticket)

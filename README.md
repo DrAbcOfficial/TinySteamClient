@@ -46,6 +46,25 @@ and the hard bounds of the core are cache variables as well; see [Build-time con
 - `A2S_PLAYER` and `A2S_RULES` are answered outright, as the real client does;
   `TINYSTEAM_A2S_CHALLENGE` adds the challenge handshake.
 
+## Server browser
+
+The status heartbeat is laid out the way the real client lays it out, and it is what puts a server
+on the Internet tab: Favorites reach the server by the address that was typed in, the Internet tab
+only by what the heartbeats told Steam.
+
+- A shared query socket (`MASTERSERVERUPDATERPORT_USEGAMESOCKETSHARE`, what GoldSrc passes) is
+  reported as the game port. Sent as it is, every server browser would query port 65535.
+- No address is sent. Steam lists the server under the address its connection comes from; the IP
+  the engine names is one of its own interfaces, a LAN address behind NAT.
+- The flags are the engine's, with `Dedicated`, `Passworded` and `Linux` on top. Nothing stands in
+  for the advertising state: `SetAdvertiseServerActive(false)` takes the server off the list at
+  once (`AMGameServerRemove`) and stops the heartbeats, bar the one the engine asks for and the
+  one after a logon.
+
+The address Steam hands out is where the server browser queries over UDP, so the game port has to
+be reachable from the internet: a server behind NAT needs a forward for it, and without a public
+address it is there for Favorites on the LAN only.
+
 ## Environment variables
 
 | Variable | Purpose |

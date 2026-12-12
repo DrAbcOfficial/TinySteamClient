@@ -83,13 +83,18 @@ internal sealed partial class GameServerSession
     private long nextStatusSendAt;
     private long statusDirtySince = -1;
 
+    /// <summary>A heartbeat was asked for and none has gone out since. Requires <see cref="sync"/>.</summary>
+    private bool statusForced;
+
     // Identity and description as the engine reports them
     private uint appId;
     private uint gameIp;
     private ushort gamePort;
     private ushort queryPort;
     private bool dedicated = true;
-    private bool secureRequested;
+
+    /// <summary>The flags of InitGameServer. They go into every heartbeat as the engine handed them.</summary>
+    private uint engineFlags;
     private string version = "1.0.0.0";
     private string gameDescription = string.Empty;
     private string modDir = string.Empty;
@@ -136,7 +141,7 @@ internal sealed partial class GameServerSession
             gameIp = ip;
             gamePort = port;
             queryPort = query;
-            secureRequested = (flags & (uint)EServerFlags.Secure) != 0;
+            engineFlags = flags;
             appId = resolved;
             if (versionText is { Length: > 0 })
             {
@@ -273,23 +278,34 @@ internal sealed partial class GameServerSession
         }
     }
 
+    /// <summary>
+    /// Whether the engine wants the server on the master server's list. Turning it on puts it
+    /// back with the next heartbeat; turning it off takes it off at once, the way the real client
+    /// does in SetAdvertiseServerActive(false), and no heartbeat goes out until it is on again
+    /// but the ones asked for.
+    /// </summary>
     public void SetAdvertiseServerActive(bool value)
     {
-        bool changed;
         lock (sync)
         {
-            changed = advertiseActive != value;
-            if (changed)
+            if (advertiseActive == value)
             {
-                advertiseActive = value;
-                MarkStatusDirty();
+                return;
+            }
+
+            advertiseActive = value;
+            statusDirtySince = -1;
+            if (value)
+            {
+                statusForced = true;
             }
         }
 
         // Outside the lock: a log line is a write to the file.
-        if (changed)
+        Runtime.Log("SetAdvertiseServerActive(" + value + ")");
+        if (!value)
         {
-            Runtime.Log("SetAdvertiseServerActive(" + value + ")");
+            Volatile.Read(ref backend)?.RemoveFromMasterServer();
         }
     }
 
@@ -455,11 +471,16 @@ internal sealed partial class GameServerSession
         }
     }
 
+    /// <summary>
+    /// The engine asks for a heartbeat now. One goes out as soon as the pump thread gets round to
+    /// it, advertised or not: the real client's does the same, it looks at the logon state and
+    /// nothing else.
+    /// </summary>
     public void ForceMasterServerHeartbeat()
     {
         lock (sync)
         {
-            nextStatusSendAt = 0;
+            statusForced = true;
         }
     }
 
