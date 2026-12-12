@@ -22,6 +22,8 @@ internal static class Program
         Run("PayloadWriter", PayloadWriterTests.Run);
         Run("GameServerSession", SessionTests.Run);
         Run("GameServerSession: A2S challenge", SessionTests.Challenge);
+        Run("Heartbeat: what it tells Steam", HeartbeatTests.Content);
+        Run("Heartbeat: when one goes out", HeartbeatTests.Scheduling);
         Run("Concurrency: queries, setters and the pump path", ConcurrencyTests.Queries);
         Run("Concurrency: the reply queue's bound", ConcurrencyTests.ReplyQueueBound);
         Run("Concurrency: the callback queue", ConcurrencyTests.Callbacks);
