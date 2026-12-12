@@ -87,9 +87,11 @@ internal static unsafe class SupportTests
         {
             SteamBackend backend = new(session, 480);
             Check.True(backend.RequestGroupStatus(1, 2), "work is queued while the backend is open");
+            Check.True(backend.RemoveFromMasterServer(), "the server's removal from the master server's list too");
             backend.Shutdown();
             Check.False(backend.RequestGroupStatus(1, 2), "and refused once it is shutting down");
             Check.False(backend.SubmitRawTicket(1, [1, 2, 3], 480), "a ticket too");
+            Check.False(backend.RemoveFromMasterServer(), "a removal too");
             backend.Shutdown();
             Check.False(backend.RequestGroupStatus(1, 2), "a second Shutdown changes nothing");
         });

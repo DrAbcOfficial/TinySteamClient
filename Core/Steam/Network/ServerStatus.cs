@@ -4,12 +4,12 @@ namespace TinySteamClient.Steam.Network;
 internal sealed record ServerStatus(
     uint AppId,
     ushort GamePort,
+    /// <summary>The query port as the engine named it: the server's own, or the marker of a game socket the queries share.</summary>
     ushort QueryPort,
-    /// <summary>Host-order IPv4 the engine bound to; 0 lets Steam use the address it sees us connect from.</summary>
-    uint Address,
+    ushort SpectatorPort,
+    /// <summary>The flags the engine handed InitGameServer, as it handed them.</summary>
+    uint EngineFlags,
     string GameDirectory,
     string Version,
     bool Dedicated,
-    bool Passworded,
-    bool SecureRequested,
-    bool AdvertiseActive);
+    bool Passworded);

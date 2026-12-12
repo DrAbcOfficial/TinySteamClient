@@ -21,19 +21,25 @@ internal sealed partial class GameServerSession
     private readonly HashSet<ulong> verdictSubscribers = [];
 
     /// <summary>What a status heartbeat carries. Takes <see cref="sync"/>; called once per heartbeat
-    /// from the pump thread, so it must stay a copy of ten fields.</summary>
+    /// from the pump thread, so it must stay a copy of nine fields.</summary>
     public ServerStatus CaptureStatus()
     {
         lock (sync)
         {
-            return new ServerStatus(appId, gamePort, queryPort, gameIp, modDir, version, dedicated, passwordProtected, secureRequested, advertiseActive);
+            return new ServerStatus(appId, gamePort, queryPort, spectatorPort, engineFlags, modDir, version, dedicated, passwordProtected);
         }
     }
 
     /// <summary>
-    /// True when the heartbeat is due, or when the state changed since the last status went out
-    /// and StatusSettleMilliseconds have passed since the first of those changes: a burst is
-    /// reported once, and a steady stream of changes at most once per interval.
+    /// True when a status heartbeat is due. One that was asked for goes out whatever the engine
+    /// says about advertising: the one after a logon, whose reply is what tells whether Steam
+    /// secures the server, and the one the engine asks for itself. The rest need the engine to
+    /// have advertised the server: the heartbeat due by schedule, or one after the state changed
+    /// since the last status went out and StatusSettleMilliseconds have passed since the first
+    /// of those changes: a burst is reported once, and a steady stream of changes at most once
+    /// per interval. The real client starts its heartbeat timer from SetAdvertiseServerActive(true)
+    /// and not before, with good reason: a heartbeat is what puts a server on the master server's
+    /// list.
     /// </summary>
     public bool TakeStatusSendRequest()
     {
@@ -41,6 +47,19 @@ internal sealed partial class GameServerSession
         lock (sync)
         {
             if (!loggedOn)
+            {
+                return false;
+            }
+
+            if (statusForced)
+            {
+                statusForced = false;
+                statusDirtySince = -1;
+                nextStatusSendAt = now + heartbeatSeconds * 1000L;
+                return true;
+            }
+
+            if (!advertiseActive)
             {
                 return false;
             }
@@ -66,7 +85,7 @@ internal sealed partial class GameServerSession
             steamID = newSteamId;
             publicIP = newPublicIp;
             heartbeatSeconds = heartbeat is >= 10 and <= 1200 ? heartbeat : 240;
-            nextStatusSendAt = 0;
+            statusForced = true;
             statusDirtySince = -1;
         }
 
