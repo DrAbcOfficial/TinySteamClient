@@ -124,7 +124,7 @@ internal static unsafe class ConcurrencyTests
                         session.SendUserDisconnect(bot);
 
                         // What the pump thread asks for, and what the engine reads back.
-                        session.TakeStatusSendRequest();
+                        session.TakeHeartbeatRequest();
                         _ = session.CaptureStatus();
                         _ = session.Secure;
                         _ = session.PublicIP;

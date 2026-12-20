@@ -46,7 +46,7 @@ extern "C" {
 #endif
 
 /* Bump whenever a function is added, removed or changes signature. */
-#define TINYSTEAM_ABI_VERSION 2
+#define TINYSTEAM_ABI_VERSION 3
 
 /* EAccountType values TinySteam_CreateLocalUser accepts. */
 #define TINYSTEAM_ACCOUNT_GAME_SERVER 3
@@ -99,6 +99,11 @@ TINYSTEAM_API int32_t TINYSTEAM_CONV TinySteam_GS_InitGameServer(
     uint32_t unIP, uint16_t usGamePort, uint16_t usQueryPort, uint32_t unFlags, uint32_t nGameAppId,
     const char* pchVersionString); /* usQueryPort 0xFFFF means shared */
 
+/*
+ * The description of the server, as the server browser shows it. The core keeps as many bytes of
+ * each as the real client does; a change is reported with the next heartbeat. An empty product,
+ * game description or server name is ignored.
+ */
 TINYSTEAM_API void TINYSTEAM_CONV TinySteam_GS_SetProduct(const char* pszProduct);
 TINYSTEAM_API void TINYSTEAM_CONV TinySteam_GS_SetGameDescription(const char* pszGameDescription);
 TINYSTEAM_API void TINYSTEAM_CONV TinySteam_GS_SetModDir(const char* pszModDir);
@@ -124,6 +129,8 @@ TINYSTEAM_API void TINYSTEAM_CONV TinySteam_GS_SetSpectatorServerName(const char
 TINYSTEAM_API void TINYSTEAM_CONV TinySteam_GS_ClearAllKeyValues(void);
 TINYSTEAM_API void TINYSTEAM_CONV TinySteam_GS_SetKeyValue(const char* pKey, const char* pValue);
 TINYSTEAM_API void TINYSTEAM_CONV TinySteam_GS_SetGameTags(const char* pchGameTags);
+TINYSTEAM_API void TINYSTEAM_CONV TinySteam_GS_SetGameData(const char* pchGameData);
+TINYSTEAM_API void TINYSTEAM_CONV TinySteam_GS_SetRegion(const char* pszRegion);
 TINYSTEAM_API void TINYSTEAM_CONV TinySteam_GS_SetAdvertiseServerActive(int32_t bActive);
 
 /* Returns EBeginAuthSessionResult; the verdict arrives as ValidateAuthTicketResponse_t (143). */
@@ -154,6 +161,9 @@ TINYSTEAM_API int32_t TINYSTEAM_CONV TinySteam_GS_SendUserConnectAndAuthenticate
 TINYSTEAM_API uint64_t TINYSTEAM_CONV TinySteam_GS_CreateUnauthenticatedUserConnection(void);
 TINYSTEAM_API void TINYSTEAM_CONV TinySteam_GS_SendUserDisconnect(uint64_t steamID);
 TINYSTEAM_API int32_t TINYSTEAM_CONV TinySteam_GS_BUpdateUserData(uint64_t steamID, const char* pchPlayerName, uint32_t uScore);
+
+/* The heartbeat interval in seconds; a negative one is the default of 300. */
+TINYSTEAM_API void TINYSTEAM_CONV TinySteam_GS_SetMasterServerHeartbeatInterval(int32_t seconds);
 TINYSTEAM_API void TINYSTEAM_CONV TinySteam_GS_ForceMasterServerHeartbeat(void);
 
 /* ---------------------------------------------------------------------------- ISteamUtils */

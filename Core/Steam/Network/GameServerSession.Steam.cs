@@ -20,7 +20,7 @@ internal sealed partial class GameServerSession
     /// <summary>SteamIDs that were submitted through BeginAuthSession and want a 143 verdict.</summary>
     private readonly HashSet<ulong> verdictSubscribers = [];
 
-    /// <summary>What a status heartbeat carries. Takes <see cref="sync"/>; called once per heartbeat
+    /// <summary>What the logon status carries. Takes <see cref="sync"/>; called once per logon
     /// from the pump thread, so it must stay a copy of nine fields.</summary>
     public ServerStatus CaptureStatus()
     {
@@ -30,53 +30,68 @@ internal sealed partial class GameServerSession
         }
     }
 
-    /// <summary>
-    /// True when a status heartbeat is due. One that was asked for goes out whatever the engine
-    /// says about advertising: the one after a logon, whose reply is what tells whether Steam
-    /// secures the server, and the one the engine asks for itself. The rest need the engine to
-    /// have advertised the server: the heartbeat due by schedule, or one after the state changed
-    /// since the last status went out and StatusSettleMilliseconds have passed since the first
-    /// of those changes: a burst is reported once, and a steady stream of changes at most once
-    /// per interval. The real client starts its heartbeat timer from SetAdvertiseServerActive(true)
-    /// and not before, with good reason: a heartbeat is what puts a server on the master server's
-    /// list.
-    /// </summary>
-    public bool TakeStatusSendRequest()
+    /// <summary>What a heartbeat carries. Takes <see cref="sync"/>; called once per heartbeat from
+    /// the pump thread, so it must stay a copy of the description and the player list.</summary>
+    public HeartbeatStatus CaptureHeartbeat()
     {
-        long now = NowMilliseconds;
         lock (sync)
         {
-            if (!loggedOn)
+            ulong[] steamIds = new ulong[players.Count];
+            int i = 0;
+            foreach (ulong steamId in players.Keys)
             {
-                return false;
+                steamIds[i++] = steamId;
             }
 
-            if (statusForced)
+            return new HeartbeatStatus
             {
-                statusForced = false;
-                statusDirtySince = -1;
-                nextStatusSendAt = now + heartbeatSeconds * 1000L;
-                return true;
-            }
-
-            if (!advertiseActive)
-            {
-                return false;
-            }
-
-            bool due = now >= nextStatusSendAt
-                || (statusDirtySince >= 0 && now - statusDirtySince >= StatusSettleMilliseconds);
-            if (due)
-            {
-                statusDirtySince = -1;
-                nextStatusSendAt = now + heartbeatSeconds * 1000L;
-            }
-
-            return due;
+                Revision = revision,
+                GamePort = gamePort,
+                QueryPort = queryPort,
+                SpectatorPort = spectatorPort,
+                ServerName = serverName,
+                GameDescription = gameDescription,
+                SpectatorServerName = spectatorServerName,
+                AppId = appId,
+                GameDirectory = modDir,
+                Version = version,
+                Product = product,
+                Region = region,
+                Players = steamIds,
+                MaxPlayers = maxPlayers,
+                BotCount = botPlayers,
+                Passworded = passwordProtected,
+                Secure = secure,
+                Dedicated = dedicated,
+                GameData = gameData,
+                GameType = gameTags,
+                Map = mapName,
+            };
         }
     }
 
-    public void OnLogOnSucceeded(ulong newSteamId, uint newPublicIp, int heartbeat, string country)
+    /// <summary>
+    /// The users that connected with a connect blob so far, with the address and token each brought.
+    /// Takes <see cref="sync"/>; they are what GSPlayerList carries.
+    /// </summary>
+    public (ulong SteamId, uint Ip, byte[] Token)[] CaptureConnectedUsers()
+    {
+        lock (sync)
+        {
+            List<(ulong, uint, byte[])> users = new();
+            foreach (KeyValuePair<ulong, Player> entry in players)
+            {
+                if (entry.Value.Token.Length != 0)
+                {
+                    users.Add((entry.Key, entry.Value.Ip, entry.Value.Token));
+                }
+            }
+
+            return users.ToArray();
+        }
+    }
+
+    public void OnLogOnSucceeded(ulong newSteamId, uint newPublicIp, string country)
     {
         lock (sync)
         {
@@ -84,9 +99,6 @@ internal sealed partial class GameServerSession
             policyReported = false;
             steamID = newSteamId;
             publicIP = newPublicIp;
-            heartbeatSeconds = heartbeat is >= 10 and <= 1200 ? heartbeat : 240;
-            statusForced = true;
-            statusDirtySince = -1;
         }
 
         Utils.IpCountryCode = country;
@@ -138,11 +150,7 @@ internal sealed partial class GameServerSession
         {
             report = !policyReported || secure != isSecure;
             policyReported = true;
-            if (secure != isSecure)
-            {
-                secure = isSecure;
-                MarkStatusDirty();
-            }
+            secure = isSecure;
         }
 
         if (!report)

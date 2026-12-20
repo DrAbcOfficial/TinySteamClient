@@ -37,7 +37,9 @@ internal sealed class SteamBackend : ClientMsgHandler
     private const int LogOffGraceMilliseconds = 300;
     /// <summary>Attempts that fail quietly before the engine is told once; retries continue regardless.</summary>
     private const int FailuresBeforeNotice = 3;
-    private const int DefaultHeartbeatSeconds = 240;
+
+    /// <summary>What the heartbeat reports as the operating system, the way the real client reports its own platform.</summary>
+    private static readonly string s_os = OperatingSystem.IsWindows() ? "w" : OperatingSystem.IsMacOS() ? "m" : "l";
 
     /// <summary>TINYSTEAM_CONNECT_TIMEOUT: how long SteamKit may take to connect to a CM.</summary>
     private static readonly int s_connectTimeoutSeconds = Math.Clamp(Runtime.GetEnvInt("TINYSTEAM_CONNECT_TIMEOUT", 10), 1, 120);
@@ -66,6 +68,10 @@ internal sealed class SteamBackend : ClientMsgHandler
     private volatile bool stopping;
     private volatile bool wantLogOn;
     private volatile bool retryRequested;
+
+    /// <summary>How many pieces of work wait for the pump thread. The offline checks watch it: a
+    /// backend that was never started keeps what the session hands it.</summary>
+    internal int PendingWork => inbox.Count;
 
     // Pump-thread state.
     private Phase phase;
@@ -393,9 +399,9 @@ internal sealed class SteamBackend : ClientMsgHandler
                 break;
 
             case Phase.LoggedOn:
-                if (owner.TakeStatusSendRequest())
+                if (owner.TakeHeartbeatRequest())
                 {
-                    SendStatus();
+                    SendHeartbeat();
                 }
 
                 break;
@@ -521,7 +527,11 @@ internal sealed class SteamBackend : ClientMsgHandler
                     phase = Phase.LoggedOn;
                     phaseEnteredAt = now;
                     Runtime.Log($"Steam: logged on, game server SteamID {logOn.ClientSteamID} public IP {logOn.PublicIP}");
-                    owner.OnLogOnSucceeded(logOn.ClientSteamID?.ConvertToUInt64() ?? 0, ToUInt32(logOn.PublicIP), logOn.OutOfGameSecsPerHeartbeat, logOn.IPCountryCode ?? string.Empty);
+                    owner.OnLogOnSucceeded(logOn.ClientSteamID?.ConvertToUInt64() ?? 0, ToUInt32(logOn.PublicIP), logOn.IPCountryCode ?? string.Empty);
+
+                    // What the real client sends from its SteamServersConnected handler, and from nowhere else.
+                    SendStatus();
+                    SendConnectedUsers();
                 }
                 else
                 {
@@ -571,35 +581,101 @@ internal sealed class SteamBackend : ClientMsgHandler
         return (uint)(b[0] << 24 | b[1] << 16 | b[2] << 8 | b[3]);
     }
 
+    /// <summary>
+    /// The logon status, GSServerType: what the real client sends from its SteamServersConnected
+    /// handler, once per logon and from nowhere else. It tells Steam what kind of server this is;
+    /// the listing in the server browser comes from the heartbeats.
+    /// </summary>
     private void SendStatus()
     {
         ServerStatus status = owner.CaptureStatus();
         SteamGameServer.StatusDetails details = DescribeStatus(status, OperatingSystem.IsLinux());
         gameServer.SendStatus(details);
         string named = details.QueryPort == status.QueryPort ? string.Empty : $" (the engine named {status.QueryPort})";
-        Runtime.Log($"Steam: status heartbeat sent: flags 0x{(uint)details.ServerFlags:X}, game port {details.Port}, query port {details.QueryPort}{named}");
+        Runtime.Log($"Steam: -> GSServerType: flags 0x{(uint)details.ServerFlags:X}, game port {details.Port}, query port {details.QueryPort}{named}");
+    }
+
+    /// <summary>
+    /// GSPlayerList, right behind it: the users that connected by a connect blob while Steam was
+    /// not on the line. Steam has not been told they are playing, as it is told of each one at
+    /// the time while it is. Nothing goes out when there are none, as in the real client.
+    /// </summary>
+    private void SendConnectedUsers()
+    {
+        if (phase != Phase.LoggedOn || !client.IsConnected)
+        {
+            return;
+        }
+
+        (ulong SteamId, uint Ip, byte[] Token)[] users = owner.CaptureConnectedUsers();
+        if (users.Length == 0)
+        {
+            return;
+        }
+
+        ClientMsgProtobuf<CMsgGSPlayerList> list = new(EMsg.GSPlayerList, SteamKitProtobuf.Model);
+        foreach ((ulong steamId, uint ip, byte[] token) in users)
+        {
+            list.Body.players.Add(new CMsgGSPlayerList.Player
+            {
+                steam_id = steamId,
+                token = token,
+                public_ip = new CMsgIPAddress { v4 = ip },
+            });
+        }
+
+        client.Send(list);
+        Runtime.Log($"Steam: -> GSPlayerList: {users.Length} user(s)");
+    }
+
+    /// <summary>
+    /// The heartbeat, AMGameServerUpdate: the one thing that puts a server on the master server's
+    /// list and keeps it there. The session has already counted this one as sent, as the real
+    /// client counts its whether or not the send comes to anything.
+    /// </summary>
+    private void SendHeartbeat()
+    {
+        if (phase != Phase.LoggedOn || !client.IsConnected)
+        {
+            Runtime.Log("Steam: heartbeat dropped, not logged on");
+            return;
+        }
+
+        ClientMsgProtobuf<CMsgGameServerData> update = new(EMsg.AMGameServerUpdate, SteamKitProtobuf.Model);
+        DescribeHeartbeat(update.Body, owner.CaptureHeartbeat(), s_os);
+        client.Send(update);
+        Runtime.Log($"Steam: -> AMGameServerUpdate: revision {update.Body.revision}, app {update.Body.app_id}, {update.Body.players.Count} player(s), "
+            + $"game port {update.Body.game_port}, query port {update.Body.query_port}");
     }
 
     /// <summary>MASTERSERVERUPDATERPORT_USEGAMESOCKETSHARE of the SDK: server browser queries arrive on the game socket.</summary>
     private const ushort SharedQueryPort = 0xFFFF;
 
     /// <summary>
-    /// What one heartbeat tells Steam, laid out the way the real client lays out its GSServerType.
-    /// The server browser knows a server by nothing but this: the master server hands out what
-    /// the heartbeats said, and a server browser shows only what answers it.
+    /// The port server browsers are sent to: the query port the engine named, if it is one of the
+    /// server's own. 0 and the shared-socket marker are answered with the game port, or with the
+    /// spectator port of a server that has none: as it is, the marker would have every server
+    /// browser query port 65535, and a server that never answers is never shown. The real client's
+    /// own rule for a server without a FakeIP, which goes into the logon status and the heartbeat alike.
+    /// </summary>
+    internal static uint AdvertisedQueryPort(ushort gamePort, ushort queryPort, ushort spectatorPort)
+    {
+        return queryPort is >= 1 and <= SharedQueryPort - 1 ? queryPort : gamePort != 0 ? gamePort : spectatorPort;
+    }
+
+    /// <summary>
+    /// What the logon status tells Steam, laid out the way the real client lays out its GSServerType.
+    /// The server browser knows a server by nothing but the heartbeats and this: the master
+    /// server hands out what they said, and a server browser shows only what answers it.
     /// </summary>
     /// <remarks>
     /// <list type="bullet">
     /// <item><description>The flags are the ones the engine handed InitGameServer - the real
     /// client stores them as they are - with the bits its own setters own: Dedicated,
     /// Passworded, and Linux on that platform. Nothing stands in for the advertising state:
-    /// 0x20 (Private) is the LAN flag in the real client, which starts its heartbeat timer from
-    /// SetAdvertiseServerActive(true) and not before (see
-    /// <see cref="GameServerSession.TakeStatusSendRequest"/>).</description></item>
-    /// <item><description>A query port of the server's own is named as it is. 0 and the
-    /// shared-socket marker are answered with the game port, or with the spectator port of a
-    /// server that has none: as it is, the marker would have every server browser query port
-    /// 65535, and a server that never answers is never shown.</description></item>
+    /// 0x20 (Private) is the LAN flag in the real client, which sends nothing at all until
+    /// SetAdvertiseServerActive(true) (see <see cref="GameServerSession.TakeHeartbeatRequest"/>).</description></item>
+    /// <item><description>The query port is <see cref="AdvertisedQueryPort"/>.</description></item>
     /// <item><description>No address. The field exists but is deprecated, and the real client
     /// leaves it out, so Steam lists the server under the address its connection comes from.
     /// The IP the engine names is the address of one of its own interfaces - behind NAT a LAN
@@ -624,19 +700,60 @@ internal sealed class SteamBackend : ClientMsgHandler
             flags |= EServerFlags.Linux;
         }
 
-        uint queryPort = status.QueryPort != 0 && status.QueryPort != SharedQueryPort
-            ? status.QueryPort
-            : status.GamePort != 0 ? status.GamePort : status.SpectatorPort;
-
         return new SteamGameServer.StatusDetails
         {
             AppID = status.AppId,
             ServerFlags = flags,
             GameDirectory = status.GameDirectory,
             Port = status.GamePort,
-            QueryPort = queryPort,
+            QueryPort = AdvertisedQueryPort(status.GamePort, status.QueryPort, status.SpectatorPort),
             Version = status.Version,
         };
+    }
+
+    /// <summary>
+    /// What one heartbeat tells Steam, field for field as the real client fills CMsgGameServerData:
+    /// everything the server browser shows of a server, with the players by SteamID, and the revision
+    /// the description has reached.
+    /// </summary>
+    /// <remarks>
+    /// The password and dedicated flags come off the same word the logon status sends as its
+    /// flags, and the secure one is the BSecure() of the moment. The spectator server's name goes
+    /// with its port or not at all. Left out are the fields of a server behind SDR and a FakeIP,
+    /// which this module has neither of: fake_ip, sdr_ping_location.
+    /// </remarks>
+    internal static void DescribeHeartbeat(CMsgGameServerData data, HeartbeatStatus status, string os)
+    {
+        data.revision = status.Revision;
+        data.query_port = AdvertisedQueryPort(status.GamePort, status.QueryPort, status.SpectatorPort);
+        data.game_port = status.GamePort;
+        data.spectator_port = status.SpectatorPort;
+        data.server_name = status.ServerName;
+        data.game_description = status.GameDescription;
+        data.app_id = status.AppId;
+        data.gamedir = status.GameDirectory;
+        data.version = status.Version;
+        data.product = status.Product;
+        data.region = status.Region;
+        data.max_players = unchecked((uint)status.MaxPlayers);
+        data.bot_count = unchecked((uint)status.BotCount);
+        data.password = status.Passworded;
+        data.secure = status.Secure;
+        data.dedicated = status.Dedicated;
+        data.os = os;
+        data.game_data = status.GameData;
+        data.game_type = status.GameType;
+        data.map = status.Map;
+
+        if (status.SpectatorPort != 0)
+        {
+            data.spectator_server_name = status.SpectatorServerName;
+        }
+
+        foreach (ulong steamId in status.Players)
+        {
+            data.players.Add(new CMsgGameServerData.Player { steam_id = steamId });
+        }
     }
 
     private void SendGameServerRemove()

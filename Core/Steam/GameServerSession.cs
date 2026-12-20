@@ -1,6 +1,9 @@
 using SteamKit2;
 using System.Diagnostics;
+using System.Security.Cryptography;
+using System.Text;
 using TinySteamClient.Native;
+using TinySteamClient.Steam.A2S;
 
 namespace TinySteamClient.Steam;
 
@@ -29,7 +32,25 @@ namespace TinySteamClient.Steam;
 /// </remarks>
 internal sealed partial class GameServerSession
 {
-    private const int StatusSettleMilliseconds = 5000;
+    /// <summary>
+    /// How long after the first change of the description a heartbeat reports it. The real client's
+    /// master server updater waits this long (10 s) for the rest of a burst.
+    /// </summary>
+    private const int StatusSettleMilliseconds = 10_000;
+
+    /// <summary>The heartbeat interval until the engine sets another: the one the real client starts with.</summary>
+    public const int DefaultHeartbeatSeconds = 300;
+
+    // What the real client keeps each part of the description in, and so how much of it it keeps:
+    // a string copied into a buffer of this many bytes loses everything past the byte before the
+    // last. These are the lengths of the real client.
+    public const int MaxServerNameBytes = 64;
+    public const int MaxGameDescriptionBytes = 64;
+    public const int MaxModDirBytes = 32;
+    public const int MaxMapNameBytes = 32;
+    public const int MaxSpectatorServerNameBytes = 64;
+    public const int MaxGameTagsBytes = 128;
+    public const int MaxGameDataBytes = 2048;
 
     /// <summary>How long a game connect token is remembered after it was used once.</summary>
     private const int TokenMemoryMilliseconds = BuildConstants.TokenMemoryMinutes * 60_000;
@@ -47,6 +68,11 @@ internal sealed partial class GameServerSession
         public long ConnectedAt;
         public string Name = string.Empty;
         public int Score;
+
+        /// <summary>Where a user with a connect blob connected from, and the token it brought: what
+        /// GSUserPlaying and GSPlayerList carry of it. Neither for a bot.</summary>
+        public uint Ip;
+        public byte[] Token = [];
     }
 
     public CallbackQueue Callbacks { get; } = new(Runtime.HSteamUser);
@@ -79,12 +105,22 @@ internal sealed partial class GameServerSession
 
     /// <summary>Written under <see cref="sync"/>, read without it by <see cref="PublicIP"/>.</summary>
     private volatile uint publicIP;
-    private int heartbeatSeconds;
-    private long nextStatusSendAt;
+
+    // The heartbeat schedule, as the real client keeps it
+    /// <summary>Seconds between two heartbeats. Requires <see cref="sync"/>.</summary>
+    private int heartbeatIntervalSeconds = DefaultHeartbeatSeconds;
+
+    /// <summary>When the last heartbeat went out, 0 while none has since the server was last taken
+    /// off the list. Requires <see cref="sync"/>.</summary>
+    private long lastHeartbeatAt;
+
+    /// <summary>When the description changed for the first time since it was last reported, -1
+    /// while it is up to date. Requires <see cref="sync"/>.</summary>
     private long statusDirtySince = -1;
 
-    /// <summary>A heartbeat was asked for and none has gone out since. Requires <see cref="sync"/>.</summary>
-    private bool statusForced;
+    /// <summary>What the heartbeat reports as its revision. Every burst of description changes
+    /// bumps it. Requires <see cref="sync"/>.</summary>
+    private uint revision = (uint)RandomNumberGenerator.GetInt32(1 << 24) + 2;
 
     // Identity and description as the engine reports them
     private uint appId;
@@ -93,14 +129,17 @@ internal sealed partial class GameServerSession
     private ushort queryPort;
     private bool dedicated = true;
 
-    /// <summary>The flags of InitGameServer. They go into every heartbeat as the engine handed them.</summary>
+    /// <summary>The flags of InitGameServer. They go into the logon status as the engine handed them.</summary>
     private uint engineFlags;
-    private string version = "1.0.0.0";
+    private string version = string.Empty;
     private string gameDescription = string.Empty;
     private string modDir = string.Empty;
     private string serverName = string.Empty;
     private string mapName = string.Empty;
     private string gameTags = string.Empty;
+    private string gameData = string.Empty;
+    private string product = string.Empty;
+    private string region = string.Empty;
     private string spectatorServerName = string.Empty;
     private bool passwordProtected;
 
@@ -116,7 +155,15 @@ internal sealed partial class GameServerSession
     // What the engine calls, via the C ABI in CoreApi.cs
     // ---------------------------------------------------------------------------------------
 
-    private static long NowMilliseconds => Stopwatch.GetTimestamp() * 1000 / Stopwatch.Frequency;
+    /// <summary>
+    /// The session's clock, in Unix milliseconds. The real client times its heartbeats on its clock,
+    /// which is the wall clock as Steam corrects it, and so this is the wall clock too; a clock
+    /// that goes backwards is dealt with where the real client deals with it. The offline checks
+    /// give it a clock of their own.
+    /// </summary>
+    internal Func<long> Clock { get; set; } = static () => DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+
+    private long NowMilliseconds => Clock();
 
     /// <summary>
     /// unIP is in host byte order (192.0.2.10 is 0xC000020A), which is how the engine passes every
@@ -143,12 +190,9 @@ internal sealed partial class GameServerSession
             queryPort = query;
             engineFlags = flags;
             appId = resolved;
-            if (versionText is { Length: > 0 })
-            {
-                version = versionText;
-            }
 
-            effectiveVersion = version;
+            // The real client keeps what it is given, nothing standing in for an empty one.
+            version = effectiveVersion = versionText ?? string.Empty;
         }
 
         AppIdentity.Set(resolved);
@@ -200,19 +244,70 @@ internal sealed partial class GameServerSession
 
     public bool RestartRequested => restartRequested;
 
-    public void SetGameDescription(string? text) => SetDescription(ref gameDescription, text);
-    public void SetModDir(string? text) => SetDescription(ref modDir, text);
-    public void SetServerName(string? text) => SetDescription(ref serverName, text);
-    public void SetMapName(string? text) => SetDescription(ref mapName, text);
-    public void SetSpectatorServerName(string? text) => SetDescription(ref spectatorServerName, text);
-    public void SetGameTags(string? text) => SetDescription(ref gameTags, text);
+    // ---------------------------------------------------------------------------------------
+    // The description, as the engine sets it
+    // ---------------------------------------------------------------------------------------
+
+    public void SetProduct(string? text) => SetDescription(ref product, text, 0, ignoreEmpty: true);
+    public void SetGameDescription(string? text) => SetDescription(ref gameDescription, text, MaxGameDescriptionBytes, ignoreEmpty: true);
+    public void SetModDir(string? text) => SetDescription(ref modDir, text, MaxModDirBytes, ignoreEmpty: false);
+    public void SetServerName(string? text) => SetDescription(ref serverName, text, MaxServerNameBytes, ignoreEmpty: true);
+    public void SetMapName(string? text) => SetDescription(ref mapName, text, MaxMapNameBytes, ignoreEmpty: false);
+    public void SetSpectatorServerName(string? text) => SetDescription(ref spectatorServerName, text, MaxSpectatorServerNameBytes, ignoreEmpty: false);
+    public void SetGameTags(string? text) => SetDescription(ref gameTags, text, MaxGameTagsBytes, ignoreEmpty: false);
+    public void SetGameData(string? text) => SetDescription(ref gameData, text, MaxGameDataBytes, ignoreEmpty: false);
+    public void SetRegion(string? text) => SetDescription(ref region, text, 0, ignoreEmpty: false);
+
+    /// <summary>
+    /// Sets one part of the description the way the real client's setters do: a null is an empty
+    /// string; an empty string is ignored where they ignore it (the product, the game description
+    /// and the server name, each with a warning there); what they keep in a buffer keeps only as
+    /// much of it as fits, 0 being no limit; and a change starts a burst of changes, which the next
+    /// heartbeat reports. Takes <see cref="sync"/> itself, so that no setter can forget to: one
+    /// that wrote the field without it would race the snapshot a heartbeat is built from.
+    /// </summary>
+    private void SetDescription(ref string field, string? text, int maxBytes, bool ignoreEmpty)
+    {
+        string value = text ?? string.Empty;
+        if (ignoreEmpty && value.Length == 0)
+        {
+            return;
+        }
+
+        if (maxBytes != 0)
+        {
+            value = LimitUtf8(value, maxBytes - 1);
+        }
+
+        lock (sync)
+        {
+            if (field != value)
+            {
+                field = value;
+                MarkStatusDirty();
+            }
+        }
+    }
+
+    /// <summary>
+    /// The first <paramref name="maxBytes"/> bytes of the text in UTF-8, cut after a whole
+    /// character. The real client cuts where the byte is, and can halve one.
+    /// </summary>
+    private static string LimitUtf8(string text, int maxBytes)
+    {
+        byte[] bytes = Encoding.UTF8.GetBytes(text);
+        return bytes.Length <= maxBytes ? text : Encoding.UTF8.GetString(ServerQuery.TruncateUtf8(bytes, maxBytes));
+    }
 
     public void SetDedicatedServer(bool value)
     {
         lock (sync)
         {
-            dedicated = value;
-            MarkStatusDirty();
+            if (dedicated != value)
+            {
+                dedicated = value;
+                MarkStatusDirty();
+            }
         }
     }
 
@@ -220,8 +315,13 @@ internal sealed partial class GameServerSession
     {
         lock (sync)
         {
-            maxPlayers = count;
-            MarkStatusDirty();
+            // A negative count is none, as in the real client.
+            count = Math.Max(count, 0);
+            if (maxPlayers != count)
+            {
+                maxPlayers = count;
+                MarkStatusDirty();
+            }
         }
     }
 
@@ -229,8 +329,11 @@ internal sealed partial class GameServerSession
     {
         lock (sync)
         {
-            botPlayers = count;
-            MarkStatusDirty();
+            if (botPlayers != count)
+            {
+                botPlayers = count;
+                MarkStatusDirty();
+            }
         }
     }
 
@@ -238,8 +341,11 @@ internal sealed partial class GameServerSession
     {
         lock (sync)
         {
-            passwordProtected = value;
-            MarkStatusDirty();
+            if (passwordProtected != value)
+            {
+                passwordProtected = value;
+                MarkStatusDirty();
+            }
         }
     }
 
@@ -247,7 +353,11 @@ internal sealed partial class GameServerSession
     {
         lock (sync)
         {
-            spectatorPort = port;
+            if (spectatorPort != port)
+            {
+                spectatorPort = port;
+                MarkStatusDirty();
+            }
         }
     }
 
@@ -278,14 +388,20 @@ internal sealed partial class GameServerSession
         }
     }
 
+    // ---------------------------------------------------------------------------------------
+    // The heartbeat
+    // ---------------------------------------------------------------------------------------
+
     /// <summary>
-    /// Whether the engine wants the server on the master server's list. Turning it on puts it
-    /// back with the next heartbeat; turning it off takes it off at once, the way the real client
-    /// does in SetAdvertiseServerActive(false), and no heartbeat goes out until it is on again
-    /// but the ones asked for.
+    /// Whether the engine wants the server on the master server's list. Turning it on is what
+    /// starts the heartbeats: the first goes out as soon as the pump gets round to it, for a
+    /// logged-on server with a name. Turning it off takes the server off the list at once, the way
+    /// the real client does in SetAdvertiseServerActive(false) - but only after a heartbeat has
+    /// put it there - and no heartbeat goes out until it is on again.
     /// </summary>
     public void SetAdvertiseServerActive(bool value)
     {
+        bool remove;
         lock (sync)
         {
             if (advertiseActive == value)
@@ -294,20 +410,104 @@ internal sealed partial class GameServerSession
             }
 
             advertiseActive = value;
-            statusDirtySince = -1;
-            if (value)
+
+            // The real client forgets the heartbeat that is on the list, and sends AMGameServerRemove for it.
+            remove = !value && lastHeartbeatAt != 0;
+            if (!value)
             {
-                statusForced = true;
+                lastHeartbeatAt = 0;
             }
         }
 
         // Outside the lock: a log line is a write to the file.
         Runtime.Log("SetAdvertiseServerActive(" + value + ")");
-        if (!value)
+        if (remove)
         {
             Volatile.Read(ref backend)?.RemoveFromMasterServer();
         }
     }
+
+    /// <summary>
+    /// True when a heartbeat is due, and it is the caller's to send. This is the real client's
+    /// check, which runs all the while the engine advertises the server: it sends when one
+    /// interval has passed since the last heartbeat, or when the description changed and
+    /// <see cref="StatusSettleMilliseconds"/> have passed since the first of those changes - a
+    /// burst of changes is reported once, and changes that keep coming every ten seconds. It
+    /// needs the engine to advertise the server and the server to have a name: a heartbeat is
+    /// what puts a server on the master server's list.
+    /// </summary>
+    public bool TakeHeartbeatRequest()
+    {
+        long now = NowMilliseconds;
+        lock (sync)
+        {
+            if (!advertiseActive || !loggedOn || serverName.Length == 0)
+            {
+                return false;
+            }
+
+            long sinceLast = now - lastHeartbeatAt;
+            if (sinceLast < 0)
+            {
+                // The clock went backwards. Start counting from now rather than send at once.
+                lastHeartbeatAt = now;
+                return false;
+            }
+
+            bool due = sinceLast >= heartbeatIntervalSeconds * 1000L
+                || (statusDirtySince >= 0 && now - statusDirtySince >= StatusSettleMilliseconds);
+            if (!due)
+            {
+                return false;
+            }
+
+            // Whether or not the send comes to anything, as in the real client: the next one is
+            // due after an interval.
+            lastHeartbeatAt = now;
+            statusDirtySince = -1;
+            return true;
+        }
+    }
+
+    /// <summary>
+    /// The engine asks for a heartbeat now. The real client's whole body for it backdates the last
+    /// heartbeat by one interval, so that its next check finds one due - and that check still
+    /// needs the server advertised, logged on and named.
+    /// </summary>
+    public void ForceMasterServerHeartbeat()
+    {
+        lock (sync)
+        {
+            lastHeartbeatAt = NowMilliseconds - heartbeatIntervalSeconds * 1000L;
+        }
+    }
+
+    /// <summary>
+    /// The interval between two heartbeats, in seconds. The real client keeps a negative one from
+    /// doing harm by taking 300 for it; a zero one has a heartbeat go out on every check.
+    /// </summary>
+    public void SetMasterServerHeartbeatInterval(int seconds)
+    {
+        lock (sync)
+        {
+            heartbeatIntervalSeconds = seconds >= 0 ? seconds : DefaultHeartbeatSeconds;
+        }
+    }
+
+    /// <summary>Requires <see cref="sync"/>: the first change of a burst is what starts the settle
+    /// time, and what bumps the revision the next heartbeat reports.</summary>
+    private void MarkStatusDirty()
+    {
+        if (statusDirtySince < 0)
+        {
+            revision++;
+            statusDirtySince = NowMilliseconds;
+        }
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Tickets
+    // ---------------------------------------------------------------------------------------
 
     /// <summary>Returns EBeginAuthSessionResult; the verdict arrives as ValidateAuthTicketResponse_t.</summary>
     public int BeginAuthSession(ReadOnlySpan<byte> ticket, ulong steamId)
@@ -373,7 +573,7 @@ internal sealed partial class GameServerSession
 
     /// <summary>
     /// The GoldSrc / Source connect blob. On success the SteamID is trusted for the connection and
-    /// the ticket goes to Steam, whose verdict arrives as GSClientApprove_t or GSClientDeny_t.
+    /// the token goes to Steam, whose verdict arrives as GSClientApprove_t or GSClientDeny_t.
     /// </summary>
     public bool SendUserConnectAndAuthenticate(uint clientIp, ReadOnlySpan<byte> blob, out ulong steamId)
     {
@@ -410,8 +610,9 @@ internal sealed partial class GameServerSession
             }
 
             steamId = ticket.SteamID;
-            players[ticket.SteamID] = new Player { ConnectedAt = Stopwatch.GetTimestamp() };
-            MarkStatusDirty();
+
+            // The real client keeps the address and the token with the user: both go to Steam for it.
+            players[ticket.SteamID] = new Player { ConnectedAt = Stopwatch.GetTimestamp(), Ip = clientIp, Token = ticket.Token };
         }
 
         Runtime.Log($"SendUserConnectAndAuthenticate: steamID={ticket.SteamID:X17} app={ticket.AppId} from {FormatAddress(clientIp)}, handing ticket to Steam");
@@ -439,7 +640,6 @@ internal sealed partial class GameServerSession
                 | (1ul << 32)
                 | nextBotAccount++;
             players[steamId] = new Player { ConnectedAt = Stopwatch.GetTimestamp() };
-            MarkStatusDirty();
             return steamId;
         }
     }
@@ -448,10 +648,7 @@ internal sealed partial class GameServerSession
     {
         lock (sync)
         {
-            if (players.Remove(steamId))
-            {
-                MarkStatusDirty();
-            }
+            players.Remove(steamId);
         }
     }
 
@@ -468,19 +665,6 @@ internal sealed partial class GameServerSession
             player.Name = value;
             player.Score = unchecked((int)score);
             return true;
-        }
-    }
-
-    /// <summary>
-    /// The engine asks for a heartbeat now. One goes out as soon as the pump thread gets round to
-    /// it, advertised or not: the real client's does the same, it looks at the logon state and
-    /// nothing else.
-    /// </summary>
-    public void ForceMasterServerHeartbeat()
-    {
-        lock (sync)
-        {
-            statusForced = true;
         }
     }
 
@@ -505,8 +689,8 @@ internal sealed partial class GameServerSession
         SteamBackend? target;
         lock (backendLock)
         {
-            // Constructing a backend touches SteamKit, the CM list cache and the log: under its own
-            // lock, never under sync.
+            // Constructing a backend touches SteamKit, the CM list cache and the log: under its
+            // own lock, never under sync.
             backend ??= new SteamBackend(this, app);
             target = backend;
         }
@@ -516,29 +700,14 @@ internal sealed partial class GameServerSession
     }
 
     /// <summary>
-    /// Sets one description field and marks the status dirty when it changed. Takes
-    /// <see cref="sync"/> itself, so that the six engine setters cannot forget to: a setter that
-    /// wrote the field without it would race the snapshot a server browser reply is built from.
+    /// Hands the session a backend that was built but not started, for the offline checks: what
+    /// the session asks of Steam is queued on it, and nothing reaches the network.
     /// </summary>
-    private void SetDescription(ref string field, string? text)
+    internal void UseBackend(SteamBackend target)
     {
-        string value = text ?? string.Empty;
-        lock (sync)
+        lock (backendLock)
         {
-            if (field != value)
-            {
-                field = value;
-                MarkStatusDirty();
-            }
-        }
-    }
-
-    /// <summary>Requires <see cref="sync"/>: the first change of a burst is what starts the settle time.</summary>
-    private void MarkStatusDirty()
-    {
-        if (statusDirtySince < 0)
-        {
-            statusDirtySince = NowMilliseconds;
+            backend = target;
         }
     }
 

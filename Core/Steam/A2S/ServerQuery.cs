@@ -242,8 +242,9 @@ internal static class ServerQuery
         stream.WriteByte(0);
     }
 
-    /// <summary>The first <paramref name="maxBytes"/> bytes, never splitting a UTF-8 sequence.</summary>
-    private static byte[] TruncateUtf8(byte[] bytes, int maxBytes)
+    /// <summary>The first <paramref name="maxBytes"/> bytes, never splitting a UTF-8 sequence. The
+    /// session's setters keep what the engine tells them through it as well.</summary>
+    internal static byte[] TruncateUtf8(byte[] bytes, int maxBytes)
     {
         int length = maxBytes;
         while (length > 0 && (bytes[length] & 0xC0) == 0x80)

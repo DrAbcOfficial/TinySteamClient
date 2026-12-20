@@ -1,6 +1,7 @@
 using System.Buffers.Binary;
 using TinySteamClient.Steam;
 using TinySteamClient.Steam.A2S;
+using TinySteamClient.Steam.Network;
 
 namespace TinySteamClient.Tests;
 
@@ -44,7 +45,7 @@ internal static class SessionTests
             // BeginAuthSession: while not logged on the verdict is the callback's; a second session
             // of the same user is refused until EndAuthSession.
             Check.Equal(0, session.BeginAuthSession([1, 2, 3], Player), "BeginAuthSession while not logged on");
-            session.OnLogOnSucceeded(1ul << 56, 0x0A000001, 240, "DE");
+            session.OnLogOnSucceeded(1ul << 56, 0x0A000001, "DE");
             Check.True(session.LoggedOn, "logged on");
             Check.Equal(0, session.BeginAuthSession([1, 2, 3], Player), "BeginAuthSession");
             Check.Equal(2, session.BeginAuthSession([1, 2, 3], Player), "a second BeginAuthSession");
@@ -58,6 +59,100 @@ internal static class SessionTests
             Check.False(session.SendUserConnectAndAuthenticate(Sender, new byte[GameServerSession.MaxBlobBytes + 1], out _), "an oversized blob");
             Check.False(session.SendUserConnectAndAuthenticate(Sender, new byte[202], out ulong id), "an unsigned blob");
             Check.Equal(0ul, id, "no SteamID for a rejected blob");
+        });
+    }
+
+    /// <summary>
+    /// The description: what the core keeps of what the engine sets is what the real client keeps
+    /// - the real client's buffer sizes - and a burst of changes is one revision, reported by
+    /// one heartbeat; players coming and going are no change at all.
+    /// </summary>
+    public static void Description()
+    {
+        WithSession(session =>
+        {
+            session.SetServerName("Tiny");
+            HeartbeatStatus before = session.CaptureHeartbeat();
+            Check.Equal(string.Empty, before.Version, "no version until the engine names one");
+            Check.Equal(0, before.MaxPlayers, "no max players yet");
+
+            // The strings the real client keeps in a buffer lose everything past it; one that is
+            // not ASCII is cut after a whole character where the real client cuts where the byte is.
+            session.SetServerName(new string('n', 100));
+            session.SetGameDescription(new string('d', 100));
+            session.SetModDir(new string('m', 100));
+            session.SetMapName(new string('a', 100));
+            session.SetGameTags(new string('t', 300));
+            session.SetGameData(new string('g', 3000));
+            session.SetSpectatorServerName(new string('s', 100));
+            session.SetRegion("eu");
+            HeartbeatStatus cut = session.CaptureHeartbeat();
+            Check.Equal(GameServerSession.MaxServerNameBytes - 1, cut.ServerName.Length, "the server name");
+            Check.Equal(GameServerSession.MaxGameDescriptionBytes - 1, cut.GameDescription.Length, "the game description");
+            Check.Equal(GameServerSession.MaxModDirBytes - 1, cut.GameDirectory.Length, "the mod directory");
+            Check.Equal(GameServerSession.MaxMapNameBytes - 1, cut.Map.Length, "the map name");
+            Check.Equal(GameServerSession.MaxGameTagsBytes - 1, cut.GameType.Length, "the game tags");
+            Check.Equal(GameServerSession.MaxGameDataBytes - 1, cut.GameData.Length, "the game data");
+            Check.Equal(GameServerSession.MaxSpectatorServerNameBytes - 1, cut.SpectatorServerName.Length, "the spectator server name");
+            Check.Equal("eu", cut.Region, "the region, as long as it comes");
+
+            const string cjk = "名字名字名字名字名字名字名字名字名字名字名字名字名字名字";
+            session.SetServerName(cjk);
+            string name = session.CaptureHeartbeat().ServerName;
+            Check.Equal(21, name.Length, "21 of 30 characters of a CJK name fit in 63 bytes");
+            Check.True(cjk.StartsWith(name, StringComparison.Ordinal), "cut after a whole character");
+
+            // An empty product, game description or server name is ignored, as the real client
+            // ignores it; the rest take an empty string, and a null is one.
+            session.SetProduct("svencoop");
+            session.SetProduct(string.Empty);
+            session.SetGameDescription(string.Empty);
+            session.SetServerName(null);
+            session.SetServerName(string.Empty);
+            session.SetModDir(null);
+            session.SetMapName(string.Empty);
+            HeartbeatStatus kept = session.CaptureHeartbeat();
+            Check.Equal("svencoop", kept.Product, "an empty product leaves the product");
+            Check.Equal(cut.GameDescription, kept.GameDescription, "an empty game description leaves the game description");
+            Check.Equal(name, kept.ServerName, "an empty server name leaves the server name");
+            Check.Equal(string.Empty, kept.GameDirectory, "a null mod directory is an empty one");
+            Check.Equal(string.Empty, kept.Map, "an empty map name is an empty one");
+
+            // The counts: a negative maximum is none, a bot count is what it says.
+            session.SetMaxPlayerCount(-5);
+            Check.Equal(0, session.CaptureHeartbeat().MaxPlayers, "a negative max player count");
+            session.SetMaxPlayerCount(32);
+            session.SetBotPlayerCount(4);
+            Check.Equal(32, session.CaptureHeartbeat().MaxPlayers, "the max player count");
+            Check.Equal(4, session.CaptureHeartbeat().BotCount, "the bot count");
+
+            // The revision: every burst of changes bumps it once, a value set to what it already
+            // was is no change, and what a heartbeat reported starts the next burst.
+            long now = 1_700_000_000_000L;
+            session.Clock = () => now;
+            session.OnLogOnSucceeded(1ul << 56, 0x0A000001, "DE");
+            Check.True(session.TakeHeartbeatRequest(), "the heartbeat that reports all of the above");
+            uint revision = session.CaptureHeartbeat().Revision;
+            session.SetMapName("crossfire");
+            session.SetMapName("de_dust2");
+            session.SetBotPlayerCount(9);
+            session.SetPasswordProtected(true);
+            Check.Equal(revision + 1, session.CaptureHeartbeat().Revision, "a burst of changes is one revision");
+            session.SetMapName("de_dust2");
+            session.SetBotPlayerCount(9);
+            session.SetPasswordProtected(true);
+            Check.Equal(revision + 1, session.CaptureHeartbeat().Revision, "and setting the same values again is no change");
+            now += 9_999;
+            Check.False(session.TakeHeartbeatRequest(), "the burst is not reported before ten seconds");
+            now++;
+            Check.True(session.TakeHeartbeatRequest(), "the burst is reported ten seconds after it began");
+            session.SetMapName("crossfire");
+            Check.Equal(revision + 2, session.CaptureHeartbeat().Revision, "a change after that is the next burst");
+
+            // Players are in every heartbeat as it goes out; they do not bring one forward.
+            ulong bot = session.CreateUnauthenticatedUserConnection();
+            session.SendUserDisconnect(bot);
+            Check.Equal(revision + 2, session.CaptureHeartbeat().Revision, "a bot coming and going is no change");
         });
     }
 

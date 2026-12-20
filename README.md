@@ -44,26 +44,37 @@ and the hard bounds of the core are cache variables as well; see [Build-time con
   are served; 016 dropped six deprecated methods of 015, so it is not the same vtable with a slot
   appended.
 - No `ISteamNetworkingSockets`, so FakeIP is unavailable.
-- `LogOn(token)` cannot redeem a logon token and is treated as an anonymous logon.
-- `SetProduct`, `SetGameData`, `SetRegion` and `SetMasterServerHeartbeatInterval` are accepted but not
-  forwarded; `UserHasLicenseForApp` always reports a license; `GetAuthSessionTicket` issues nothing.
+- `LogOn(token)` cannot redeem a logon token and is treated as an anonymous logon; `UserHasLicenseForApp`
+  always reports a license; `GetAuthSessionTicket` issues nothing.
+- The description is kept as long as the real client keeps it: 63 bytes of the server name and of the
+  game description, 31 of the mod directory and of the map name, 127 of the game tags, 2047 of the
+  game data. Where the real client cuts a character in half, this one cuts after a whole one.
 - `A2S_PLAYER` and `A2S_RULES` are answered outright, as the real client does;
   `TINYSTEAM_A2S_CHALLENGE` adds the challenge handshake.
 
 ## Server browser
 
-The status heartbeat is laid out the way the real client lays it out, and it is what puts a server
-on the Internet tab: Favorites reach the server by the address that was typed in, the Internet tab
-only by what the heartbeats told Steam.
+The server browser knows a server by nothing but its heartbeats, and they are laid out the way the
+real client's are: `AMGameServerUpdate`, carrying everything the browser shows - name, map, game
+description, tags, game data, product, region, player count and the players by SteamID. Favorites
+reach the server by the address that was typed in, the Internet tab only by what the heartbeats
+told Steam.
 
+- A heartbeat goes out only for a server the engine advertises (`SetAdvertiseServerActive(true)`)
+  and that has a name, and only while logged on. The first follows at once, then one every 300
+  seconds (`SetMasterServerHeartbeatInterval` sets another; a negative one is the 300 again), and
+  one ten seconds after the description first changed: a burst of changes is reported once.
+- `SetAdvertiseServerActive(false)` takes the server off the list at once (`AMGameServerRemove`),
+  once a heartbeat has put it there, and stops the heartbeats. `ForceMasterServerHeartbeat` makes
+  the next one due at once, under the same conditions: a heartbeat is what puts a server on the
+  list, and the real client sends none for a server the engine does not advertise.
+- The logon status (`GSServerType`) goes out once per logon, as in the real client, followed by the
+  users that connected before the logon (`GSPlayerList`). Its flags are the engine's, with
+  `Dedicated`, `Passworded` and `Linux` on top.
 - A shared query socket (`MASTERSERVERUPDATERPORT_USEGAMESOCKETSHARE`, what GoldSrc passes) is
   reported as the game port. Sent as it is, every server browser would query port 65535.
 - No address is sent. Steam lists the server under the address its connection comes from; the IP
   the engine names is one of its own interfaces, a LAN address behind NAT.
-- The flags are the engine's, with `Dedicated`, `Passworded` and `Linux` on top. Nothing stands in
-  for the advertising state: `SetAdvertiseServerActive(false)` takes the server off the list at
-  once (`AMGameServerRemove`) and stops the heartbeats, bar the one the engine asks for and the
-  one after a logon.
 
 The address Steam hands out is where the server browser queries over UDP, so the game port has to
 be reachable from the internet: a server behind NAT needs a forward for it, and without a public

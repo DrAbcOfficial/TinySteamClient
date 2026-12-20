@@ -13,7 +13,7 @@ namespace TinySteamClient;
 internal static unsafe class CoreApi
 {
     /// <summary>Must equal TINYSTEAM_ABI_VERSION in tinysteam.h.</summary>
-    private const uint AbiVersion = 2;
+    private const uint AbiVersion = 3;
 
     // EBeginAuthSessionResult; SteamKit has no enum for it.
     private const int EBeginAuthSessionResultInvalidTicket = 1;
@@ -148,15 +148,7 @@ internal static unsafe class CoreApi
     }
 
     [UnmanagedCallersOnly(EntryPoint = "TinySteam_GS_SetProduct")]
-    public static void SetProduct(nint value)
-    {
-        // Nothing that is sent to Steam carries it; logged so the trace shows what the engine asked for.
-        SafeValue("SetProduct", 0, () =>
-        {
-            Runtime.Log("SetProduct(\"" + NativeText.Read(value) + "\"): not forwarded, Steam takes the app id and mod dir instead");
-            return 0;
-        });
-    }
+    public static void SetProduct(nint value) => Safe("SetProduct", s => s.SetProduct(NativeText.Read(value)));
 
     [UnmanagedCallersOnly(EntryPoint = "TinySteam_GS_SetGameDescription")]
     public static void SetGameDescription(nint value) => Safe("SetGameDescription", s => s.SetGameDescription(NativeText.Read(value)));
@@ -217,6 +209,12 @@ internal static unsafe class CoreApi
 
     [UnmanagedCallersOnly(EntryPoint = "TinySteam_GS_SetGameTags")]
     public static void SetGameTags(nint value) => Safe("SetGameTags", s => s.SetGameTags(NativeText.Read(value)));
+
+    [UnmanagedCallersOnly(EntryPoint = "TinySteam_GS_SetGameData")]
+    public static void SetGameData(nint value) => Safe("SetGameData", s => s.SetGameData(NativeText.Read(value)));
+
+    [UnmanagedCallersOnly(EntryPoint = "TinySteam_GS_SetRegion")]
+    public static void SetRegion(nint value) => Safe("SetRegion", s => s.SetRegion(NativeText.Read(value)));
 
     [UnmanagedCallersOnly(EntryPoint = "TinySteam_GS_SetAdvertiseServerActive")]
     public static void SetAdvertiseServerActive(int value) => Safe("SetAdvertiseServerActive", s => s.SetAdvertiseServerActive(value != 0));
@@ -367,6 +365,9 @@ internal static unsafe class CoreApi
     {
         return Safe("BUpdateUserData", 0, s => s.UpdateUserData(steamId, NativeText.Read(name), score) ? 1 : 0);
     }
+
+    [UnmanagedCallersOnly(EntryPoint = "TinySteam_GS_SetMasterServerHeartbeatInterval")]
+    public static void SetMasterServerHeartbeatInterval(int seconds) => Safe("SetMasterServerHeartbeatInterval", s => s.SetMasterServerHeartbeatInterval(seconds));
 
     [UnmanagedCallersOnly(EntryPoint = "TinySteam_GS_ForceMasterServerHeartbeat")]
     public static void ForceMasterServerHeartbeat() => Safe("ForceMasterServerHeartbeat", static s => s.ForceMasterServerHeartbeat());

@@ -20,10 +20,14 @@ internal static class Program
         Run("ServerQuery: players and rules", ServerQueryTests.PlayersAndRules);
         Run("ServerQuery: challenge reply", ServerQueryTests.Challenge);
         Run("PayloadWriter", PayloadWriterTests.Run);
-        Run("GameServerSession", SessionTests.Run);
-        Run("GameServerSession: A2S challenge", SessionTests.Challenge);
-        Run("Heartbeat: what it tells Steam", HeartbeatTests.Content);
-        Run("Heartbeat: when one goes out", HeartbeatTests.Scheduling);
+    Run("GameServerSession", SessionTests.Run);
+    Run("GameServerSession: the description", SessionTests.Description);
+    Run("GameServerSession: A2S challenge", SessionTests.Challenge);
+    Run("Heartbeat: the logon status", HeartbeatTests.Status);
+    Run("Heartbeat: the query port", HeartbeatTests.QueryPort);
+    Run("Heartbeat: what one tells Steam", HeartbeatTests.Heartbeat);
+    Run("Heartbeat: when one goes out", HeartbeatTests.Scheduling);
+    Run("Heartbeat: off the list", HeartbeatTests.Removal);
         Run("Concurrency: queries, setters and the pump path", ConcurrencyTests.Queries);
         Run("Concurrency: the reply queue's bound", ConcurrencyTests.ReplyQueueBound);
         Run("Concurrency: the callback queue", ConcurrencyTests.Callbacks);

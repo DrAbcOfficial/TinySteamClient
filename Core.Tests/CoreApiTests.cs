@@ -32,7 +32,7 @@ internal static unsafe class CoreApiTests
     /// <summary>The server browser path through the exports, with the session the core hands out.</summary>
     public static void Exports()
     {
-        Check.Equal(2u, s_abiVersion(), "ABI version");
+        Check.Equal(3u, s_abiVersion(), "ABI version");
 
         SessionTests.WithSession(_ =>
         {

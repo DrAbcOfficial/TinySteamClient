@@ -203,8 +203,8 @@ public:
     void ClearAllKeyValues() override { TinySteam_GS_ClearAllKeyValues(); }
     void SetKeyValue(const char* pKey, const char* pValue)override { TinySteam_GS_SetKeyValue(pKey, pValue); }
     void SetGameTags(const char* pchGameTags)override { TinySteam_GS_SetGameTags(pchGameTags); }
-    void SetGameData(const char*)override {}
-    void SetRegion(const char*)override {}
+    void SetGameData(const char* pchGameData)override { TinySteam_GS_SetGameData(pchGameData); }
+    void SetRegion(const char* pszRegion)override { TinySteam_GS_SetRegion(pszRegion); }
     void SetAdvertiseServerActive(bool bActive)override { TinySteam_GS_SetAdvertiseServerActive(bActive ? 1 : 0); }
 
     // Servers do not hand out session tickets through this module.
@@ -272,7 +272,7 @@ public:
         return accepted;
     }
     void SendUserDisconnect_DEPRECATED(CSteamID steamIDUser)override { TinySteam_GS_SendUserDisconnect(steamIDUser.ConvertToUint64()); }
-    void SetMasterServerHeartbeatInterval_DEPRECATED(int)override {}
+    void SetMasterServerHeartbeatInterval_DEPRECATED(int iHeartbeatInterval)override { TinySteam_GS_SetMasterServerHeartbeatInterval(iHeartbeatInterval); }
     void ForceMasterServerHeartbeat_DEPRECATED() override { TinySteam_GS_ForceMasterServerHeartbeat(); }
 };
 
