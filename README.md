@@ -31,6 +31,31 @@ and the hard bounds of the core are cache variables as well; see [Build-time con
   hears of the connection. It needs nothing but the .NET SDK.
 - `cmake -S native -B <build> -DTINYSTEAM_SDK_DIR=<Steamworks SDK>` adds a check that holds
   `native/include/steamworks.h` against the SDK's headers: `ctest --test-dir <build> -R steamworks`.
+- [The online check](#online-check) runs the published library against the real Steam.
+
+## Online check
+
+`lab/` holds a host that drives the published library the way an engine does - `CreateInterface`, the
+callback exports, and the datagrams of a UDP socket on the game port - and a probe that asks it over UDP
+the way a server browser does. It links nothing of the library, so a C++ compiler is all it adds:
+
+```
+cmake -S . -B build -DTINYSTEAM_LAB=ON && cmake --build build --config Release
+build/lab/Release/tinysteam_lab run                 ; against the library built next to it
+build/lab/Release/tinysteam_lab probe <ip> <port>   ; against any server that runs the shim
+```
+
+`run` logs a game server on to the real Steam and holds what comes back against this document: the
+interfaces served, the logon and its callbacks, the server browser queries and their challenge handshake,
+the heartbeats and the removal from the list, and the logoff. Unless `--no-advertise` is given it puts the
+server on Steam's list for about half a minute, under the app id it is given (`--app`, 70 by default) and
+a name that says it is a check and not a game server. It starts without a cached CM list, so that the
+library has to find the CMs as on a machine it has never run on; `--cache` keeps the list of the run
+before, `--interface 16` goes through `SteamGameServer016`, and `--help` names the rest. The exit code is
+0 when nothing failed. `probe` sends the same queries from another process or machine to a server that
+advertises itself.
+
+With a single-configuration generator the program stands in `build/lab/` without the `Release`.
 
 ## Limitations
 

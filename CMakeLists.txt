@@ -105,6 +105,14 @@ else()
   message(FATAL_ERROR "TINYSTEAM_RID ${TINYSTEAM_RID} is not one of win-x86, win-x64, win-arm64, linux-x64, linux-arm64, osx-x64, osx-arm64.")
 endif()
 
+# The online check of lab/: a host that loads the published library and drives it the way an engine
+# does, and a probe for its server browser queries. Off by default - no part of what a game ships -
+# and built next to the library when on:
+#
+#   cmake -S . -B build -DTINYSTEAM_LAB=ON
+#   build/lab/tinysteam_lab run          # connects to Steam; README.md, Online check
+option(TINYSTEAM_LAB "Build the online check, tinysteam_lab" OFF)
+
 # Stamped into the core (and into the Windows file version resource). Empty keeps the project's own.
 set(TINYSTEAM_VERSION "" CACHE STRING "Version to stamp into the core, e.g. 1.2.3")
 set(TINYSTEAM_VERSION_ARG)
@@ -205,3 +213,7 @@ add_dependencies(tinysteam_core tinysteam_client)
 
 # Next to the server executable. The .pdb / .dbg the SDK writes beside it stay in the build tree.
 install(FILES "${TINYSTEAM_CORE_DIR}/${TINYSTEAM_CLIENT_BINARY}" DESTINATION .)
+
+if(TINYSTEAM_LAB)
+  add_subdirectory(lab)
+endif()

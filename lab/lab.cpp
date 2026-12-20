@@ -1,0 +1,1592 @@
+// lab.cpp - the online check of TinySteamClient: a host that drives steamclient64.dll the way an
+// engine does, and a probe that asks it over UDP the way a server browser does.
+//
+//   tinysteam_lab run [options]       loads the library next to itself, or the one --dll names, logs
+//                                     a game server on to Steam and checks what comes back
+//   tinysteam_lab probe <ip> <port>   asks the server browser queries of a server running the shim
+//
+// The offline checks (Core.Tests) need nothing but the .NET SDK and prove the layouts and the rules;
+// this one proves them against the real Steam and over a real socket. run connects to Steam, and
+// with advertising on it puts the server on Steam's list for half a minute, under the app id it is
+// given and under a name that says what it is; --no-advertise keeps it off the list.
+//
+// The library is loaded, never linked: the host asks for what an engine asks for (SteamClient, and
+// SteamGameServer through it), reads its callbacks through the exports the SDK's shim reads them
+// by, and hands it the datagrams of a UDP socket bound to the game port. The probe's datagrams go
+// from the machine's own address to that socket, which is not loopback as far as the library is
+// concerned, so the challenge handshake is asked for as it would be of a stranger.
+//
+// A run starts without a cached list of CMs (TINYSTEAM_CMLIST names a file of its own, removed
+// first), so that the library finds the CMs the way it does on a machine it has never run on:
+// from the Web API, or from the eight it carries built in while that does not answer. --cache
+// keeps the file of the run before.
+
+#include "steamworks.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cstdarg>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <functional>
+#include <set>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <type_traits>
+#include <vector>
+
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+#else
+#include <arpa/inet.h>
+#include <dlfcn.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <sys/types.h>
+#include <unistd.h>
+#endif
+
+namespace {
+
+// ---------------------------------------------------------------------------------------
+// Reporting
+// ---------------------------------------------------------------------------------------
+
+const std::chrono::steady_clock::time_point g_start = std::chrono::steady_clock::now();
+int g_passed;
+int g_failed;
+int g_skipped;
+
+double seconds()
+{
+    return std::chrono::duration<double>(std::chrono::steady_clock::now() - g_start).count();
+}
+
+void line(const char* format, ...)
+{
+    std::printf("[%6.1fs] ", seconds());
+    va_list arguments;
+    va_start(arguments, format);
+    std::vprintf(format, arguments);
+    va_end(arguments);
+    std::printf("\n");
+    std::fflush(stdout);
+}
+
+void check(bool ok, const std::string& what, const std::string& detail = std::string())
+{
+    if (ok)
+    {
+        g_passed++;
+        line("PASS %s", what.c_str());
+    }
+    else
+    {
+        g_failed++;
+        line("FAIL %s%s%s", what.c_str(), detail.empty() ? "" : ": ", detail.c_str());
+    }
+}
+
+void skip(const std::string& what, const std::string& why)
+{
+    g_skipped++;
+    line("SKIP %s: %s", what.c_str(), why.c_str());
+}
+
+std::string join(const std::vector<std::string>& parts)
+{
+    std::string text;
+    for (const std::string& part : parts)
+        text += (text.empty() ? "" : "; ") + part;
+    return text;
+}
+
+int summary()
+{
+    line("%d passed, %d failed, %d skipped", g_passed, g_failed, g_skipped);
+    return g_failed == 0 ? 0 : 1;
+}
+
+// ---------------------------------------------------------------------------------------
+// Addresses, as the engine hands them to Steam: a.b.c.d is (a << 24) | (b << 16) | (c << 8) | d.
+// ---------------------------------------------------------------------------------------
+
+uint32_t addressOf(uint8_t a, uint8_t b, uint8_t c, uint8_t d)
+{
+    return (uint32_t(a) << 24) | (uint32_t(b) << 16) | (uint32_t(c) << 8) | uint32_t(d);
+}
+
+const uint32_t kLoopback = addressOf(127, 0, 0, 1);
+
+std::string describe(uint32_t address)
+{
+    char text[16];
+    std::snprintf(text, sizeof text, "%u.%u.%u.%u", address >> 24, (address >> 16) & 0xFF, (address >> 8) & 0xFF, address & 0xFF);
+    return text;
+}
+
+bool parseAddress(const std::string& text, uint32_t& address)
+{
+    unsigned a = 0, b = 0, c = 0, d = 0;
+    if (std::sscanf(text.c_str(), "%u.%u.%u.%u", &a, &b, &c, &d) != 4 || a > 255 || b > 255 || c > 255 || d > 255)
+        return false;
+    address = addressOf(uint8_t(a), uint8_t(b), uint8_t(c), uint8_t(d));
+    return true;
+}
+
+sockaddr_in socketAddress(uint32_t address, uint16_t port)
+{
+    sockaddr_in result = {};
+    result.sin_family = AF_INET;
+    result.sin_port = htons(port);
+    result.sin_addr.s_addr = htonl(address);
+    return result;
+}
+
+// ---------------------------------------------------------------------------------------
+// A UDP socket
+// ---------------------------------------------------------------------------------------
+
+class UdpSocket
+{
+public:
+    UdpSocket() = default;
+    UdpSocket(const UdpSocket&) = delete;
+    UdpSocket& operator=(const UdpSocket&) = delete;
+    ~UdpSocket() { close(); }
+
+#if defined(_WIN32)
+    using Native = SOCKET;
+    static constexpr Native kInvalid = INVALID_SOCKET;
+#else
+    using Native = int;
+    static constexpr Native kInvalid = -1;
+#endif
+
+    // Binds to one address (0: all of them) and a port (0: whichever is free).
+    bool bind(uint32_t address, uint16_t port, std::string& error)
+    {
+#if defined(_WIN32)
+        if (!s_started)
+        {
+            WSADATA data;
+            if (WSAStartup(MAKEWORD(2, 2), &data) != 0)
+            {
+                error = "WSAStartup failed";
+                return false;
+            }
+            s_started = true;
+        }
+#endif
+        m_socket = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+        if (m_socket == kInvalid)
+        {
+            error = "no UDP socket";
+            return false;
+        }
+
+        sockaddr_in local = socketAddress(address, port);
+        if (::bind(m_socket, reinterpret_cast<sockaddr*>(&local), sizeof local) != 0)
+        {
+            error = "the UDP port " + std::to_string(port) + " is taken";
+            close();
+            return false;
+        }
+
+        return true;
+    }
+
+    bool sendTo(uint32_t address, uint16_t port, const std::vector<uint8_t>& datagram) const
+    {
+        sockaddr_in peer = socketAddress(address, port);
+        int sent = ::sendto(m_socket, reinterpret_cast<const char*>(datagram.data()), static_cast<int>(datagram.size()), 0,
+            reinterpret_cast<sockaddr*>(&peer), sizeof peer);
+        return sent == static_cast<int>(datagram.size());
+    }
+
+    // One datagram, if one arrives within the time: its length, or 0 when none did.
+    int receive(uint8_t* buffer, int capacity, uint32_t& fromAddress, uint16_t& fromPort, int timeoutMilliseconds) const
+    {
+        fd_set readers;
+        FD_ZERO(&readers);
+        FD_SET(m_socket, &readers);
+        timeval timeout = {};
+        timeout.tv_sec = timeoutMilliseconds / 1000;
+        timeout.tv_usec = (timeoutMilliseconds % 1000) * 1000;
+        if (::select(static_cast<int>(m_socket + 1), &readers, nullptr, nullptr, &timeout) <= 0)
+            return 0;
+
+        sockaddr_in peer = {};
+        socklen_t length = sizeof peer;
+        int received = ::recvfrom(m_socket, reinterpret_cast<char*>(buffer), capacity, 0, reinterpret_cast<sockaddr*>(&peer), &length);
+        if (received <= 0)
+            return 0;
+
+        fromAddress = ntohl(peer.sin_addr.s_addr);
+        fromPort = ntohs(peer.sin_port);
+        return received;
+    }
+
+    Native handle() const { return m_socket; }
+
+    void close()
+    {
+        if (m_socket == kInvalid)
+            return;
+#if defined(_WIN32)
+        ::closesocket(m_socket);
+#else
+        ::close(m_socket);
+#endif
+        m_socket = kInvalid;
+    }
+
+private:
+#if defined(_WIN32)
+    static bool s_started;
+#endif
+    Native m_socket = kInvalid;
+};
+
+#if defined(_WIN32)
+bool UdpSocket::s_started = false;
+#endif
+
+// The address a datagram to the internet would leave by. Connecting a UDP socket chooses it and
+// sends nothing; loopback where there is no way out.
+uint32_t primaryAddress()
+{
+    UdpSocket socket;
+    std::string error;
+    if (!socket.bind(0, 0, error))
+        return kLoopback;
+
+    sockaddr_in elsewhere = socketAddress(addressOf(8, 8, 8, 8), 53);
+    if (::connect(socket.handle(), reinterpret_cast<sockaddr*>(&elsewhere), sizeof elsewhere) != 0)
+        return kLoopback;
+
+    sockaddr_in local = {};
+    socklen_t length = sizeof local;
+    if (::getsockname(socket.handle(), reinterpret_cast<sockaddr*>(&local), &length) != 0)
+        return kLoopback;
+    return ntohl(local.sin_addr.s_addr);
+}
+
+// ---------------------------------------------------------------------------------------
+// The library
+// ---------------------------------------------------------------------------------------
+
+using CreateInterfaceFn = void* (*)(const char*, int*);
+using BGetCallbackFn = int (*)(HSteamPipe, CallbackMsg_t*);
+using FreeLastCallbackFn = int (*)(HSteamPipe);
+
+class Library
+{
+public:
+    Library() = default;
+    Library(const Library&) = delete;
+    Library& operator=(const Library&) = delete;
+
+    // The library pins itself in the process - the .NET runtime in it cannot be unloaded - so
+    // there is nothing to undo at the end of a run.
+    bool open(const std::string& path, std::string& error)
+    {
+#if defined(_WIN32)
+        int wideLength = MultiByteToWideChar(CP_ACP, 0, path.c_str(), -1, nullptr, 0);
+        std::wstring wide(static_cast<size_t>(wideLength > 0 ? wideLength : 0), L'\0');
+        if (wideLength > 0)
+            MultiByteToWideChar(CP_ACP, 0, path.c_str(), -1, &wide[0], wideLength);
+        wide.resize(wideLength > 1 ? static_cast<size_t>(wideLength - 1) : 0);
+        m_module = !wide.empty() ? LoadLibraryW(wide.c_str()) : nullptr;
+        if (m_module == nullptr)
+            error = "LoadLibrary failed, Windows error " + std::to_string(GetLastError());
+#else
+        m_module = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
+        if (m_module == nullptr)
+            error = dlerror();
+#endif
+        return m_module != nullptr;
+    }
+
+    void* symbol(const char* name) const
+    {
+#if defined(_WIN32)
+        // A procedure address is a function pointer; an object pointer is what is asked for.
+        FARPROC procedure = GetProcAddress(m_module, name);
+        return procedure != nullptr ? *reinterpret_cast<void**>(&procedure) : nullptr;
+#else
+        return dlsym(m_module, name);
+#endif
+    }
+
+private:
+#if defined(_WIN32)
+    HMODULE m_module = nullptr;
+#else
+    void* m_module = nullptr;
+#endif
+};
+
+// ---------------------------------------------------------------------------------------
+// Server browser queries
+// ---------------------------------------------------------------------------------------
+
+constexpr uint8_t kInfo = 'T';
+constexpr uint8_t kPlayers = 'U';
+constexpr uint8_t kRules = 'V';
+constexpr uint32_t kNoChallenge = 0xFFFFFFFF;
+
+std::vector<uint8_t> littleEndian(uint32_t value)
+{
+    return {uint8_t(value), uint8_t(value >> 8), uint8_t(value >> 16), uint8_t(value >> 24)};
+}
+
+// An A2S_INFO: the connectionless header, the type, the key with its NUL, then the tail.
+std::vector<uint8_t> infoRequest(const char* key, const std::vector<uint8_t>& tail = {})
+{
+    std::vector<uint8_t> datagram = {0xFF, 0xFF, 0xFF, 0xFF, kInfo};
+    datagram.insert(datagram.end(), key, key + std::strlen(key) + 1);
+    datagram.insert(datagram.end(), tail.begin(), tail.end());
+    return datagram;
+}
+
+// A2S_PLAYER or A2S_RULES: the header, the type, then the tail.
+std::vector<uint8_t> request(uint8_t type, const std::vector<uint8_t>& tail = {})
+{
+    std::vector<uint8_t> datagram = {0xFF, 0xFF, 0xFF, 0xFF, type};
+    datagram.insert(datagram.end(), tail.begin(), tail.end());
+    return datagram;
+}
+
+bool isReply(const std::vector<uint8_t>& datagram)
+{
+    return datagram.size() >= 5 && datagram[0] == 0xFF && datagram[1] == 0xFF && datagram[2] == 0xFF && datagram[3] == 0xFF;
+}
+
+uint8_t typeOf(const std::vector<uint8_t>& datagram)
+{
+    return isReply(datagram) ? datagram[4] : 0;
+}
+
+std::string describeType(uint8_t type)
+{
+    return type == 0 ? std::string("nothing") : "'" + std::string(1, static_cast<char>(type)) + "'";
+}
+
+std::string describe(const std::vector<std::vector<uint8_t>>& replies)
+{
+    if (replies.empty())
+        return "nothing came back";
+
+    std::string text;
+    for (const std::vector<uint8_t>& reply : replies)
+        text += (text.empty() ? "" : ", ") + describeType(typeOf(reply)) + " of " + std::to_string(reply.size()) + " bytes";
+    return text;
+}
+
+// Walks a reply; what is not there to read leaves it failed.
+struct Reader
+{
+    Reader(const std::vector<uint8_t>& datagram, size_t at)
+        : data(datagram.data()), length(datagram.size()), at(at)
+    {
+    }
+
+    uint8_t byte()
+    {
+        if (at >= length)
+        {
+            ok = false;
+            return 0;
+        }
+        return data[at++];
+    }
+
+    uint16_t uint16()
+    {
+        uint16_t low = byte();
+        uint16_t high = byte();
+        return static_cast<uint16_t>(low | (high << 8));
+    }
+
+    uint32_t uint32()
+    {
+        uint32_t value = 0;
+        for (int i = 0; i < 4; i++)
+            value |= uint32_t(byte()) << (8 * i);
+        return value;
+    }
+
+    uint64_t uint64()
+    {
+        uint64_t value = 0;
+        for (int i = 0; i < 8; i++)
+            value |= uint64_t(byte()) << (8 * i);
+        return value;
+    }
+
+    float single()
+    {
+        uint32_t bits = uint32();
+        float value = 0.0f;
+        std::memcpy(&value, &bits, sizeof value);
+        return value;
+    }
+
+    std::string text()
+    {
+        std::string value;
+        while (at < length && data[at] != 0)
+            value.push_back(static_cast<char>(data[at++]));
+        if (at >= length)
+            ok = false;
+        else
+            at++;
+        return value;
+    }
+
+    // Whole and nothing failing: a reply that ends in the middle of a field, or that carries bytes
+    // past its last one, does not read back.
+    bool done() const
+    {
+        return ok && at == length;
+    }
+
+    const uint8_t* data;
+    size_t length;
+    size_t at;
+    bool ok = true;
+};
+
+struct Info
+{
+    uint8_t protocol = 0;
+    std::string name;
+    std::string map;
+    std::string folder;
+    std::string game;
+    uint16_t appId = 0;
+    uint8_t players = 0;
+    uint8_t maxPlayers = 0;
+    uint8_t bots = 0;
+    char serverType = 0;
+    char operatingSystem = 0;
+    bool password = false;
+    bool secure = false;
+    std::string version;
+    uint8_t flags = 0;
+    uint16_t gamePort = 0;
+    uint64_t steamId = 0;
+    uint16_t spectatorPort = 0;
+    std::string spectatorName;
+    std::string tags;
+    uint64_t gameId = 0;
+};
+
+// S2A_INFO Source: the fields in the order they are laid out, the extra-data flags last, and what
+// they name behind them.
+bool readInfo(const std::vector<uint8_t>& reply, Info& info)
+{
+    Reader reader(reply, 5);
+    info.protocol = reader.byte();
+    info.name = reader.text();
+    info.map = reader.text();
+    info.folder = reader.text();
+    info.game = reader.text();
+    info.appId = reader.uint16();
+    info.players = reader.byte();
+    info.maxPlayers = reader.byte();
+    info.bots = reader.byte();
+    info.serverType = static_cast<char>(reader.byte());
+    info.operatingSystem = static_cast<char>(reader.byte());
+    info.password = reader.byte() != 0;
+    info.secure = reader.byte() != 0;
+    info.version = reader.text();
+    if (reader.at < reader.length)
+        info.flags = reader.byte();
+    if (info.flags & 0x80)
+        info.gamePort = reader.uint16();
+    if (info.flags & 0x10)
+        info.steamId = reader.uint64();
+    if (info.flags & 0x40)
+    {
+        info.spectatorPort = reader.uint16();
+        info.spectatorName = reader.text();
+    }
+    if (info.flags & 0x20)
+        info.tags = reader.text();
+    if (info.flags & 0x01)
+        info.gameId = reader.uint64();
+    return reader.done();
+}
+
+struct Player
+{
+    std::string name;
+    int32_t score = 0;
+    float duration = 0;
+    uint8_t index = 0;
+};
+
+bool readPlayers(const std::vector<uint8_t>& reply, std::vector<Player>& players)
+{
+    Reader reader(reply, 5);
+    uint8_t count = reader.byte();
+    for (int i = 0; i < count && reader.ok; i++)
+    {
+        Player player;
+        player.index = reader.byte();
+        player.name = reader.text();
+        player.score = static_cast<int32_t>(reader.uint32());
+        player.duration = reader.single();
+        players.push_back(player);
+    }
+    return reader.done();
+}
+
+using Rules = std::vector<std::pair<std::string, std::string>>;
+
+// S2A_RULES: the count of all the rules up front, then name and value to the end of the packet.
+bool readRules(const std::vector<uint8_t>& reply, uint16_t& count, Rules& rules)
+{
+    Reader reader(reply, 5);
+    count = reader.uint16();
+    while (reader.at < reader.length && reader.ok)
+    {
+        std::string name = reader.text();
+        std::string value = reader.text();
+        if (reader.ok)
+            rules.emplace_back(name, value);
+    }
+    return reader.done();
+}
+
+// What the host told the library, for the replies to be held against. The probe alone knows none
+// of it, and holds them to the protocol only.
+struct Expected
+{
+    uint32_t appId = 0;
+    uint16_t gamePort = 0;
+    uint64_t steamId = 0;
+    std::string name;
+    std::string map;
+    std::string folder;
+    std::string game;
+    std::string tags;
+    int maxPlayers = 0;
+    int players = 0;
+    int bots = 0;
+};
+
+// The game ID of an app id, as the real client makes it where 64 bits are asked for.
+uint64_t gameIdOf(uint32_t appId)
+{
+    return (uint64_t(appId & 0xFF000000) << 2) | (appId & 0xFFFFFF);
+}
+
+// ---------------------------------------------------------------------------------------
+// The probe: what a server browser asks, and what the real client's answers are
+// ---------------------------------------------------------------------------------------
+
+using WhileWaiting = std::function<void()>;
+
+class Probe
+{
+public:
+    Probe(const UdpSocket& socket, uint32_t address, uint16_t port, const WhileWaiting& whileWaiting)
+        : m_socket(socket), m_address(address), m_port(port), m_whileWaiting(whileWaiting)
+    {
+    }
+
+    // Sends and gathers what comes back: until the line is quiet after the first reply, or
+    // nothing came for a while. Nothing at all where nothing is the answer.
+    const std::vector<std::vector<uint8_t>>& send(const std::vector<uint8_t>& datagram)
+    {
+        m_replies.clear();
+        if (!m_socket.sendTo(m_address, m_port, datagram))
+            return m_replies;
+
+        auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1500);
+        auto quiet = deadline;
+        for (;;)
+        {
+            if (std::chrono::steady_clock::now() >= (m_replies.empty() ? deadline : quiet))
+                break;
+
+            uint8_t buffer[4096];
+            uint32_t fromAddress = 0;
+            uint16_t fromPort = 0;
+            int received = m_socket.receive(buffer, sizeof buffer, fromAddress, fromPort, 10);
+            if (received > 0 && fromAddress == m_address && fromPort == m_port)
+            {
+                m_replies.emplace_back(buffer, buffer + received);
+                quiet = std::chrono::steady_clock::now() + std::chrono::milliseconds(300);
+            }
+            else if (received <= 0)
+            {
+                m_whileWaiting();
+            }
+        }
+        return m_replies;
+    }
+
+    // A request that carries the challenge. The secret behind it changes every few seconds; a
+    // request that ran into a change is repeated once with the challenge it was handed instead.
+    const std::vector<std::vector<uint8_t>>& ask(const std::vector<uint8_t>& datagram)
+    {
+        const uint32_t before = m_challenge;
+        const std::vector<std::vector<uint8_t>>& replies = send(datagram);
+        uint32_t handed = 0;
+        if (before != kNoChallenge && challengeOf(replies, handed) && handed != before)
+        {
+            m_challenge = handed;
+            return send(replace(datagram, littleEndian(before), littleEndian(handed)));
+        }
+        return replies;
+    }
+
+    // The whole of what a server browser does with a server, as the real client answers it.
+    void sequence(const Expected* expected)
+    {
+        // A2S_INFO without a challenge is answered with S2A_CHALLENGE, nine bytes, and with nothing else.
+        uint32_t handed = 0;
+        const std::vector<std::vector<uint8_t>>& bare = send(infoRequest("Source Engine Query"));
+        check(challengeOf(bare, handed), "A2S_INFO without a challenge is answered with S2A_CHALLENGE, nine bytes", describe(bare));
+        if (!challengeOf(bare, handed))
+            return;
+
+        m_challenge = handed;
+        check(m_challenge != kNoChallenge, "the challenge handed out is never the protocol's own 'none'");
+        const char* holds = expected != nullptr ? "the info reply says what the engine said" : "the info reply holds against the protocol";
+
+        // The first request by the book carries 0xFFFFFFFF, which is no challenge either.
+        const std::vector<std::vector<uint8_t>>& wildcard = send(infoRequest("Source Engine Query", littleEndian(kNoChallenge)));
+        check(wildcard.size() == 1 && typeOf(wildcard[0]) == 'A', "A2S_INFO with 0xFFFFFFFF is answered with S2A_CHALLENGE", describe(wildcard));
+
+        // With the challenge: the reply, carrying the server's identities.
+        Info info;
+        if (infoReply("A2S_INFO with the challenge is answered with S2A_INFO", info))
+            hold(info, true, expected, holds);
+
+        // The key is matched without regard to case.
+        const std::vector<std::vector<uint8_t>>& insensitive = ask(infoRequest("source engine query", littleEndian(m_challenge)));
+        check(insensitive.size() == 1 && typeOf(insensitive[0]) == 'I', "the key of an A2S_INFO is matched without regard to case", describe(insensitive));
+
+        // What may follow the challenge: a word whose low bit says that a revision follows. A
+        // request that names one is not told the SteamID and the game ID again.
+        std::vector<uint8_t> revision = littleEndian(m_challenge);
+        revision.insert(revision.end(), {1, 0, 0, 0, 7, 0, 0, 0});
+        if (infoReplyOf(send(infoRequest("Source Engine Query", revision)), "a request that names a revision is answered with S2A_INFO", info))
+            hold(info, false, expected, "a request that names a revision gets neither SteamID nor game ID");
+
+        std::vector<uint8_t> word = littleEndian(m_challenge);
+        word.insert(word.end(), {2, 0, 0, 0});
+        if (infoReplyOf(send(infoRequest("Source Engine Query", word)), "a request with the word alone is answered with S2A_INFO", info))
+            hold(info, true, expected, holds);
+
+        players(expected);
+        rules(expected);
+        silence();
+    }
+
+    // One A2S_INFO with the challenge, read apart.
+    bool infoReply(const std::string& what, Info& info)
+    {
+        return infoReplyOf(ask(infoRequest("Source Engine Query", littleEndian(m_challenge))), what, info);
+    }
+
+private:
+    static bool infoReplyOf(const std::vector<std::vector<uint8_t>>& replies, const std::string& what, Info& info)
+    {
+        if (replies.size() != 1 || typeOf(replies[0]) != 'I' || !readInfo(replies[0], info))
+        {
+            check(false, what, describe(replies));
+            return false;
+        }
+        check(true, what);
+        return true;
+    }
+
+    // The challenge of an S2A_CHALLENGE, where the replies are exactly one.
+    static bool challengeOf(const std::vector<std::vector<uint8_t>>& replies, uint32_t& challenge)
+    {
+        if (replies.size() != 1 || typeOf(replies[0]) != 'A' || replies[0].size() != 9)
+            return false;
+        const std::vector<uint8_t>& reply = replies[0];
+        challenge = uint32_t(reply[5]) | (uint32_t(reply[6]) << 8) | (uint32_t(reply[7]) << 16) | (uint32_t(reply[8]) << 24);
+        return true;
+    }
+
+    static std::vector<uint8_t> replace(const std::vector<uint8_t>& datagram, const std::vector<uint8_t>& from, const std::vector<uint8_t>& to)
+    {
+        std::vector<uint8_t> result = datagram;
+        auto at = std::search(result.begin(), result.end(), from.begin(), from.end());
+        if (at != result.end())
+            std::copy(to.begin(), to.end(), at);
+        return result;
+    }
+
+    // Holds an S2A_INFO against the protocol and, where the host said what it told the library,
+    // against that; identities is whether the request left the SteamID and the game ID to be named.
+    void hold(const Info& info, bool identities, const Expected* expected, const std::string& what)
+    {
+        line("  info: \"%s\", %s / %s / %s, protocol %u, app %u, %u of %u players, %u bots, %c, %c, password %u, secure %u, version \"%s\"",
+            info.name.c_str(), info.map.c_str(), info.folder.c_str(), info.game.c_str(), unsigned(info.protocol), unsigned(info.appId), unsigned(info.players),
+            unsigned(info.maxPlayers), unsigned(info.bots), info.serverType, info.operatingSystem, info.password ? 1u : 0u, info.secure ? 1u : 0u,
+            info.version.c_str());
+        line("  extra data: flags 0x%02x, game port %u, SteamID %llu, tags \"%s\", game ID %llu", unsigned(info.flags), unsigned(info.gamePort),
+            static_cast<unsigned long long>(info.steamId), info.tags.c_str(), static_cast<unsigned long long>(info.gameId));
+
+        std::vector<std::string> differences;
+        auto differs = [&](bool different, const char* said)
+        {
+            if (different)
+                differences.push_back(said);
+        };
+
+        differs((info.flags & ~uint8_t(0xF1)) != 0, "the extra-data flags name bits that do not exist");
+        differs((info.flags & 0x20) == 0, "the keywords are not in the reply");
+        differs((info.flags & 0x80) == 0 && info.gamePort != 0, "a game port is in the reply that the flags do not name");
+        differs(info.serverType != 'd' && info.serverType != 'l', "the server type is neither 'd' nor 'l'");
+        differs((info.flags & 0x11) != (identities ? 0x11 : 0x00), identities ? "the SteamID or the game ID is missing" : "the SteamID or the game ID is in it all the same");
+        differs(!info.version.empty(), "a version is named where the real client names none");
+
+        if (expected != nullptr)
+        {
+            differs(info.name != expected->name, "the server name");
+            differs(info.map != expected->map, "the map");
+            differs(info.folder != expected->folder, "the mod directory");
+            differs(info.game != expected->game, "the game description");
+            differs(info.tags != expected->tags, "the keywords");
+            differs(info.appId != (expected->appId > 0xFFFF ? uint16_t(0) : uint16_t(expected->appId)), "the app id");
+            differs(info.gameId != gameIdOf(expected->appId), "the game ID");
+            differs(info.protocol != (expected->appId > 199 ? 17 : 48), "the protocol");
+            differs(info.players != expected->players, "the players");
+            differs(info.maxPlayers != expected->maxPlayers, "the maximum of players");
+            differs(info.bots != expected->bots, "the bots");
+            differs(info.serverType != 'd', "the server is not said to be dedicated");
+            differs(info.password, "the server is said to be passworded");
+            differs(info.gamePort != expected->gamePort, "the game port: a shared query port is reported as the game port");
+            differs(identities && expected->steamId != 0 && info.steamId != expected->steamId, "the SteamID");
+        }
+        check(differences.empty(), what, join(differences));
+    }
+
+    // A2S_PLAYER: a request with the wrong challenge gets the current one back and nothing else;
+    // with the right one, the players.
+    void players(const Expected* expected)
+    {
+        const std::vector<std::vector<uint8_t>>& wrong = send(request(kPlayers, littleEndian(m_challenge ^ 0x55AA55AA)));
+        check(wrong.size() == 1 && typeOf(wrong[0]) == 'A', "A2S_PLAYER with a wrong challenge is answered with S2A_CHALLENGE", describe(wrong));
+
+        const std::vector<std::vector<uint8_t>>& right = ask(request(kPlayers, littleEndian(m_challenge)));
+        std::vector<Player> players;
+        if (right.size() != 1 || typeOf(right[0]) != 'D' || !readPlayers(right[0], players))
+        {
+            check(false, "A2S_PLAYER with the challenge is answered with S2A_PLAYER, and it reads back", describe(right));
+            return;
+        }
+        check(true, "A2S_PLAYER with the challenge is answered with S2A_PLAYER, and it reads back");
+
+        for (const Player& player : players)
+            line("  player: \"%s\", index %u, score %d, %0.0f s in", player.name.c_str(), unsigned(player.index), player.score, player.duration);
+        check(std::all_of(players.begin(), players.end(), [](const Player& player) { return player.index == 0; }), "no player is numbered");
+        if (expected != nullptr)
+            check(int(players.size()) == expected->players, "as many players as the engine made", std::to_string(players.size()) + " of " + std::to_string(expected->players));
+    }
+
+    // A2S_RULES, the same way: one packet, with the count of all the rules up front.
+    void rules(const Expected* expected)
+    {
+        const std::vector<std::vector<uint8_t>>& wrong = send(request(kRules, littleEndian(m_challenge ^ 0x55AA55AA)));
+        check(wrong.size() == 1 && typeOf(wrong[0]) == 'A', "A2S_RULES with a wrong challenge is answered with S2A_CHALLENGE", describe(wrong));
+
+        const std::vector<std::vector<uint8_t>>& right = ask(request(kRules, littleEndian(m_challenge)));
+        uint16_t count = 0;
+        Rules rules;
+        if (right.size() != 1 || typeOf(right[0]) != 'E' || !readRules(right[0], count, rules) || count != rules.size())
+        {
+            check(false, "A2S_RULES with the challenge is answered with one S2A_RULES that counts the rules it carries", describe(right));
+            return;
+        }
+        check(true, "A2S_RULES with the challenge is answered with one S2A_RULES that counts the rules it carries");
+        for (const auto& rule : rules)
+            line("  rule: %s = %s", rule.first.c_str(), rule.second.c_str());
+
+        if (expected == nullptr)
+            return;
+        const std::pair<const char*, const char*> said[3] = {{"coop", "0"}, {"deathmatch", "1"}, {"sv_cheats", "0"}};
+        for (const auto& keyValue : said)
+        {
+            bool there = std::any_of(rules.begin(), rules.end(), [&](const std::pair<std::string, std::string>& rule)
+            {
+                return rule.first == keyValue.first && rule.second == keyValue.second;
+            });
+            check(there, std::string("the rule ") + keyValue.first + " = " + keyValue.second + " is there");
+        }
+    }
+
+    // What is not a query is not answered: shorter than nine bytes, no connectionless header, an
+    // unknown type, another key, no NUL behind the key.
+    void silence()
+    {
+        const std::pair<const char*, std::vector<uint8_t>> said[3] =
+        {
+            {"eight bytes, shorter than the real client's dispatcher looks at", {0xFF, 0xFF, 0xFF, 0xFF, 'U', 0, 0, 0}},
+            {"a request without the connectionless header", {0xFF, 0xFF, 0xFF, 0xFE, 'U', 0, 0, 0, 0}},
+            {"a request of an unknown type", {0xFF, 0xFF, 0xFF, 0xFF, 'W', 0, 0, 0, 0}},
+        };
+        for (const auto& entry : said)
+            check(send(entry.second).empty(), std::string(entry.first) + " is not answered", describe(m_replies));
+
+        const std::vector<std::vector<uint8_t>>& otherKey = send(infoRequest("Source Engine Querx", littleEndian(m_challenge)));
+        check(otherKey.empty(), "another key is not answered", describe(otherKey));
+
+        std::vector<uint8_t> noTerminator = {0xFF, 0xFF, 0xFF, 0xFF, kInfo};
+        const char key[] = "Source Engine Query";
+        noTerminator.insert(noTerminator.end(), key, key + sizeof key - 1);
+        noTerminator.push_back('x');
+        const std::vector<std::vector<uint8_t>>& unterminated = send(noTerminator);
+        check(unterminated.empty(), "a key without its NUL is not answered", describe(unterminated));
+    }
+
+    const UdpSocket& m_socket;
+    uint32_t m_address;
+    uint16_t m_port;
+    WhileWaiting m_whileWaiting;
+    std::vector<std::vector<uint8_t>> m_replies;
+    uint32_t m_challenge = kNoChallenge;
+};
+
+// ---------------------------------------------------------------------------------------
+// What the library tells the engine
+// ---------------------------------------------------------------------------------------
+
+std::string describeResult(int result)
+{
+    switch (result)
+    {
+    case 0: return "None";
+    case 1: return "OK";
+    case 2: return "Fail";
+    case 3: return "NoConnection";
+    case 10: return "Busy";
+    case 11: return "InvalidState";
+    case 12: return "InvalidName";
+    case 15: return "AccessDenied";
+    case 16: return "Timeout";
+    case 18: return "AccountNotFound";
+    case 84: return "RateLimitExceeded";
+    default: return "EResult " + std::to_string(result);
+    }
+}
+
+// What the callbacks said, as far as a run cares.
+struct Heard
+{
+    bool connected = false;
+    bool policy = false;
+    bool policySecure = false;
+    bool disconnected = false;
+    int disconnectResult = 0;
+    int connectFailures = 0;
+    std::string lastFailure;
+};
+
+void hear(const CallbackMsg_t& message, Heard& heard)
+{
+    const uint8_t* bytes = message.m_pubParam;
+    const int length = message.m_cubParam;
+    auto integer = [&](int at)
+    {
+        int value = 0;
+        if (length >= at + int(sizeof value))
+            std::memcpy(&value, bytes + at, sizeof value);
+        return value;
+    };
+
+    switch (message.m_iCallback)
+    {
+    case 101:
+        line("callback 101 SteamServersConnected_t");
+        heard.connected = true;
+        break;
+    case 102:
+        if (length >= 5)
+        {
+            heard.connectFailures++;
+            heard.lastFailure = describeResult(integer(0)) + (bytes[4] ? ", still retrying" : ", not retrying any more");
+            line("callback 102 SteamServerConnectFailure_t: %s", heard.lastFailure.c_str());
+        }
+        break;
+    case 103:
+        if (length >= 4)
+        {
+            line("callback 103 SteamServersDisconnected_t: %s (%d)", describeResult(integer(0)).c_str(), integer(0));
+            heard.disconnected = true;
+            heard.disconnectResult = integer(0);
+        }
+        break;
+    case 115:
+        if (length >= 1)
+        {
+            line("callback 115 GSPolicyResponse_t: secure %u", unsigned(bytes[0]));
+            heard.policy = true;
+            heard.policySecure = bytes[0] != 0;
+        }
+        break;
+    default:
+    {
+        std::string dump;
+        char byte[4];
+        for (int i = 0; i < length && i < 32; i++)
+        {
+            std::snprintf(byte, sizeof byte, "%02x ", bytes[i]);
+            dump += byte;
+        }
+        line("callback %d of %d bytes: %s", message.m_iCallback, length, dump.c_str());
+        break;
+    }
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// The host
+// ---------------------------------------------------------------------------------------
+
+struct Options
+{
+    std::string program;
+    std::string library;
+    uint32_t appId = 70;
+    uint16_t port = 27015;
+    uint16_t queryPort = 0xFFFF;    // MASTERSERVERUPDATERPORT_USEGAMESOCKETSHARE, what GoldSrc passes
+    int interfaceNumber = 15;
+    int advertiseSeconds = 30;
+    int heartbeatSeconds = 10;
+    int logonSeconds = 90;
+    int logons = 2;
+    bool advertise = true;
+    bool cache = false;
+    bool trace = false;
+    std::string name = "TinySteamClient lab: an online check, not a game server";
+};
+
+// What an engine is to the library: a game server interface, the pipe its callbacks come by, and
+// the socket of its game port.
+template<class GameServer>
+class Host
+{
+public:
+    Host(GameServer* gameServer, HSteamPipe pipe, BGetCallbackFn getCallback, FreeLastCallbackFn freeCallback, const Options& options)
+        : m_gameServer(gameServer), m_pipe(pipe), m_getCallback(getCallback), m_freeCallback(freeCallback), m_options(options)
+    {
+    }
+
+    bool open(std::string& error)
+    {
+        return m_socket.bind(0, m_options.port, error);
+    }
+
+    // One frame after another for the time: the datagrams of the socket go to the library, what
+    // it answers goes back out, and its callbacks are read.
+    void pump(int milliseconds)
+    {
+        auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(milliseconds);
+        for (;;)
+        {
+            feed();
+            answer();
+            read();
+            if (std::chrono::steady_clock::now() >= until)
+                return;
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+    }
+
+    // Waits until the predicate holds or the time is up; says which.
+    bool waitFor(const std::function<bool()>& done, int seconds)
+    {
+        auto until = std::chrono::steady_clock::now() + std::chrono::seconds(seconds);
+        while (!done() && std::chrono::steady_clock::now() < until)
+            pump(20);
+        return done();
+    }
+
+    Heard& heard() { return m_heard; }
+    GameServer* gameServer() const { return m_gameServer; }
+    int queries() const { return m_received; }
+    int answers() const { return m_sent; }
+
+    // A user that is not on Steam, as an engine makes one for a bot.
+    CSteamID bot(const char* name)
+    {
+        CSteamID user = m_gameServer->CreateUnauthenticatedUserConnection();
+        m_gameServer->BUpdateUserData(user, name, 0);
+        return user;
+    }
+
+    // SteamGameServer016 has no way to set it; the library keeps its 300 seconds there.
+    void heartbeatInterval(int seconds)
+    {
+        if constexpr (std::is_same_v<GameServer, ISteamGameServer>)
+            m_gameServer->SetMasterServerHeartbeatInterval_DEPRECATED(seconds);
+    }
+
+private:
+    void feed()
+    {
+        uint8_t buffer[4096];
+        uint32_t fromAddress = 0;
+        uint16_t fromPort = 0;
+        for (;;)
+        {
+            int received = m_socket.receive(buffer, sizeof buffer, fromAddress, fromPort, 0);
+            if (received <= 0)
+                break;
+            m_received++;
+            m_gameServer->HandleIncomingPacket(buffer, received, fromAddress, fromPort);
+        }
+    }
+
+    void answer()
+    {
+        uint8_t buffer[4096];
+        for (;;)
+        {
+            uint32_t address = 0;
+            uint16_t port = 0;
+            int length = m_gameServer->GetNextOutgoingPacket(buffer, sizeof buffer, &address, &port);
+            if (length <= 0)
+                break;
+            m_sent++;
+            if (!m_socket.sendTo(address, port, std::vector<uint8_t>(buffer, buffer + length)))
+                line("could not send a reply of %d bytes to %s:%u", length, describe(address).c_str(), unsigned(port));
+        }
+    }
+
+    void read()
+    {
+        CallbackMsg_t message = {};
+        while (m_getCallback(m_pipe, &message))
+        {
+            hear(message, m_heard);
+            m_freeCallback(m_pipe);
+        }
+    }
+
+    GameServer* m_gameServer;
+    HSteamPipe m_pipe;
+    BGetCallbackFn m_getCallback;
+    FreeLastCallbackFn m_freeCallback;
+    const Options& m_options;
+    UdpSocket m_socket;
+    Heard m_heard;
+    int m_received = 0;
+    int m_sent = 0;
+};
+
+// ---------------------------------------------------------------------------------------
+// Files and environment
+// ---------------------------------------------------------------------------------------
+
+std::string directoryOf(const std::string& path)
+{
+    size_t at = path.find_last_of("/\\");
+    return at == std::string::npos ? std::string(".") : path.substr(0, at);
+}
+
+std::string readFile(const std::string& path)
+{
+    std::ifstream in(path, std::ios::binary);
+    std::ostringstream text;
+    text << in.rdbuf();
+    return text.str();
+}
+
+void setEnvironment(const char* name, const std::string& value)
+{
+#if defined(_WIN32)
+    _putenv_s(name, value.c_str());
+#else
+    setenv(name, value.c_str(), 1);
+#endif
+}
+
+size_t count(const std::string& text, const char* needle)
+{
+    size_t total = 0;
+    for (size_t at = 0; (at = text.find(needle, at)) != std::string::npos; at += std::strlen(needle))
+        total++;
+    return total;
+}
+
+// What the library says it did, one line of it for each: what went to Steam and what came of it,
+// and where its list of CMs came from.
+const char* const g_said[] =
+{
+    "Steam: -> ", "Steam: logged on", "Steam: logon refused", "Steam: logged off", "Steam: attempt ", "CM server list: ",
+};
+
+bool has(const std::string& path, const char* text)
+{
+    return readFile(path).find(text) != std::string::npos;
+}
+
+// The library's own log: every line that tells what went to Steam and what came of it, and the
+// counts a run is held to.
+void reportLog(const std::string& path, const Options& options)
+{
+    std::string text = readFile(path);
+    check(!text.empty(), "the library wrote its log", path);
+    if (text.empty())
+        return;
+
+    size_t at = 0;
+    while (at < text.size())
+    {
+        size_t end = text.find('\n', at);
+        const std::string entry = text.substr(at, (end == std::string::npos ? text.size() : end) - at);
+        for (const char* needle : g_said)
+        {
+            size_t found = entry.find(needle);
+            if (found != std::string::npos)
+            {
+                line("library: %s", entry.c_str() + found);
+                break;
+            }
+        }
+        at += entry.size() + 1;
+    }
+
+    check(count(text, "Steam: -> GSServerType") == size_t(options.logons), "the logon status went out once per logon",
+        std::to_string(count(text, "Steam: -> GSServerType")) + " of " + std::to_string(options.logons));
+
+    // Nobody came in by a connect blob here, so there is no user for a GSPlayerList to name.
+    check(count(text, "Steam: -> GSPlayerList") == 0, "no GSPlayerList while no user came in by a connect blob");
+
+    // Where the CMs came from. A CM that does not answer is the network's doing; a logon Steam
+    // refuses is not.
+    const bool fetched = text.find("CM server list: refreshed from the Web API") != std::string::npos;
+    const bool unanswered = text.find("CM server list: the Web API did not answer") != std::string::npos;
+    const size_t failed = count(text, " failed with ");
+    check(text.find("Steam: logon refused") == std::string::npos, "Steam refused no logon");
+    if (fetched)
+        check(true, "the list of CMs was fetched from the Web API");
+    else if (options.cache)
+        skip("the list of CMs from the Web API", "a cache file was kept, and it was not asked for");
+    else if (text.find("TINYSTEAM_CMLIST_OFFLINE") != std::string::npos)
+        skip("the list of CMs from the Web API", "TINYSTEAM_CMLIST_OFFLINE is set");
+    else
+        check(unanswered && text.find("Steam: logged on") != std::string::npos, "the built-in CMs carried the logon while the Web API did not answer");
+    if (failed > 0)
+        line("%zu attempt(s) failed on the way and were gone on from, none refused", failed);
+
+    if (options.advertise)
+    {
+        // The revisions of the heartbeats: a change while on the list is one of a new revision.
+        std::set<std::string> revisions;
+        const std::string marker = "Steam: -> AMGameServerUpdate: revision ";
+        for (size_t found = text.find(marker); found != std::string::npos; found = text.find(marker, found + marker.size()))
+        {
+            size_t start = found + marker.size();
+            revisions.insert(text.substr(start, text.find_first_not_of("0123456789", start) - start));
+        }
+        check(revisions.size() >= 2, "a heartbeat went out, and one of a new revision after the description changed",
+            std::to_string(revisions.size()) + " revision(s)");
+        check(count(text, "Steam: -> AMGameServerRemove") == 1, "the removal went out with advertising off");
+    }
+    else
+    {
+        check(count(text, "Steam: -> AMGameServerUpdate") == 0, "no heartbeat for a server the engine does not advertise");
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// run
+// ---------------------------------------------------------------------------------------
+
+template<class GameServer>
+void serve(Host<GameServer>& host, const Options& options)
+{
+    GameServer* gameServer = host.gameServer();
+    Heard& heard = host.heard();
+
+    check(gameServer->InitGameServer(0, options.port, options.queryPort, 0, options.appId, "lab"), "InitGameServer");
+
+    // What an engine tells the library of its server.
+    gameServer->SetProduct("valve");
+    gameServer->SetGameDescription("TinySteamClient lab");
+    gameServer->SetModDir("valve");
+    gameServer->SetDedicatedServer(true);
+    gameServer->SetServerName(options.name.c_str());
+    gameServer->SetMapName("crossfire");
+    gameServer->SetMaxPlayerCount(8);
+    gameServer->SetKeyValue("coop", "0");
+    gameServer->SetKeyValue("deathmatch", "1");
+    gameServer->SetKeyValue("sv_cheats", "0");
+    gameServer->SetGameTags("lab,tinysteam");
+    const int Bots = 2;
+    for (int i = 0; i < Bots; i++)
+        host.bot("lab bot");
+    gameServer->SetBotPlayerCount(Bots);
+
+    check(!gameServer->BLoggedOn(), "not logged on before LogOnAnonymous");
+    check(gameServer->GetSteamID().ConvertToUint64() == 0, "no SteamID before the logon");
+    check(gameServer->GetPublicIP().m_unIPv4 == 0, "no public address before the logon");
+
+    Expected expected;
+    expected.appId = options.appId;
+    expected.gamePort = options.port;
+    expected.name = options.name;
+    expected.map = "crossfire";
+    expected.folder = "valve";
+    expected.game = "TinySteamClient lab";
+    expected.tags = "lab,tinysteam";
+    expected.maxPlayers = 8;
+    expected.players = Bots;
+    expected.bots = Bots;
+
+    gameServer->LogOnAnonymous();
+    check(host.waitFor([&] { return heard.connected; }, options.logonSeconds),
+        "SteamServersConnected_t within " + std::to_string(options.logonSeconds) + " s",
+        heard.lastFailure.empty() ? "nothing was heard" : std::to_string(heard.connectFailures) + " failed attempts, the last " + heard.lastFailure);
+    if (!heard.connected)
+        return;
+
+    const uint64_t steamId = gameServer->GetSteamID().ConvertToUint64();
+    const uint32_t publicAddress = gameServer->GetPublicIP().m_unIPv4;
+    line("logged on as SteamID %llu, public address %s", static_cast<unsigned long long>(steamId), describe(publicAddress).c_str());
+    check(gameServer->BLoggedOn(), "BLoggedOn after the callback");
+    check(((steamId >> 52) & 0xF) == 4, "the SteamID is an anonymous game server's", std::to_string((steamId >> 52) & 0xF));
+    check((steamId >> 56) == 1, "in the public universe", std::to_string(steamId >> 56));
+    check(publicAddress != 0 && publicAddress != kLoopback, "Steam named a public address");
+    check(host.waitFor([&] { return heard.policy; }, 10), "GSPolicyResponse_t follows the logon status");
+    check(gameServer->BSecure() == heard.policySecure, "BSecure agrees with the policy response");
+
+    // The probe comes from the machine's own address, which is not loopback to the library: the
+    // handshake is asked for as it would be of a stranger.
+    const uint32_t local = primaryAddress();
+    UdpSocket probeSocket;
+    std::string error;
+    if (local == kLoopback)
+    {
+        skip("the server browser queries", "no address but loopback to ask from");
+    }
+    else if (!probeSocket.bind(local, 0, error))
+    {
+        check(false, "a socket for the probe", error);
+    }
+    else
+    {
+        line("asking the server browser queries from %s", describe(local).c_str());
+        Probe probe(probeSocket, local, options.port, [&] { host.pump(10); });
+
+        // Off the list: nothing is answered, unless TINYSTEAM_A2S_ALWAYS says otherwise.
+        const char* always = std::getenv("TINYSTEAM_A2S_ALWAYS");
+        const std::vector<std::vector<uint8_t>>& off = probe.send(infoRequest("Source Engine Query"));
+        if (always != nullptr && always[0] != '\0')
+            check(!off.empty(), "TINYSTEAM_A2S_ALWAYS has the queries answered before advertising", describe(off));
+        else
+            check(off.empty(), "nothing is answered while the engine does not advertise", describe(off));
+
+        if (options.advertise)
+        {
+            host.heartbeatInterval(options.heartbeatSeconds);
+            gameServer->SetAdvertiseServerActive(true);
+            host.pump(300);
+            probe.sequence(&expected);
+
+            // Steam answers a heartbeat whose version it does not have for the app with
+            // GameServerOutOfDate, which is what WasRestartRequested tells the engine.
+            if (gameServer->WasRestartRequested())
+                line("Steam wants the server restarted (WasRestartRequested), as it does of a server of a version it does not know");
+
+            // Half way: the map changes while the server is on the list.
+            host.pump(options.advertiseSeconds * 500);
+            expected.map = "boot_camp";
+            gameServer->SetMapName("boot_camp");
+            host.pump(options.advertiseSeconds * 500);
+            Info info;
+            if (probe.infoReply("the reply after the map changed is an S2A_INFO", info))
+                check(info.map == expected.map, "the reply names the map set meanwhile", info.map);
+
+            gameServer->SetAdvertiseServerActive(false);
+            host.pump(300);
+            const std::vector<std::vector<uint8_t>>& gone = probe.send(infoRequest("Source Engine Query"));
+            check(gone.empty(), "nothing is answered once the engine stops advertising", describe(gone));
+        }
+    }
+
+    line("%d server browser queries reached the library, %d replies went out", host.queries(), host.answers());
+
+    // Leaving, and coming back as on a map change.
+    for (int logon = 2; logon <= options.logons; logon++)
+    {
+        heard.disconnected = false;
+        heard.connected = false;
+        gameServer->LogOff();
+        check(host.waitFor([&] { return heard.disconnected; }, 5), "SteamServersDisconnected_t follows LogOff");
+        check(heard.disconnectResult == 1, "with OK", describeResult(heard.disconnectResult));
+        check(!gameServer->BLoggedOn(), "BLoggedOn is false after LogOff");
+
+        heard.lastFailure.clear();
+        const auto left = std::chrono::steady_clock::now();
+        gameServer->LogOnAnonymous();
+        check(host.waitFor([&] { return heard.connected; }, options.logonSeconds), "SteamServersConnected_t on logon number " + std::to_string(logon),
+            heard.lastFailure.empty() ? "nothing was heard" : heard.lastFailure);
+        if (!heard.connected)
+            return;
+        line("back on the line %.1f s after the logoff", std::chrono::duration<double>(std::chrono::steady_clock::now() - left).count());
+        const uint64_t again = gameServer->GetSteamID().ConvertToUint64();
+        check(again != 0, "a SteamID again", again == steamId ? "the same one as before" : "another one than before");
+    }
+
+    // The last one ends the way the engine ends it.
+    heard.disconnected = false;
+    gameServer->LogOff();
+    check(host.waitFor([&] { return heard.disconnected; }, 5), "SteamServersDisconnected_t follows the last LogOff");
+    check(gameServer->GetSteamID().ConvertToUint64() == 0, "no SteamID after the logoff");
+}
+
+int run(const Options& options)
+{
+    // The library's log goes next to this program unless the environment names one; the trace of
+    // every message Steam sends only on request.
+    std::string logPath;
+    if (std::getenv("TINYSTEAM_LOG") == nullptr)
+    {
+        logPath = directoryOf(options.program) + "/tinysteam-lab.log";
+        std::remove(logPath.c_str());
+        setEnvironment("TINYSTEAM_LOG", logPath);
+    }
+
+    // The list of CMs is not cached from a run before unless --cache says so. The library reads
+    // the variable when it is loaded, which is why it is set here and not in main.
+    std::string listPath;
+    if (std::getenv("TINYSTEAM_CMLIST") == nullptr)
+    {
+        listPath = directoryOf(options.program) + "/tinysteam-lab-cmlist.bin";
+        if (!options.cache)
+            std::remove(listPath.c_str());
+        setEnvironment("TINYSTEAM_CMLIST", listPath);
+    }
+    if (options.trace)
+        setEnvironment("TINYSTEAM_TRACE_MSGS", "1");
+
+    Library library;
+    std::string error;
+    if (!library.open(options.library, error))
+    {
+        line("could not load %s: %s", options.library.c_str(), error.c_str());
+        return 2;
+    }
+    line("loaded %s", options.library.c_str());
+
+    auto createInterface = reinterpret_cast<CreateInterfaceFn>(library.symbol("CreateInterface"));
+    auto getCallback = reinterpret_cast<BGetCallbackFn>(library.symbol("Steam_BGetCallback"));
+    auto freeCallback = reinterpret_cast<FreeLastCallbackFn>(library.symbol("Steam_FreeLastCallback"));
+    if (createInterface == nullptr || getCallback == nullptr || freeCallback == nullptr)
+    {
+        line("the entry points an engine's shim resolves are not all there");
+        return 2;
+    }
+
+    int status = -1;
+    ISteamClient* client = static_cast<ISteamClient*>(createInterface("SteamClient023", &status));
+    check(client != nullptr && status == 0, "SteamClient023 is served");
+    if (client == nullptr)
+        return 2;
+    check(createInterface("SteamClient099", &status) == nullptr && status != 0, "an interface version out of range is refused");
+
+    HSteamPipe pipe = 0;
+    HSteamUser user = client->CreateLocalUser(&pipe, k_EAccountTypeGameServer);
+    check(user != 0, "a game server user is created");
+    if (user == 0)
+        return 2;
+
+    std::string served = options.interfaceNumber == 16 ? STEAMGAMESERVER016_INTERFACE_VERSION : STEAMGAMESERVER_INTERFACE_VERSION;
+    check(client->GetISteamGameServer(user, pipe, served.c_str()) != nullptr, std::string("SteamGameServer") + (options.interfaceNumber == 16 ? "016" : "015") + " is served");
+    check(client->GetISteamGameServer(user, pipe, STEAMGAMESERVER016_INTERFACE_VERSION) != nullptr, "SteamGameServer016 is served");
+    check(client->GetISteamGameServer(user, pipe, STEAMGAMESERVER_INTERFACE_VERSION) != nullptr, "SteamGameServer015 is served");
+    check(client->GetISteamGameServer(user, pipe, "SteamGameServer017") == nullptr, "SteamGameServer017 is refused");
+
+    if (options.interfaceNumber == 16)
+    {
+        // SteamGameServer016 has a vtable of its own; the client hands it back through the base pointer.
+        auto* gameServer = reinterpret_cast<ISteamGameServer016*>(client->GetISteamGameServer(user, pipe, STEAMGAMESERVER016_INTERFACE_VERSION));
+        Host<ISteamGameServer016> host(gameServer, pipe, getCallback, freeCallback, options);
+        if (host.open(error))
+            serve(host, options);
+        else
+            check(false, "the game port's UDP socket", error);
+    }
+    else
+    {
+        ISteamGameServer* gameServer = client->GetISteamGameServer(user, pipe, STEAMGAMESERVER_INTERFACE_VERSION);
+        Host<ISteamGameServer> host(gameServer, pipe, getCallback, freeCallback, options);
+        if (host.open(error))
+            serve(host, options);
+        else
+            check(false, "the game port's UDP socket", error);
+    }
+
+    // What the shutdown of an engine does: the user goes, and the pipe with it. The library asks
+    // for its list of CMs in the background and takes its time about it; what came of that is
+    // waited for, as it is part of what the run is to show.
+    if (has(logPath, "CM server list: asking the Web API"))
+    {
+        auto until = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+        while (!has(logPath, "refreshed from the Web API") && !has(logPath, "the Web API did not answer") && !has(logPath, "TINYSTEAM_CMLIST_OFFLINE")
+            && !has(logPath, "CM server list: refresh failed") && std::chrono::steady_clock::now() < until)
+            std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    }
+
+    client->ReleaseUser(pipe, user);
+    client->BReleaseSteamPipe(pipe);
+    if (!logPath.empty())
+        reportLog(logPath, options);
+    return summary();
+}
+
+// ---------------------------------------------------------------------------------------
+// probe
+// ---------------------------------------------------------------------------------------
+
+int probe(const std::string& addressText, uint16_t port, const std::string& fromText)
+{
+    uint32_t address = 0;
+    uint32_t from = 0;
+    if (!parseAddress(addressText, address) || (!fromText.empty() && !parseAddress(fromText, from)))
+    {
+        line("%s is not an IPv4 address", addressText.c_str());
+        return 2;
+    }
+
+    UdpSocket socket;
+    std::string error;
+    if (!socket.bind(from, 0, error))
+    {
+        line("no socket to ask from: %s", error.c_str());
+        return 2;
+    }
+
+    const uint32_t source = from == 0 ? primaryAddress() : from;
+    line("asking %s:%u from %s", describe(address).c_str(), unsigned(port), describe(source).c_str());
+    if ((source >> 24) == 127)
+        line("from loopback the library asks for no challenge: the handshake is not seen from here; --from names another address");
+
+    Probe tester(socket, address, port, [] {});
+    tester.sequence(nullptr);
+    return summary();
+}
+
+// ---------------------------------------------------------------------------------------
+
+void usage()
+{
+    std::printf(
+        "tinysteam_lab run [--app 70] [--port 27015] [--interface 15|16] [--advertise-seconds 30]\n"
+        "                 [--heartbeat 10] [--logon-seconds 90] [--logons 2] [--no-advertise] [--cache]\n"
+        "                 [--trace] [--name text] [--dll path]\n"
+        "tinysteam_lab probe <ip> <port> [--from <ip>]\n");
+}
+
+}    // namespace
+
+int main(int argc, char** argv)
+{
+    const std::vector<std::string> words(argv, argv + argc);
+    if (words.size() < 2)
+    {
+        usage();
+        return 2;
+    }
+
+    const std::string mode = words[1];
+    Options options;
+    options.program = words[0];
+    options.library = directoryOf(words[0]) + "/"
+        + std::string(
+#if defined(_WIN32)
+            sizeof(void*) == 4 ? "steamclient.dll" : "steamclient64.dll"
+#elif defined(__APPLE__)
+            "steamclient.dylib"
+#else
+            "steamclient.so"
+#endif
+        );
+
+    std::vector<std::string> positional;
+    std::string from;
+    for (size_t at = 2; at < words.size(); at++)
+    {
+        const std::string& word = words[at];
+        auto value = [&]() -> std::string
+        {
+            return at + 1 < words.size() ? words[++at] : std::string();
+        };
+
+        if (word == "--app")
+            options.appId = uint32_t(std::atoi(value().c_str()));
+        else if (word == "--port")
+            options.port = uint16_t(std::atoi(value().c_str()));
+        else if (word == "--interface")
+            options.interfaceNumber = std::atoi(value().c_str());
+        else if (word == "--advertise-seconds")
+            options.advertiseSeconds = std::max(12, std::atoi(value().c_str()));
+        else if (word == "--heartbeat")
+            options.heartbeatSeconds = std::max(1, std::atoi(value().c_str()));
+        else if (word == "--logon-seconds")
+            options.logonSeconds = std::max(1, std::atoi(value().c_str()));
+        else if (word == "--logons")
+            options.logons = std::max(1, std::atoi(value().c_str()));
+        else if (word == "--no-advertise")
+            options.advertise = false;
+        else if (word == "--cache")
+            options.cache = true;
+        else if (word == "--trace")
+            options.trace = true;
+        else if (word == "--name")
+            options.name = value();
+        else if (word == "--dll")
+            options.library = value();
+        else if (word == "--from")
+            from = value();
+        else if (word == "-h" || word == "--help")
+        {
+            usage();
+            return 0;
+        }
+        else
+            positional.push_back(word);
+    }
+
+    if (mode == "run")
+    {
+        if (options.appId == 0 || options.port == 0 || (options.interfaceNumber != 15 && options.interfaceNumber != 16))
+        {
+            usage();
+            return 2;
+        }
+        return run(options);
+    }
+
+    if (mode == "probe" && positional.size() == 2)
+        return probe(positional[0], uint16_t(std::atoi(positional[1].c_str())), from);
+
+    usage();
+    return 2;
+}
