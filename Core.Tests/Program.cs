@@ -18,6 +18,7 @@ internal static class Program
     Run("Connect blob: refusal", ConnectTests.Refusal);
     Run("Connect blob: verdicts", ConnectTests.Verdicts);
     Run("Connect blob: ticket verdicts", ConnectTests.TicketVerdicts);
+    Run("Connect blob: a private server", ConnectTests.Private);
         Run("ServerQuery: info", ServerQueryTests.Info);
         Run("ServerQuery: players and rules", ServerQueryTests.PlayersAndRules);
         Run("ServerQuery: challenge reply", ServerQueryTests.Challenge);

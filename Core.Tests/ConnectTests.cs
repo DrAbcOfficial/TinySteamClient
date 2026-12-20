@@ -280,6 +280,65 @@ internal static class ConnectTests
         return blob;
     }
 
+    /// <summary>
+    /// An engine that named the server private, 0x20 of its flags, is not told of a user Steam
+    /// denies - a LAN server hears nothing of it - while the user's record goes all the same. The
+    /// five-minute report is told either way: the real client's ten-second check does not look.
+    /// </summary>
+    public static void Private()
+    {
+        WithSignedBlobs((rsa, _, _) =>
+        {
+            SessionTests.WithSession(session =>
+            {
+                const uint Private = 0x20;
+                long now = 1_700_000_000_000L;
+                session.Clock = () => now;
+                uint expires = Utils.ServerRealTime + 3600;
+
+                Check.True(session.Init(Client, 27015, 27005, Private, AppId, "1.0"), "a private server");
+                SteamBackend backend = new(session, AppId);
+                session.UseBackend(backend);
+                try
+                {
+                    Check.True(session.SendUserConnectAndAuthenticate(Client, Blob(rsa, Player, AppId, expires, 1), out _, steamIdWanted: true), "a user connects");
+
+                    // Steam denies: nothing for the engine, and the record goes.
+                    session.OnClientDenied(Player, EDenyReason.Cheater, "banned by VAC");
+                    Check.True(Next(session) == null, "the engine is not told");
+                    Check.Equal(0, session.CaptureHeartbeat().Players.Length, "but the record goes");
+
+                    // A user Steam says nothing about: the five-minute report is told here too.
+                    Check.True(session.SendUserConnectAndAuthenticate(Client, Blob(rsa, Player + 1, AppId, expires, 2), out _, steamIdWanted: true), "a second user connects");
+                    now += GameServerSession.LegacyVerdictMilliseconds + 1;
+                    session.ReportStalledVerdicts();
+                    (int id, byte[] payload)? callback = Next(session);
+                    Check.Equal(202, callback!.Value.id, "GSClientDeny_t");
+                    (ulong stalled, int reason, string text) = Deny(callback.Value.payload);
+                    Check.Equal(Player + 1, stalled, "the second user");
+                    Check.Equal((int)EDenyReason.SteamValidationStalled, reason, "SteamValidationStalled");
+                    Check.Equal(string.Empty, text, "with no text");
+
+                    // Not private: told of a denial like any server.
+                    Check.True(session.Init(Client, 27015, 27005, 0, AppId, "1.0"), "a public server");
+                    Check.True(session.SendUserConnectAndAuthenticate(Client, Blob(rsa, Player + 2, AppId, expires, 3), out _, steamIdWanted: true), "a third user connects");
+                    session.OnClientDenied(Player + 2, EDenyReason.Cheater, "banned by VAC");
+                    callback = Next(session);
+                    Check.Equal(202, callback!.Value.id, "GSClientDeny_t");
+                    (ulong denied, int why, string message) = Deny(callback.Value.payload);
+                    Check.Equal(Player + 2, denied, "the third user");
+                    Check.Equal((int)EDenyReason.Cheater, why, "with Steam's reason");
+                    Check.Equal("banned by VAC", message, "and Steam's text");
+                    Check.Equal(1, session.CaptureHeartbeat().Players.Length, "only the stalled user's record is left");
+                }
+                finally
+                {
+                    backend.Shutdown();
+                }
+            });
+        });
+    }
+
     /// <summary>The next callback, or null; GSClientDeny_t read apart.</summary>
     internal static (int id, byte[] payload)? Next(GameServerSession session)
     {

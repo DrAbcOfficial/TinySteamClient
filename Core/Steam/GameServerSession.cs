@@ -203,27 +203,14 @@ internal sealed partial class GameServerSession
         // neither belongs under sync.
         uint resolved = app != 0 ? app : AppIdentity.Current;
 
-        string effectiveVersion;
-        lock (sync)
+        // A released session stays released: no backend is brought back for it.
+        if (!Init(ip, port, query, flags, resolved, versionText))
         {
-            if (disposed)
-            {
-                // A released session stays released: no backend is brought back for it.
-                return false;
-            }
-
-            gameIp = ip;
-            gamePort = port;
-            queryPort = query;
-            engineFlags = flags;
-            appId = resolved;
-
-            // The real client keeps what it is given, nothing standing in for an empty one.
-            version = effectiveVersion = versionText ?? string.Empty;
+            return false;
         }
 
         AppIdentity.Set(resolved);
-        Runtime.Log($"InitGameServer: appid={resolved} game={FormatAddress(ip)}:{port} query={(query == 0xFFFF ? "shared" : query)} flags=0x{flags:X} version={effectiveVersion}");
+        Runtime.Log($"InitGameServer: appid={resolved} game={FormatAddress(ip)}:{port} query={(query == 0xFFFF ? "shared" : query)} flags=0x{flags:X} version={versionText ?? string.Empty}");
 
         SteamBackend created;
         lock (backendLock)
@@ -235,6 +222,33 @@ internal sealed partial class GameServerSession
         }
 
         created.Start();
+        return true;
+    }
+
+    /// <summary>
+    /// What InitGameServer tells of the server, kept as the real client keeps it. False once the
+    /// session was released. Apart from starting the pump, so that the offline checks can name a
+    /// server - private, for one - without one.
+    /// </summary>
+    internal bool Init(uint ip, ushort port, ushort query, uint flags, uint app, string? versionText)
+    {
+        lock (sync)
+        {
+            if (disposed)
+            {
+                return false;
+            }
+
+            gameIp = ip;
+            gamePort = port;
+            queryPort = query;
+            engineFlags = flags;
+            appId = app;
+
+            // The real client keeps what it is given, nothing standing in for an empty one.
+            version = versionText ?? string.Empty;
+        }
+
         return true;
     }
 
