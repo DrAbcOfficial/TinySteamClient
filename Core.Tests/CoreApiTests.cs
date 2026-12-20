@@ -34,11 +34,14 @@ internal static unsafe class CoreApiTests
     {
         Check.Equal(3u, s_abiVersion(), "ABI version");
 
-        SessionTests.WithSession(_ =>
+        SessionTests.WithSession(session =>
         {
+            // Nothing is answered for a server without a name.
+            session.SetServerName("Tiny");
             byte[] query = [0xFF, 0xFF, 0xFF, 0xFF, (byte)'T', .. ServerQuery.InfoRequest, 0];
             byte[] reply = new byte[2048];
-            const uint Sender = 0x0A000001;
+            // From loopback: the real client's dispatcher asks the others for a challenge first.
+            const uint Sender = 0x7F000001;
             const ushort SenderPort = 27015;
 
             fixed (byte* p = query)

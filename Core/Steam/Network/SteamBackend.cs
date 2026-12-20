@@ -762,7 +762,13 @@ internal sealed class SteamBackend : ClientMsgHandler
     /// </remarks>
     internal static void DescribeHeartbeat(CMsgGameServerData data, HeartbeatStatus status, string os)
     {
-        data.revision = status.Revision;
+        // The revision is what tells a server browser of a change at a glance; the real client leaves
+        // it out for a game that asked for the strict legacy protocol.
+        if (!GameServerSession.StrictLegacyProtocol)
+        {
+            data.revision = status.Revision;
+        }
+
         data.query_port = AdvertisedQueryPort(status.GamePort, status.QueryPort, status.SpectatorPort);
         data.game_port = status.GamePort;
         data.spectator_port = status.SpectatorPort;

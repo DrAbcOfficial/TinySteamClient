@@ -10,8 +10,8 @@ namespace TinySteamClient;
 internal static partial class BuildConstants
 {
 #if !TINYSTEAM_BUILD_CONSTANTS
-    /// <summary>Largest server-browser reply sent in one datagram; rules beyond that continue in further packets.</summary>
-    public const int A2SMaxDatagram = 1200;
+    /// <summary>Largest server-browser reply sent in one datagram; what does not fit is left out, as in the real client's 2048-byte buffer.</summary>
+    public const int A2SMaxDatagram = 2048;
 
     /// <summary>Longest string of an A2S_INFO reply, in bytes.</summary>
     public const int A2SMaxStringBytes = 128;
@@ -19,8 +19,8 @@ internal static partial class BuildConstants
     /// <summary>How many server-browser replies may wait for the engine; a flood beyond that is dropped.</summary>
     public const int A2SMaxQueuedPackets = 256;
 
-    /// <summary>How long an A2S challenge stays valid, in seconds.</summary>
-    public const int A2SChallengeSeconds = 30;
+    /// <summary>How long the secret behind the A2S challenges stays the same, in seconds; the one before it still counts.</summary>
+    public const int A2SChallengeSeconds = 15;
 
     /// <summary>Largest blob the engine may hand over in a single call: a connect blob or a server browser query.</summary>
     public const int MaxBlobBytes = 1024;

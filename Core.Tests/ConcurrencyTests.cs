@@ -30,11 +30,12 @@ internal static unsafe class ConcurrencyTests
     {
         SessionTests.WithSession(session =>
         {
+            session.SetServerName("server");
             byte[] info = [0xFF, 0xFF, 0xFF, 0xFF, (byte)'T', .. ServerQuery.InfoRequest, 0];
-            byte[] players = [0xFF, 0xFF, 0xFF, 0xFF, (byte)'U'];
-            byte[] rules = [0xFF, 0xFF, 0xFF, 0xFF, (byte)'V'];
+            byte[] players = [0xFF, 0xFF, 0xFF, 0xFF, (byte)'U', 0, 0, 0, 0];
+            byte[] rules = [0xFF, 0xFF, 0xFF, 0xFF, (byte)'V', 0, 0, 0, 0];
 
-            // The challenge handshake is on (see Program): both queries have to echo one.
+            // Both queries have to echo a challenge; A2S_INFO without one is answered with it.
             byte[] echo = new byte[4];
             BinaryPrimitives.WriteUInt32LittleEndian(echo, Challenge(session, players));
             players = [.. players, .. echo];
@@ -180,52 +181,24 @@ internal static unsafe class ConcurrencyTests
     }
 
     /// <summary>
-    /// The reply queue stops at its bound. Two ways in: a flood with nobody draining, which the
-    /// early-out turns away, and a reply that needs several packets while one packet of room is
-    /// left, which the early-out lets in and only the bound at the enqueue can stop. The two are
-    /// separate critical sections now, so the second one is what is worth checking.
+    /// The reply queue stops at its bound: a flood with nobody draining is turned away by the
+    /// early-out. Every reply is one packet, as the real client's are, so nothing reaches the
+    /// enqueue in pieces behind the early-out's back; the bound there is what stands if one ever does.
     /// </summary>
     public static void ReplyQueueBound()
     {
         SessionTests.WithSession(session =>
         {
+            session.SetServerName("Tiny");
             byte[] info = [0xFF, 0xFF, 0xFF, 0xFF, (byte)'T', .. ServerQuery.InfoRequest, 0];
-            byte[] rules = [0xFF, 0xFF, 0xFF, 0xFF, (byte)'V'];
-
-            byte[] echo = new byte[4];
-            BinaryPrimitives.WriteUInt32LittleEndian(echo, Challenge(session, rules));
-            rules = [.. rules, .. echo];
-
-            // Twenty rules of five hundred bytes: two fit a datagram, so one query is ten packets.
-            for (int i = 0; i < 20; i++)
-            {
-                session.SetKeyValue("rule" + i, new string('v', 500));
-            }
-
             byte[] buffer = new byte[2048];
 
-            // A flood with nobody draining: the early-out refuses everything past the bound.
             for (int i = 0; i < GameServerSession.MaxQueuedPackets * 2; i++)
             {
                 session.HandleIncomingPacket(info, Sender, SenderPort);
             }
 
             Check.Equal(GameServerSession.MaxQueuedPackets, session.QueuedPackets, "a flood fills the queue to its bound and no further");
-
-            // Room for one more packet, and a reply that needs ten: the enqueue has to stop at the
-            // bound, because the early-out saw room and is not asked again.
-            while (session.GetNextOutgoingPacket(buffer, out _, out _) > 0)
-            {
-            }
-
-            for (int i = 0; i < GameServerSession.MaxQueuedPackets - 1; i++)
-            {
-                session.HandleIncomingPacket(info, Sender, SenderPort);
-            }
-
-            Check.Equal(GameServerSession.MaxQueuedPackets - 1, session.QueuedPackets, "the queue is one packet short of its bound");
-            Check.True(session.HandleIncomingPacket(rules, Sender, SenderPort), "a rules query gets in while one packet of room is left");
-            Check.Equal(GameServerSession.MaxQueuedPackets, session.QueuedPackets, "and its ten packets stop at the bound");
 
             int drained = 0;
             while (session.GetNextOutgoingPacket(buffer, out _, out _) > 0)

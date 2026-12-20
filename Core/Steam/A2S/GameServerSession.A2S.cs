@@ -7,8 +7,10 @@ namespace TinySteamClient.Steam;
 
 /// <summary>
 /// The server-browser query responder of the session: A2S_INFO, A2S_PLAYER and A2S_RULES in, the
-/// replies the engine sends out queued for GetNextOutgoingPacket. The replies themselves are built
-/// by <see cref="ServerQuery"/>; the session state they describe is copied out under <c>sync</c>.
+/// replies the engine sends out queued for GetNextOutgoingPacket. Which query is answered, and
+/// the challenge handshake, are the real client's; the replies
+/// themselves are built by <see cref="ServerQuery"/>; the session state they describe is copied
+/// out under <c>sync</c>.
 /// </summary>
 /// <remarks>
 /// <c>outgoingLock</c> is the third of the session's three locks and lives here with the queue it
@@ -21,13 +23,28 @@ internal sealed partial class GameServerSession
     /// <summary>How many server-browser replies may wait for the engine; a flood beyond that is dropped.</summary>
     internal const int MaxQueuedPackets = BuildConstants.A2SMaxQueuedPackets;
 
-    /// <summary>How long an A2S challenge stays valid; a request is accepted in the slice it was issued in and the next.</summary>
+    /// <summary>
+    /// How long the secret behind the challenges stays the same; a request is accepted in the
+    /// slice its challenge was issued in and the next, as the real client still takes the secret
+    /// before the current one.
+    /// </summary>
     private const long ChallengeLifetimeMilliseconds = BuildConstants.A2SChallengeSeconds * 1000L;
 
     private static readonly bool s_a2sAlways = Runtime.GetEnv("TINYSTEAM_A2S_ALWAYS") != null;
     private static readonly bool s_a2sLegacy = Runtime.GetEnv("TINYSTEAM_A2S_LEGACY") != null;
-    private static readonly bool s_a2sChallenge = Runtime.GetEnv("TINYSTEAM_A2S_CHALLENGE") != null;
-    private static readonly byte s_protocol = (byte)Math.Clamp(Runtime.GetEnvInt("TINYSTEAM_PROTOCOL", 48), 0, 255);
+
+    /// <summary>
+    /// The real client's own switch, STEAM_GAMESERVER_A2S_INFO_STRICT_LEGACY_PROTOCOL: set, an
+    /// A2S_INFO is answered outright, without the challenge the protocol asks for first, and the
+    /// heartbeat (<see cref="Network.SteamBackend.DescribeHeartbeat"/>) carries no revision.
+    /// </summary>
+    internal static readonly bool StrictLegacyProtocol = Runtime.GetEnvInt("STEAM_GAMESERVER_A2S_INFO_STRICT_LEGACY_PROTOCOL", 0) != 0;
+
+    /// <summary>
+    /// The least the real client's dispatcher looks at: the connectionless header, a type byte
+    /// and a challenge. Anything shorter is not a query.
+    /// </summary>
+    private const int MinQueryBytes = 9;
 
     /// <summary>The queued server-browser replies.</summary>
     private readonly Lock outgoingLock = new();
@@ -53,9 +70,16 @@ internal sealed partial class GameServerSession
     /// </remarks>
     public bool HandleIncomingPacket(ReadOnlySpan<byte> data, uint srcIp, ushort srcPort)
     {
-        // The connectionless header. Byte by byte: a "\xFF" in a C# string is U+00FF, which as a
-        // UTF-8 literal comes out as two bytes.
-        if (data.Length < 5 || data.Length > MaxBlobBytes || data[0] != 0xFF || data[1] != 0xFF || data[2] != 0xFF || data[3] != 0xFF)
+        // The connectionless header, and the least the real client looks at. Byte by byte: a "\xFF"
+        // in a C# string is U+00FF, which as a UTF-8 literal comes out as two bytes.
+        if (data.Length < MinQueryBytes || data.Length > MaxBlobBytes
+            || data[0] != 0xFF || data[1] != 0xFF || data[2] != 0xFF || data[3] != 0xFF)
+        {
+            return false;
+        }
+
+        // The real client answers nothing unless the engine advertises the server and it has a name.
+        if (!AnsweringQueries || !HasServerName())
         {
             return false;
         }
@@ -67,91 +91,81 @@ internal sealed partial class GameServerSession
         }
 
         Packet request = new(data, srcIp, srcPort);
-        byte type = request.Data[4];
-        switch (type)
+        switch (request.Data[4])
         {
             case ServerQuery.A2S_INFO:
                 {
-                    // A bare 'T' is the pre-Source request; the real client ignores it. Whatever
-                    // follows the key (its null terminator, a challenge) does not matter: like the
-                    // real client, every query is answered outright.
+                    // The key and its NUL, case-insensitively; then the challenge.
                     ReadOnlySpan<byte> payload = request.Data[5..];
-                    if (payload.Length < ServerQuery.InfoRequest.Length
-                        || !payload[..ServerQuery.InfoRequest.Length].SequenceEqual(ServerQuery.InfoRequest))
+                    int keyLength = ServerQuery.InfoRequest.Length;
+                    if (payload.Length <= keyLength || payload[keyLength] != 0 || !IsInfoRequest(payload[..keyLength]))
                     {
                         return false;
                     }
 
+                    payload = payload[(keyLength + 1)..];
+                    uint offered = ChallengeOf(payload);
+                    bool outright = data.Length - 4 > 999 || StrictLegacyProtocol;
+                    if (!outright && !CheckChallenge(in request, offered))
+                    {
+                        // Answered with the challenge instead.
+                        return true;
+                    }
+
+                    // What the request carries behind its challenge: a word whose low bit says a
+                    // revision follows. The real client leaves out what that revision already
+                    // knows - the server's SteamID and game ID among it - and a request by the
+                    // protocol carries the challenge and nothing else.
+                    ReadOnlySpan<byte> rest = payload.Length > 4 ? payload[4..] : default;
+                    uint behind = (ChallengeOf(rest) & 1) != 0 ? ChallengeOf(rest[4..]) : 0;
+
                     ServerQuery.Info info;
                     lock (sync)
                     {
-                        if (!AnsweringQueries)
-                        {
-                            return false;
-                        }
-
                         info = CaptureInfo();
                     }
 
-                    EnqueueReply(ServerQuery.InfoReply(in info, s_a2sLegacy), srcIp, srcPort);
+                    EnqueueReply(ServerQuery.InfoReply(in info, s_a2sLegacy, identity: behind == 0), srcIp, srcPort);
                     return true;
                 }
 
             case ServerQuery.A2S_PLAYER:
             case ServerQuery.A2S_RULES:
-                if (!AnsweringQueries)
                 {
-                    return false;
-                }
-
-                if (s_a2sChallenge)
-                {
-                    // Ahead of the copy: a request that has to be refused must not cost one.
-                    switch (CheckChallenge(in request))
+                    if (!CheckChallenge(in request, ChallengeOf(request.Data[5..])))
                     {
-                        case Challenge.Issued:
-                            return true;
-                        case Challenge.Refused:
-                            return false;
+                        // Answered with the challenge instead.
+                        return true;
                     }
-                }
 
-                if (type == ServerQuery.A2S_PLAYER)
-                {
-                    ServerQuery.Player[] list;
-                    lock (sync)
+                    if (request.Data[4] == ServerQuery.A2S_PLAYER)
                     {
-                        if (!AnsweringQueries)
+                        ServerQuery.Player[] list;
+                        lock (sync)
                         {
-                            return false;
+                            list = CapturePlayers();
                         }
 
-                        list = CapturePlayers();
+                        EnqueueReply(ServerQuery.PlayerReply(list), srcIp, srcPort);
                     }
-
-                    EnqueueReply(ServerQuery.PlayerReply(list), srcIp, srcPort);
-                }
-                else
-                {
-                    (string Name, string Value)[] rules;
-                    lock (sync)
+                    else
                     {
-                        if (!AnsweringQueries)
+                        (string Name, string Value)[] rules;
+                        lock (sync)
                         {
-                            return false;
+                            // A copy: the span RuleReply takes must not outlive the lock.
+                            rules = keyValues.ToArray();
                         }
 
-                        // A copy: the span RuleReplies takes must not outlive the lock.
-                        rules = keyValues.ToArray();
+                        // No rules, nothing to reply: as the real client keeps quiet.
+                        if (ServerQuery.RuleReply(rules) is byte[] packet)
+                        {
+                            EnqueueReply(packet, srcIp, srcPort);
+                        }
                     }
 
-                    foreach (byte[] packet in ServerQuery.RuleReplies(rules))
-                    {
-                        EnqueueReply(packet, srcIp, srcPort);
-                    }
+                    return true;
                 }
-
-                return true;
 
             default:
                 return false;
@@ -163,6 +177,37 @@ internal sealed partial class GameServerSession
     /// state a reply describes is still taken under <c>sync</c>, which is where consistency matters.
     /// </summary>
     private bool AnsweringQueries => !disposed && (advertiseActive || s_a2sAlways);
+
+    private bool HasServerName()
+    {
+        lock (sync)
+        {
+            return serverName.Length != 0;
+        }
+    }
+
+    /// <summary>
+    /// The challenge a request carries after its first five bytes, as the real client reads it:
+    /// nothing left to read is none.
+    /// </summary>
+    private static uint ChallengeOf(ReadOnlySpan<byte> bytes)
+    {
+        return bytes.Length >= 4 ? BinaryPrimitives.ReadUInt32LittleEndian(bytes) : 0;
+    }
+
+    private static bool IsInfoRequest(ReadOnlySpan<byte> key)
+    {
+        // "Source Engine Query" without regard to case, on either side.
+        for (int i = 0; i < key.Length; i++)
+        {
+            if (char.ToUpperInvariant((char)key[i]) != char.ToUpperInvariant((char)ServerQuery.InfoRequest[i]))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
 
     public int GetNextOutgoingPacket(Span<byte> buffer, out uint ip, out ushort port)
     {
@@ -203,44 +248,32 @@ internal sealed partial class GameServerSession
         public readonly ushort Port = port;
     }
 
-    private enum Challenge
-    {
-        /// <summary>The request echoes a challenge of this sender: it gets its reply.</summary>
-        Accepted,
-
-        /// <summary>The request has no challenge yet: it was answered with one.</summary>
-        Issued,
-
-        /// <summary>The request carries a challenge that is not this sender's: it gets nothing.</summary>
-        Refused,
-    }
-
     /// <summary>
-    /// With TINYSTEAM_A2S_CHALLENGE set, A2S_PLAYER and A2S_RULES answer only a request that echoes
-    /// the challenge sent for it (S2A_CHALLENGE); a request without one gets the challenge, a
-    /// request with a wrong one nothing. The real client does not ask for a challenge. The
-    /// handshake is what keeps a nine-byte query from turning into a kilobyte reply for a forged
-    /// source address. Needs nothing from the session - the key is fixed for the life of the
-    /// process - so the HMAC runs without a lock.
+    /// Whether a request echoes the challenge of its sender. A sender on loopback needs none.
+    /// The challenge is keyed on a secret that changes every <see cref="ChallengeLifetimeMilliseconds"/>
+    /// - the one before it still counts, for a sender that got its challenge just before a change -
+    /// and a request that echoes neither gets the current one back (S2A_CHALLENGE) and no reply
+    /// to its query, as the real client's does. The handshake is what keeps a nine-byte query from
+    /// turning into a kilobyte reply for a forged source address.
+    /// Needs nothing from the session - the key is fixed for the life of the process - so the HMAC
+    /// runs without a lock.
     /// </summary>
-    private Challenge CheckChallenge(in Packet request)
+    private bool CheckChallenge(in Packet request, uint offered)
     {
-        long slice = NowMilliseconds / ChallengeLifetimeMilliseconds;
-        uint offered = request.Data.Length >= 9
-            ? BinaryPrimitives.ReadUInt32LittleEndian(request.Data[5..])
-            : ServerQuery.NoChallenge;
-
-        if (offered == ServerQuery.NoChallenge)
+        if ((request.Ip >> 24) == 127)
         {
-            EnqueueReply(ServerQuery.ChallengeReply(ChallengeFor(request.Ip, request.Port, slice)), request.Ip, request.Port);
-            return Challenge.Issued;
+            return true;
         }
 
-        // The slice may have rolled over since the challenge was handed out.
-        return SameChallenge(offered, ChallengeFor(request.Ip, request.Port, slice))
-            || SameChallenge(offered, ChallengeFor(request.Ip, request.Port, slice - 1))
-            ? Challenge.Accepted
-            : Challenge.Refused;
+        long slice = NowMilliseconds / ChallengeLifetimeMilliseconds;
+        uint current = ChallengeFor(request.Ip, request.Port, slice);
+        if (SameChallenge(offered, current) || SameChallenge(offered, ChallengeFor(request.Ip, request.Port, slice - 1)))
+        {
+            return true;
+        }
+
+        EnqueueReply(ServerQuery.ChallengeReply(current), request.Ip, request.Port);
+        return false;
     }
 
     /// <summary>The challenge of a sender in a time slice: it takes the key of this process to compute it.</summary>
@@ -307,7 +340,6 @@ internal sealed partial class GameServerSession
     {
         return new ServerQuery.Info
         {
-            Protocol = s_protocol,
             Address = $"{FormatAddress(gameIp == 0 ? publicIP : gameIp)}:{gamePort}",
             Name = serverName,
             Map = mapName,
@@ -320,7 +352,6 @@ internal sealed partial class GameServerSession
             Dedicated = dedicated,
             Passworded = passwordProtected,
             Secure = secure,
-            Version = version,
             Tags = gameTags,
             SpectatorName = spectatorServerName,
             GamePort = gamePort,

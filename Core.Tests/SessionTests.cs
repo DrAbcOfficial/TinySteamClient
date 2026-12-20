@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Text;
 using TinySteamClient.Steam;
 using TinySteamClient.Steam.A2S;
 using TinySteamClient.Steam.Network;
@@ -156,49 +157,113 @@ internal static class SessionTests
         });
     }
 
-    /// <summary>With TINYSTEAM_A2S_CHALLENGE set (see Program), A2S_PLAYER and A2S_RULES take the handshake.</summary>
-    public static void Challenge()
+    /// <summary>
+    /// Server browser queries, as the real client's dispatcher takes them: nothing for a server
+    /// the engine does not advertise or that has no name, nothing shorter than nine bytes, and
+    /// a reply only to a request that echoes the challenge of its sender - loopback excepted.
+    /// </summary>
+    public static void Queries()
     {
+        byte[] players = [0xFF, 0xFF, 0xFF, 0xFF, (byte)'U', 0, 0, 0, 0];
+        byte[] rules = [0xFF, 0xFF, 0xFF, 0xFF, (byte)'V', 0, 0, 0, 0];
+        byte[] info = [0xFF, 0xFF, 0xFF, 0xFF, (byte)'T', .. ServerQuery.InfoRequest, 0, 0, 0, 0, 0];
+        const uint Local = 0x7F000001;
+
         WithSession(session =>
         {
-            Check.True(session.HandleIncomingPacket([0xFF, 0xFF, 0xFF, 0xFF, (byte)'U'], Sender, SenderPort), "a request without a challenge is answered with one");
+            session.SetServerName("Tiny");
+            session.SetKeyValue("coop", "0");
+
+            // A2S_PLAYER without a challenge is answered with one.
+            Check.True(session.HandleIncomingPacket(players, Sender, SenderPort), "a request without a challenge is answered with one");
             byte[] challengeReply = Next(session);
             Check.Equal(9, challengeReply.Length, "the challenge reply is nine bytes");
             Check.Equal((byte)'A', challengeReply[4], "and an S2A_CHALLENGE");
             uint challenge = BinaryPrimitives.ReadUInt32LittleEndian(challengeReply.AsSpan(5));
             Check.True(challenge != ServerQuery.NoChallenge, "the challenge is never the 'none' marker");
 
-            Check.False(session.HandleIncomingPacket([0xFF, 0xFF, 0xFF, 0xFF, (byte)'U', 1, 2, 3, 4], Sender, SenderPort), "a wrong challenge is not answered");
-            Check.Equal(0, session.GetNextOutgoingPacket(new byte[64], out _, out _), "and nothing is queued for it");
+            // A wrong challenge gets the right one back, and nothing else.
+            Check.True(session.HandleIncomingPacket([0xFF, 0xFF, 0xFF, 0xFF, (byte)'U', 1, 2, 3, 4], Sender, SenderPort), "a wrong challenge is answered too");
+            Check.Bytes(challengeReply, Next(session), "with the challenge it should echo");
 
-            byte[] withChallenge = [0xFF, 0xFF, 0xFF, 0xFF, (byte)'U', .. challengeReply.AsSpan(5)];
-            Check.True(session.HandleIncomingPacket(withChallenge, Sender, SenderPort), "the challenge is accepted");
+            byte[] echo = challengeReply.AsSpan(5).ToArray();
+            Check.True(session.HandleIncomingPacket([0xFF, 0xFF, 0xFF, 0xFF, (byte)'U', .. echo], Sender, SenderPort), "the challenge is accepted");
             Check.Equal((byte)'D', Next(session)[4], "and the players follow");
 
-            Check.False(session.HandleIncomingPacket(withChallenge, Sender + 1, SenderPort), "another sender cannot use this challenge");
+            // Another sender echoing the first one's challenge gets one of its own: a challenge is
+            // keyed on the sender.
+            Check.True(session.HandleIncomingPacket([0xFF, 0xFF, 0xFF, 0xFF, (byte)'U', .. echo], Sender + 1, SenderPort), "another sender is answered");
+            byte[] other = Next(session, Sender + 1);
+            Check.Equal(9, other.Length, "with a challenge");
+            Check.Equal((byte)'A', other[4], "with a challenge");
+            Check.True(BinaryPrimitives.ReadUInt32LittleEndian(other.AsSpan(5)) != challenge, "of its own, not this one");
 
-            byte[] rules = [0xFF, 0xFF, 0xFF, 0xFF, (byte)'V', .. challengeReply.AsSpan(5)];
-            Check.True(session.HandleIncomingPacket(rules, Sender, SenderPort), "the same challenge serves A2S_RULES");
+            Check.True(session.HandleIncomingPacket([0xFF, 0xFF, 0xFF, 0xFF, (byte)'V', .. echo], Sender, SenderPort), "the same challenge serves A2S_RULES");
             Check.Equal((byte)'E', Next(session)[4], "and the rules follow");
 
-            // A2S_INFO needs none, like in the protocol.
-            Check.True(session.HandleIncomingPacket([0xFF, 0xFF, 0xFF, 0xFF, (byte)'T', .. ServerQuery.InfoRequest, 0], Sender, SenderPort), "A2S_INFO");
-            Check.Equal((byte)'I', Next(session)[4], "is answered outright");
+            // A2S_INFO goes the same way: the challenge first, as the protocol has it, then the reply.
+            Check.True(session.HandleIncomingPacket(info, Sender, SenderPort), "A2S_INFO without the challenge");
+            Check.Bytes(challengeReply, Next(session), "gets it");
+            Check.True(session.HandleIncomingPacket([.. info[..^4], .. echo], Sender, SenderPort), "A2S_INFO with it");
+            byte[] whole = Next(session);
+            Check.Equal((byte)'I', whole[4], "is answered");
+            Check.Equal(34, whole.Length, "name, keywords and game ID");
+            Check.Equal((byte)0x21, whole[24], "the extra-data flags: keywords, game ID");
+
+            // Behind the challenge may come a word whose low bit says a revision follows. A request
+            // that names one is not told the game ID again; one with the word alone is.
+            Check.True(session.HandleIncomingPacket([.. info[..^4], .. echo, 1, 0, 0, 0, 9, 0, 0, 0], Sender, SenderPort), "A2S_INFO with a revision");
+            byte[] delta = Next(session);
+            Check.Equal(26, delta.Length, "name and keywords");
+            Check.Equal((byte)0x20, delta[24], "the extra-data flags: keywords");
+            Check.True(session.HandleIncomingPacket([.. info[..^4], .. echo, 2, 0, 0, 0], Sender, SenderPort), "A2S_INFO with the word alone");
+            Check.Equal((byte)0x21, Next(session)[24], "and the game ID again");
+
+            // The key is matched without regard to case.
+            Check.True(session.HandleIncomingPacket([0xFF, 0xFF, 0xFF, 0xFF, (byte)'T', .. Encoding.UTF8.GetBytes("source engine query"), 0, 0, 0, 0, 0], Sender, SenderPort), "the key in lower case");
+            Check.Equal((byte)'A', Next(session)[4], "is a query");
+
+            // Loopback needs no challenge.
+            Check.True(session.HandleIncomingPacket(players, Local, SenderPort), "A2S_PLAYER from loopback");
+            Check.Equal((byte)'D', Next(session, Local)[4], "is answered outright");
+            Check.True(session.HandleIncomingPacket(info, Local, SenderPort), "A2S_INFO from loopback");
+            Check.Equal((byte)'I', Next(session, Local)[4], "is answered outright");
 
             // What is not a query.
             Check.False(session.HandleIncomingPacket([0xFF, 0xFF, 0xFF, 0xFF], Sender, SenderPort), "four bytes");
-            Check.False(session.HandleIncomingPacket([0xFF, 0xFF, 0xFF, 0xFE, (byte)'T'], Sender, SenderPort), "no connectionless header");
-            Check.False(session.HandleIncomingPacket([0xFF, 0xFF, 0xFF, 0xFF, (byte)'T'], Sender, SenderPort), "a bare 'T'");
-            Check.False(session.HandleIncomingPacket([0xFF, 0xFF, 0xFF, 0xFF, (byte)'W'], Sender, SenderPort), "an unknown query");
+            Check.False(session.HandleIncomingPacket([0xFF, 0xFF, 0xFF, 0xFF, (byte)'U', 0, 0, 0], Sender, SenderPort), "eight bytes: shorter than the real client's dispatcher looks at");
+            Check.False(session.HandleIncomingPacket([0xFF, 0xFF, 0xFF, 0xFE, .. players.AsSpan(4)], Sender, SenderPort), "no connectionless header");
+            Check.False(session.HandleIncomingPacket([0xFF, 0xFF, 0xFF, 0xFF, (byte)'W', 0, 0, 0, 0], Sender, SenderPort), "an unknown query");
+            Check.False(session.HandleIncomingPacket([0xFF, 0xFF, 0xFF, 0xFF, (byte)'T', .. ServerQuery.InfoRequest, (byte)'s', 0, 0, 0, 0], Sender, SenderPort), "no NUL behind the key");
+            Check.False(session.HandleIncomingPacket([0xFF, 0xFF, 0xFF, 0xFF, (byte)'T', .. Encoding.UTF8.GetBytes("Source Engine Querx"), 0, 0, 0, 0, 0], Sender, SenderPort), "another key");
+            Check.Equal(0, session.QueuedPackets, "and nothing was queued for any of them");
+        });
+
+        // A server the engine does not advertise answers nothing, not even with a challenge.
+        WithSession(session =>
+        {
+            session.SetServerName("Tiny");
+            session.SetAdvertiseServerActive(false);
+            Check.False(session.HandleIncomingPacket(players, Sender, SenderPort), "nothing for a server that is not advertised");
+            Check.False(session.HandleIncomingPacket(info, Local, SenderPort), "not on loopback either");
+            Check.Equal(0, session.QueuedPackets, "and nothing is queued");
+        });
+
+        // Nor one without a name: the heartbeat wants one, and so does the real client's dispatcher.
+        WithSession(session =>
+        {
+            Check.False(session.HandleIncomingPacket(players, Sender, SenderPort), "nothing for a server without a name");
+            Check.False(session.HandleIncomingPacket(info, Local, SenderPort), "not on loopback either");
+            Check.Equal(0, session.QueuedPackets, "and nothing is queued");
         });
     }
 
-    private static byte[] Next(GameServerSession session)
+    private static byte[] Next(GameServerSession session, uint sender = Sender)
     {
         byte[] buffer = new byte[2048];
         int length = session.GetNextOutgoingPacket(buffer, out uint ip, out ushort port);
         Check.True(length > 0, "a packet is queued");
-        Check.Equal(Sender, ip, "addressed to the sender");
+        Check.Equal(sender, ip, "addressed to the sender");
         Check.Equal(SenderPort, port, "on the sender's port");
         return buffer[..length];
     }

@@ -9,7 +9,6 @@ internal static class Program
     private static int Main()
     {
         // Read once, by the static initialisers of the classes under test.
-        Environment.SetEnvironmentVariable("TINYSTEAM_A2S_CHALLENGE", "1");
         Environment.SetEnvironmentVariable("TINYSTEAM_APPID", "480");
 
         Run("CoreApi: struct layout", CoreApiTests.Layout);
@@ -25,7 +24,7 @@ internal static class Program
         Run("PayloadWriter", PayloadWriterTests.Run);
     Run("GameServerSession", SessionTests.Run);
     Run("GameServerSession: the description", SessionTests.Description);
-    Run("GameServerSession: A2S challenge", SessionTests.Challenge);
+    Run("GameServerSession: server browser queries", SessionTests.Queries);
     Run("Heartbeat: the logon status", HeartbeatTests.Status);
     Run("Heartbeat: the query port", HeartbeatTests.QueryPort);
     Run("Heartbeat: what one tells Steam", HeartbeatTests.Heartbeat);

@@ -49,8 +49,11 @@ and the hard bounds of the core are cache variables as well; see [Build-time con
 - The description is kept as long as the real client keeps it: 63 bytes of the server name and of the
   game description, 31 of the mod directory and of the map name, 127 of the game tags, 2047 of the
   game data. Where the real client cuts a character in half, this one cuts after a whole one.
-- `A2S_PLAYER` and `A2S_RULES` are answered outright, as the real client does;
-  `TINYSTEAM_A2S_CHALLENGE` adds the challenge handshake.
+- Every server-browser reply is one datagram, as the real client's are: a list of rules or of players
+  that does not fit its 2048 bytes is cut after a whole one. There is no GoldSrc `'m'` info reply
+  unless `TINYSTEAM_A2S_LEGACY` is set.
+- The real client's optional `STEAM_GAMESERVER_RATE_LIMIT_200MS` is not implemented: nothing limits
+  a sender beyond the queue of replies.
 
 ## Server browser
 
@@ -75,6 +78,20 @@ told Steam.
   reported as the game port. Sent as it is, every server browser would query port 65535.
 - No address is sent. Steam lists the server under the address its connection comes from; the IP
   the engine names is one of its own interfaces, a LAN address behind NAT.
+
+The queries a server browser sends over UDP are answered the way the real client's dispatcher answers
+them:
+
+- Only for a server the engine advertises and that has a name (`TINYSTEAM_A2S_ALWAYS` answers anyway),
+  and only from nine bytes up: the connectionless header, a type and a challenge.
+- `A2S_PLAYER` and `A2S_RULES` want the challenge: a request that does not echo the one it was handed
+  gets `S2A_CHALLENGE` and nothing else. So does `A2S_INFO`, unless the request is longer than 999
+  bytes or the real client's own `STEAM_GAMESERVER_A2S_INFO_STRICT_LEGACY_PROTOCOL` is set. A
+  challenge is keyed on the sender's address and changes every 15 seconds; the one before the current
+  still counts, and loopback needs none.
+- The info reply names protocol 17 for an AppID above 199 and 48 for the old ones, with an empty
+  version. The server's SteamID and game ID are in it for a request that carries nothing behind its
+  challenge; one that carries a revision there gets neither.
 
 The address Steam hands out is where the server browser queries over UDP, so the game port has to
 be reachable from the internet: a server behind NAT needs a forward for it, and without a public
@@ -121,10 +138,9 @@ What the engine hears is what the real client's callbacks say:
 | `TINYSTEAM_LOGON_BUDGET` | Seconds a logon may take before the pump gives up on it, default `30` (1..600) |
 | `TINYSTEAM_RETRY_MAX` | Longest wait between two connection attempts in seconds, default `300` (1..3600) |
 | `TINYSTEAM_TRACE_MSGS` | `1` = log every message Steam sends |
-| `TINYSTEAM_A2S_ALWAYS` | Answer A2S even before advertising |
+| `TINYSTEAM_A2S_ALWAYS` | Answer server browser queries even for a server the engine does not advertise |
 | `TINYSTEAM_A2S_LEGACY` | Use the GoldSrc `'m'` layout for A2S_INFO |
-| `TINYSTEAM_A2S_CHALLENGE` | Require the challenge handshake for `A2S_PLAYER` and `A2S_RULES`: a query without a challenge gets `S2A_CHALLENGE`, one that echoes it gets its reply |
-| `TINYSTEAM_PROTOCOL` | A2S_INFO protocol number, default `48` |
+| `STEAM_GAMESERVER_A2S_INFO_STRICT_LEGACY_PROTOCOL` | The real client's own switch: non-zero, an A2S_INFO is answered outright, without the challenge, and the heartbeats carry no revision |
 | `TINYSTEAM_NOPIN` | Any non-empty value: do not pin the module in the process |
 
 Every variable is read once, when the code that uses it first runs. The ones with a range in
@@ -140,10 +156,10 @@ holds the defaults, which is what `dotnet build` and the offline checks compile.
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
-| `TINYSTEAM_A2S_MAX_DATAGRAM` | `1200` | Largest server-browser reply sent in one datagram, in bytes (256..65507) |
+| `TINYSTEAM_A2S_MAX_DATAGRAM` | `2048` | The buffer a server-browser reply is written into, in bytes: what does not fit is left out, as in the real client's (256..65507) |
 | `TINYSTEAM_A2S_MAX_STRING_BYTES` | `128` | Longest string of an `A2S_INFO` reply, in bytes; seven of them plus 64 bytes have to fit `TINYSTEAM_A2S_MAX_DATAGRAM` |
 | `TINYSTEAM_A2S_MAX_QUEUED` | `256` | How many server-browser replies may wait for the engine (1..4096) |
-| `TINYSTEAM_A2S_CHALLENGE_SECONDS` | `30` | How long an A2S challenge stays valid, in seconds (1..3600) |
+| `TINYSTEAM_A2S_CHALLENGE_SECONDS` | `15` | How long the secret behind the A2S challenges stays the same, in seconds; a challenge is good in the slice it was issued in and the one after (1..3600) |
 | `TINYSTEAM_MAX_BLOB_BYTES` | `1024` | Largest connect blob or server-browser query the engine may hand over, in bytes (1..65536) |
 | `TINYSTEAM_MAX_TICKET_BYTES` | `4096` | Largest ticket handed to `BeginAuthSession`, in bytes (1..65536) |
 | `TINYSTEAM_TOKEN_MEMORY_MINUTES` | `30` | How long a used game connect token is remembered, in minutes (1..10080) |

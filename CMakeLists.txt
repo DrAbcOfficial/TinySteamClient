@@ -120,10 +120,10 @@ set(TINYSTEAM_CORE_DIR "${CMAKE_BINARY_DIR}/core" CACHE PATH "Directory steamcli
 # variables: an integrator who needs another value rebuilds with it. Core/BuildConstants.cs.in is
 # the template, and the generated file is compiled in place of the defaults in
 # Core/BuildConstants.cs.
-set(TINYSTEAM_A2S_MAX_DATAGRAM 1200 CACHE STRING "Largest server-browser reply sent in one datagram, in bytes (256..65507)")
+set(TINYSTEAM_A2S_MAX_DATAGRAM 2048 CACHE STRING "Largest server-browser reply sent in one datagram, in bytes (256..65507)")
 set(TINYSTEAM_A2S_MAX_STRING_BYTES 128 CACHE STRING "Longest string of an A2S_INFO reply, in bytes (16.., and seven of them plus 64 bytes have to fit TINYSTEAM_A2S_MAX_DATAGRAM)")
 set(TINYSTEAM_A2S_MAX_QUEUED 256 CACHE STRING "How many server-browser replies may wait for the engine (1..4096)")
-set(TINYSTEAM_A2S_CHALLENGE_SECONDS 30 CACHE STRING "How long an A2S challenge stays valid, in seconds (1..3600)")
+set(TINYSTEAM_A2S_CHALLENGE_SECONDS 15 CACHE STRING "How long the secret behind the A2S challenges stays the same, in seconds (1..3600)")
 set(TINYSTEAM_MAX_BLOB_BYTES 1024 CACHE STRING "Largest connect blob or server-browser query the engine may hand over, in bytes (1..65536)")
 set(TINYSTEAM_MAX_TICKET_BYTES 4096 CACHE STRING "Largest ticket handed to BeginAuthSession, in bytes (1..65536)")
 set(TINYSTEAM_TOKEN_MEMORY_MINUTES 30 CACHE STRING "How long a used game connect token is remembered, in minutes (1..10080)")
