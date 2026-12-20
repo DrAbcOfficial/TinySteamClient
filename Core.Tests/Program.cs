@@ -21,6 +21,10 @@ internal static class Program
         Run("ServerQuery: info", ServerQueryTests.Info);
         Run("ServerQuery: players and rules", ServerQueryTests.PlayersAndRules);
         Run("ServerQuery: challenge reply", ServerQueryTests.Challenge);
+    Run("Connection: the policy response", ConnectionTests.Policy);
+    Run("Connection: failed attempts", ConnectionTests.Failures);
+    Run("Connection: logoffs", ConnectionTests.Logoffs);
+    Run("Connection: results", ConnectionTests.Results);
         Run("PayloadWriter", PayloadWriterTests.Run);
     Run("GameServerSession", SessionTests.Run);
     Run("GameServerSession: the description", SessionTests.Description);

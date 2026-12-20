@@ -96,7 +96,6 @@ internal sealed partial class GameServerSession
         lock (sync)
         {
             loggedOn = true;
-            policyReported = false;
             steamID = newSteamId;
             publicIP = newPublicIp;
         }
@@ -106,16 +105,18 @@ internal sealed partial class GameServerSession
     }
 
     /// <summary>
-    /// Told to the engine once the attempts have been failing for a while. m_bStillRetrying stays
-    /// set: the attempts go on, and the next SteamServersConnected_t reports the recovery.
+    /// An attempt to get on the line came to nothing: SteamServerConnectFailure_t, as the real
+    /// client reports every failed one. The result is NoConnection for an attempt whose connection
+    /// never came about, and what Steam answered a logon with otherwise; m_bStillRetrying is set
+    /// while the attempts go on, and the next SteamServersConnected_t reports the recovery.
     /// </summary>
-    public void OnLogOnAttemptFailed(EResult result)
+    public void OnLogOnAttemptFailed(EResult result, bool stillRetrying)
     {
-        // SteamServerConnectFailure_t
+        // SteamServerConnectFailure_t: EResult, then the byte and its padding.
         Span<byte> payload = stackalloc byte[8];
         PayloadWriter writer = new(payload);
         writer.Write((int)result);
-        writer.Write(value: true);
+        writer.Write(stillRetrying);
         Callbacks.Post(CallbackId.SteamServerConnectFailure, writer.Finish());
     }
 
@@ -140,23 +141,13 @@ internal sealed partial class GameServerSession
     }
 
     /// <summary>
-    /// Steam answers every status update with its policy for this server. The real client reports
-    /// it once per logon and again only when it changes; the engine prints a line for each one.
+    /// Steam answers a status update with its policy for this server. The real client reports
+    /// every answer as GSPolicyResponse_t, the same one twice included; the engine prints a line
+    /// for each.
     /// </summary>
     public void OnPolicyResponse(bool isSecure)
     {
-        bool report;
-        lock (sync)
-        {
-            report = !policyReported || secure != isSecure;
-            policyReported = true;
-            secure = isSecure;
-        }
-
-        if (!report)
-        {
-            return;
-        }
+        secure = isSecure;
 
         Span<byte> payload = [isSecure ? (byte)1 : (byte)0]; // GSPolicyResponse_t
         Callbacks.Post(CallbackId.GSPolicyResponse, payload);

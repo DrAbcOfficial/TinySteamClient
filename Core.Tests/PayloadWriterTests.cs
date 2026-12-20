@@ -48,11 +48,11 @@ internal static class PayloadWriterTests
         // SteamServerConnectFailure_t: EResult, bool - 8 bytes with the padding.
         buffer = stackalloc byte[8];
         writer = new PayloadWriter(buffer);
-        writer.Write((int)EResult.Timeout);
+        writer.Write((int)EResult.NoConnection);
         writer.Write(value: true);
         payload = writer.Finish();
         Check.Equal(8, payload.Length, "SteamServerConnectFailure_t size");
-        Check.Equal((int)EResult.Timeout, BinaryPrimitives.ReadInt32LittleEndian(payload), "result");
+        Check.Equal((int)EResult.NoConnection, BinaryPrimitives.ReadInt32LittleEndian(payload), "result");
         Check.Equal((byte)1, payload[4], "still retrying");
         Check.Equal((byte)0, payload[5], "padding");
 

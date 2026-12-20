@@ -125,7 +125,6 @@ internal sealed partial class GameServerSession
 
     /// <summary>Written under <see cref="sync"/>, read without it by <see cref="Secure"/>.</summary>
     private volatile bool secure;
-    private bool policyReported;
     private ulong steamID;
 
     /// <summary>Written under <see cref="sync"/>, read without it by <see cref="PublicIP"/>.</summary>

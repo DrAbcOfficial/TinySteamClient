@@ -35,8 +35,6 @@ internal sealed class SteamBackend : ClientMsgHandler
     /// on every map change, on its main thread, so this is kept short.
     /// </summary>
     private const int LogOffGraceMilliseconds = 300;
-    /// <summary>Attempts that fail quietly before the engine is told once; retries continue regardless.</summary>
-    private const int FailuresBeforeNotice = 3;
 
     /// <summary>What the heartbeat reports as the operating system, the way the real client reports its own platform.</summary>
     private static readonly string s_os = OperatingSystem.IsWindows() ? "w" : OperatingSystem.IsMacOS() ? "m" : "l";
@@ -85,6 +83,19 @@ internal sealed class SteamBackend : ClientMsgHandler
     private long phaseEnteredAt;
     private long retryAt;
     private bool logOnPending;
+
+    /// <summary>
+    /// Whether the attempt going on is settled with the engine already: one failed attempt is one
+    /// SteamServerConnectFailure_t, however many of SteamKit's callbacks it ends in, and a logon
+    /// that succeeded is not a failed attempt when its connection goes.
+    /// </summary>
+    private bool attemptSettled;
+
+    /// <summary>
+    /// Steam refused the logon for good, by the real client's list (<see cref="IsFinalRefusal"/>):
+    /// nothing more is tried until the engine asks for the logon again.
+    /// </summary>
+    private bool gaveUp;
 
     /// <summary>The tickets handed to BeginAuthSession that have not gone out yet.</summary>
     private readonly List<CMsgAuthTicket> pendingTickets = [];
@@ -385,8 +396,10 @@ internal sealed class SteamBackend : ClientMsgHandler
 
         if (retryRequested)
         {
+            // A LogOn from the engine starts over, also after a refusal that was taken for good.
             retryRequested = false;
             retryAt = 0;
+            gaveUp = false;
         }
 
         // The real client's ten-second look for users Steam has not ruled on runs whatever the logon state is.
@@ -414,7 +427,8 @@ internal sealed class SteamBackend : ClientMsgHandler
 
         switch (phase)
         {
-            case Phase.Idle when now >= retryAt:
+            case Phase.Idle when !gaveUp && now >= retryAt:
+                BeginAttempt();
                 currentServer = PickServer();
                 Runtime.Log($"Steam: connecting{(currentServer != null ? " to " + ServerMemory.Describe(currentServer) : "")}");
                 client.Connect(currentServer);
@@ -423,16 +437,19 @@ internal sealed class SteamBackend : ClientMsgHandler
                 break;
 
             case Phase.Connecting when now - phaseEnteredAt > s_connectBudgetMilliseconds:
-                ReportFailure(EResult.Timeout);
+                // No CM was reached within the budget: a connection that did not come about.
+                ReportFailure(EResult.NoConnection);
                 client.Disconnect();
                 break;
 
-            case Phase.Connected when !logOnPending && now >= retryAt:
+            case Phase.Connected when !gaveUp && !logOnPending && now >= retryAt:
                 BeginLogOn();
                 break;
 
             case Phase.Connected when logOnPending && now - phaseEnteredAt > s_logOnBudgetMilliseconds:
-                ReportFailure(EResult.Timeout);
+                // Steam has not answered the logon within the budget. The attempt is given up on
+                // as one whose connection was lost.
+                ReportFailure(EResult.NoConnection);
                 client.Disconnect();
                 break;
 
@@ -493,22 +510,62 @@ internal sealed class SteamBackend : ClientMsgHandler
     /// <param name="refused">Steam answered the logon with an error, so the server itself is fine.</param>
     private void ReportFailure(EResult result, bool refused = false)
     {
+        // One attempt, one report: the disconnect that follows a refused logon is not a second one.
+        attemptSettled = true;
+
+        // The real client goes on trying after a connection that did not come about, and after
+        // every refusal but those on its list; the engine hears of each failure as it happens.
+        gaveUp = refused && IsFinalRefusal(result, failures);
         failures++;
         if (currentServer != null && !refused)
         {
             ServerMemory.MarkBad(currentServer);
         }
 
-        // The first attempts fail quietly; once it is clear this takes a while the engine is told
-        // once, with m_bStillRetrying set because the attempts go on in the background.
-        bool notified = failures == FailuresBeforeNotice;
-        if (notified)
-        {
-            owner.OnLogOnAttemptFailed(result);
-        }
-
         retryAt = Environment.TickCount64 + RetryDelayMilliseconds(failures);
-        Runtime.Log($"Steam: attempt {failures} failed with {result}{(notified ? " (engine notified)" : "")}");
+        owner.OnLogOnAttemptFailed(result, stillRetrying: !gaveUp);
+        Runtime.Log($"Steam: attempt {failures} failed with {Describe(result)}{(gaveUp ? "; not trying again until the engine logs on" : string.Empty)}");
+    }
+
+    /// <summary>
+    /// Whether the real client gives up after this: it reconnects after any logon Steam refused
+    /// and any logoff by Steam, but not after a result on its list - the refusals of an account
+    /// and of a game server login token, RateLimitExceeded, and a few more besides. One entry
+    /// comes with a condition, InvalidName, which it takes back once and never again. The last
+    /// three have no name in SteamKit's EResult; the real client calls them Must agree to SSA,
+    /// Client no longer supported and Signature check failed.
+    /// </summary>
+    /// <param name="attempts">How many attempts failed before this one.</param>
+    internal static bool IsFinalRefusal(EResult result, int attempts) => result switch
+    {
+        EResult.InvalidName => attempts > 0,
+        EResult.InvalidPassword or EResult.LoggedInElsewhere or EResult.InvalidProtocolVer or EResult.InvalidParam
+            or EResult.AccessDenied or EResult.AccountNotFound or EResult.Revoked or EResult.Expired
+            or EResult.IPNotFound or EResult.LogonSessionReplaced or EResult.AccountDisabled
+            or EResult.PasswordRequiredToKickSession or EResult.AlreadyLoggedInElsewhere or EResult.PasswordUnset
+            or EResult.ExternalAccountUnlinked or EResult.PSNTicketInvalid or EResult.ExternalAccountAlreadyLinked
+            or EResult.AccountLogonDenied or EResult.InvalidLoginAuthCode or EResult.AccountLogonDeniedNoMail
+            or EResult.ParentalControlRestricted or EResult.ExpiredLoginAuthCode or EResult.IPLoginRestrictionFailed
+            or EResult.RateLimitExceeded or EResult.AccountLoginDeniedNeedTwoFactor or EResult.ItemDeleted
+            or EResult.TwoFactorCodeMismatch or EResult.TimeNotSynced or EResult.GSLTDenied or EResult.GSOwnerDenied
+            or EResult.GSLTExpired or (EResult)118 or (EResult)119 or (EResult)121 => true,
+        _ => false,
+    };
+
+    /// <summary>
+    /// What a logon comes to, the real client's way: it decides by the result, and a failure is
+    /// reported with the extended result when the answer carries one. SteamKit leaves that at
+    /// none when the answer does not.
+    /// </summary>
+    internal static EResult RefusalOf(EResult result, EResult extended)
+    {
+        return result != EResult.OK && (int)extended != 0 ? extended : result;
+    }
+
+    /// <summary>An EResult for the log: its name, and the number for a log read without the enum.</summary>
+    internal static string Describe(EResult result)
+    {
+        return $"{result} ({(int)result})";
     }
 
     private void HandleCallback(CallbackMsg callback)
@@ -517,95 +574,143 @@ internal sealed class SteamBackend : ClientMsgHandler
         switch (callback)
         {
             case SteamClient.ConnectedCallback:
-                Runtime.Log("Steam: connected to a CM");
-                phase = Phase.Connected;
-                phaseEnteredAt = now;
-                retryAt = 0;
-                if (wantLogOn)
-                {
-                    BeginLogOn();
-                }
-
+                OnConnected(now);
                 break;
 
             case SteamClient.DisconnectedCallback disconnected:
-                bool wasLoggedOn = phase == Phase.LoggedOn || phase == Phase.LoggingOff;
-                logOnPending = false;
-                phase = Phase.Idle;
-                if (!disconnected.UserInitiated || wasLoggedOn)
-                {
-                    Runtime.Log($"Steam: disconnected (initiated by us: {disconnected.UserInitiated})");
-                }
-
-                if (!disconnected.UserInitiated && currentServer != null)
-                {
-                    ServerMemory.MarkBad(currentServer);
-                }
-
-                if (wantLogOn && !wasLoggedOn && !disconnected.UserInitiated)
-                {
-                    ReportFailure(EResult.NoConnection);
-                }
-                else if (wasLoggedOn)
-                {
-                    owner.OnLoggedOff(EResult.NoConnection);
-                    if (wantLogOn)
-                    {
-                        failures++;
-                        retryAt = now + RetryDelayMilliseconds(failures);
-                    }
-                }
-
+                OnDisconnected(now, disconnected.UserInitiated);
                 break;
 
             case SteamUser.LoggedOnCallback logOn:
-                logOnPending = false;
-                if (logOn.Result == EResult.OK)
-                {
-                    if (currentServer != null)
-                    {
-                        ServerMemory.MarkGood(currentServer);
-                    }
-
-                    failures = 0;
-                    phase = Phase.LoggedOn;
-                    phaseEnteredAt = now;
-                    Runtime.Log($"Steam: logged on, game server SteamID {logOn.ClientSteamID} public IP {logOn.PublicIP}");
-                    owner.OnLogOnSucceeded(logOn.ClientSteamID?.ConvertToUInt64() ?? 0, ToUInt32(logOn.PublicIP), logOn.IPCountryCode ?? string.Empty);
-
-                    // What the real client sends from its SteamServersConnected handler, and from nowhere else.
-                    SendStatus();
-                    SendConnectedUsers();
-                }
-                else
-                {
-                    Runtime.Log($"Steam: logon refused: {logOn.Result} (extended {logOn.ExtendedResult})");
-                    ReportFailure(logOn.Result, refused: true);
-                    phase = Phase.Connected;
-                    phaseEnteredAt = now;
-                    client.Disconnect();
-                }
-
+                EResult result = RefusalOf(logOn.Result, logOn.ExtendedResult);
+                OnLoggedOn(now, result, logOn.ClientSteamID?.ConvertToUInt64() ?? 0, ToUInt32(logOn.PublicIP), logOn.IPCountryCode ?? string.Empty);
                 break;
 
             case SteamUser.LoggedOffCallback loggedOff:
-                logOnPending = false;
-                phase = Phase.Connected;
-                phaseEnteredAt = now;
-                Runtime.Log($"Steam: logged off by Steam: {loggedOff.Result}");
-                owner.OnLoggedOff(loggedOff.Result);
-                if (wantLogOn)
-                {
-                    ReportFailure(loggedOff.Result);
-                }
-
-                client.Disconnect();
+                OnLoggedOff(now, loggedOff.Result);
                 break;
 
             case SteamGameServer.StatusReplyCallback policy:
+                // GSPolicyResponse_t for every answer, as the real client's handler posts it.
                 owner.OnPolicyResponse(policy.IsSecure);
                 break;
         }
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // What the pump makes of SteamKit's callbacks. Without SteamKit's types, so that the offline
+    // checks can drive them on a backend that was never started. Pump-thread state throughout.
+    // ---------------------------------------------------------------------------------------
+
+    /// <summary>An attempt begins. Apart from reaching for a CM, so that the checks can begin one.</summary>
+    internal void BeginAttempt()
+    {
+        attemptSettled = false;
+    }
+
+    internal void OnConnected(long now)
+    {
+        Runtime.Log("Steam: connected to a CM");
+        phase = Phase.Connected;
+        phaseEnteredAt = now;
+        retryAt = 0;
+        if (wantLogOn)
+        {
+            BeginLogOn();
+        }
+    }
+
+    internal void OnDisconnected(long now, bool userInitiated)
+    {
+        bool wasLoggedOn = phase == Phase.LoggedOn || phase == Phase.LoggingOff;
+        logOnPending = false;
+        phase = Phase.Idle;
+        if (!userInitiated || wasLoggedOn)
+        {
+            Runtime.Log($"Steam: disconnected (initiated by us: {userInitiated})");
+        }
+
+        if (!userInitiated && currentServer != null)
+        {
+            ServerMemory.MarkBad(currentServer);
+        }
+
+        if (wasLoggedOn)
+        {
+            // A connection lost while logged on is SteamServersDisconnected_t, with NoConnection;
+            // the real client reconnects after it without another word to the engine.
+            owner.OnLoggedOff(EResult.NoConnection);
+            if (wantLogOn)
+            {
+                failures++;
+                retryAt = now + RetryDelayMilliseconds(failures);
+            }
+        }
+        else if (wantLogOn && !userInitiated && !attemptSettled)
+        {
+            // A connection that did not come about: NoConnection, and the attempts go on.
+            ReportFailure(EResult.NoConnection);
+        }
+    }
+
+    /// <param name="steamId">The SteamID the logon was granted; 0 when it was refused.</param>
+    internal void OnLoggedOn(long now, EResult result, ulong steamId, uint publicIp, string country)
+    {
+        logOnPending = false;
+        if (result == EResult.OK)
+        {
+            if (currentServer != null)
+            {
+                ServerMemory.MarkGood(currentServer);
+            }
+
+            failures = 0;
+            attemptSettled = true;
+            phase = Phase.LoggedOn;
+            phaseEnteredAt = now;
+            Runtime.Log($"Steam: logged on, game server SteamID {new SteamID(steamId)} public IP {DescribeAddress(publicIp)}");
+            owner.OnLogOnSucceeded(steamId, publicIp, country);
+
+            // What the real client sends from its SteamServersConnected handler, and from nowhere else.
+            SendStatus();
+            SendConnectedUsers();
+        }
+        else
+        {
+            Runtime.Log($"Steam: logon refused: {Describe(result)}");
+            phase = Phase.Connected;
+            phaseEnteredAt = now;
+            ReportFailure(result, refused: true);
+            client.Disconnect();
+        }
+    }
+
+    /// <summary>Steam logged the server off: it was logged on, so the engine is told that and no more.</summary>
+    internal void OnLoggedOff(long now, EResult result)
+    {
+        logOnPending = false;
+        phase = Phase.Connected;
+        phaseEnteredAt = now;
+        Runtime.Log($"Steam: logged off by Steam: {Describe(result)}");
+
+        // The real client still counts as logged on until the connection is gone after a logoff,
+        // so what it reports is SteamServersDisconnected_t and not SteamServerConnectFailure_t; it
+        // reconnects on its own unless the result is one it does not reconnect after.
+        owner.OnLoggedOff(result);
+        gaveUp = IsFinalRefusal(result, failures);
+        if (wantLogOn && !gaveUp)
+        {
+            failures++;
+            retryAt = now + RetryDelayMilliseconds(failures);
+        }
+
+        client.Disconnect();
+    }
+
+    /// <summary>An address in host order, the way the session keeps it: the address Steam named.</summary>
+    private static string DescribeAddress(uint address)
+    {
+        return $"{address >> 24}.{(address >> 16) & 0xFF}.{(address >> 8) & 0xFF}.{address & 0xFF}";
     }
 
     private static uint ToUInt32(IPAddress? address)

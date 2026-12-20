@@ -281,7 +281,7 @@ internal static class ConnectTests
     }
 
     /// <summary>The next callback, or null; GSClientDeny_t read apart.</summary>
-    private static (int id, byte[] payload)? Next(GameServerSession session)
+    internal static (int id, byte[] payload)? Next(GameServerSession session)
     {
         if (!session.Callbacks.TryGet(out int user, out int id, out nint payload, out int size))
         {

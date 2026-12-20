@@ -27,8 +27,8 @@ and the hard bounds of the core are cache variables as well; see [Build-time con
 ## Checks
 
 - `dotnet run --project Core.Tests -c Release` runs the core's offline checks: the layouts that cross the C
-  ABI, certificate signatures, connect blobs, server browser replies, callback payloads. It needs nothing
-  but the .NET SDK.
+  ABI, certificate signatures, connect blobs, server browser replies, the heartbeats and what the engine
+  hears of the connection. It needs nothing but the .NET SDK.
 - `cmake -S native -B <build> -DTINYSTEAM_SDK_DIR=<Steamworks SDK>` adds a check that holds
   `native/include/steamworks.h` against the SDK's headers: `ctest --test-dir <build> -R steamworks`.
 
@@ -54,6 +54,29 @@ and the hard bounds of the core are cache variables as well; see [Build-time con
   unless `TINYSTEAM_A2S_LEGACY` is set.
 - The real client's optional `STEAM_GAMESERVER_RATE_LIMIT_200MS` is not implemented: nothing limits
   a sender beyond the queue of replies.
+- The waits between two connection attempts are this shim's own (see [Connection](#connection)); the
+  real client draws them at random from a table of its own.
+
+## Connection
+
+The logon is anonymous - `LogOn` with a token is one as well - and what the engine hears of it is
+what the real client's callbacks say:
+
+- `SteamServersConnected_t` when the logon succeeds.
+- `SteamServerConnectFailure_t` for every attempt that fails while the server is off the line. A
+  connection that does not come about is `NoConnection`, with `m_bStillRetrying` set: the attempts
+  go on, after 2, 5, 15, 30, 60, 120 and 300 seconds, the last cut off at `TINYSTEAM_RETRY_MAX`. An
+  attempt the pump gives up on after `TINYSTEAM_CONNECT_BUDGET`, or a logon after
+  `TINYSTEAM_LOGON_BUDGET`, counts as one of those. A logon Steam refuses is reported with Steam's
+  answer - the extended one where the answer carries it - and `m_bStillRetrying` set as well,
+  unless the answer is one the real client does not reconnect after: a refusal of the account or of
+  a login token, `RateLimitExceeded`, and `InvalidName` the second time. Nothing more is tried then
+  until the engine calls `LogOn` again.
+- `SteamServersDisconnected_t` when a logon is lost: with `NoConnection` for a connection that
+  dropped, with Steam's reason when Steam logged the server off. The real client reconnects after
+  it without another word, unless the reason is one of those it does not reconnect after.
+- `GSPolicyResponse_t` for every answer Steam gives to the logon status, with the server's secure
+  flag - the same answer twice included.
 
 ## Server browser
 
@@ -73,7 +96,7 @@ told Steam.
   list, and the real client sends none for a server the engine does not advertise.
 - The logon status (`GSServerType`) goes out once per logon, as in the real client, followed by the
   users that connected before the logon (`GSPlayerList`). Its flags are the engine's, with
-  `Dedicated`, `Passworded` and `Linux` on top.
+  `Dedicated` and `Passworded` added as the server is, and `Linux` where it runs on Linux.
 - A shared query socket (`MASTERSERVERUPDATERPORT_USEGAMESOCKETSHARE`, what GoldSrc passes) is
   reported as the game port. Sent as it is, every server browser would query port 65535.
 - No address is sent. Steam lists the server under the address its connection comes from; the IP
