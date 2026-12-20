@@ -56,6 +56,9 @@ and the hard bounds of the core are cache variables as well; see [Build-time con
   a sender beyond the queue of replies.
 - The waits between two connection attempts are this shim's own (see [Connection](#connection)); the
   real client draws them at random from a table of its own.
+- **The CMs are reached over TCP only.** The list the Web API gives the real client names websocket CMs
+  and no netfilter ones, and the real client falls back to those. This shim relies on the
+  netfilter CMs the Web API still lists to a request that names no launcher (see [Connection](#connection)).
 
 ## Connection
 
@@ -77,6 +80,13 @@ what the real client's callbacks say:
   it without another word, unless the reason is one of those it does not reconnect after.
 - `GSPolicyResponse_t` for every answer Steam gives to the logon status, with the server's secure
   flag - the same answer twice included.
+
+The CMs are connected to over TCP. Their addresses come from the cache file (`TINYSTEAM_CMLIST`), or,
+on a machine that has none, from the eight the real client carries built in until the Web API has named a
+list. That list is asked for the way the real client asks when it has no CM cached,
+`ISteamDirectory/GetCMList`, whose `serverlist` is the netfilter CMs; a list from the Web API is asked for
+again after `TINYSTEAM_CMLIST_MAXAGE`. The request never holds up a logon: it runs in the background and
+its list replaces what the attempts draw from.
 
 ## Server browser
 
@@ -150,8 +160,8 @@ What the engine hears is what the real client's callbacks say:
 | `TINYSTEAM_LOG` | Log file path; no log is written when unset |
 | `TINYSTEAM_LOG_FAILURES` | Consecutive write failures after which the log file is given up on, default `3` (1..100) |
 | `TINYSTEAM_APPID` | Overrides the AppID (default: `steam_appid.txt`, `SteamAppId`, `SteamGameId`) |
-| `TINYSTEAM_CMLIST` | CM list cache file (default `…/TinySteamClient/cmlist.bin`); without a usable cache the list is fetched from the Web API in the background |
-| `TINYSTEAM_CMLIST_OFFLINE` | Non-zero: never fetch the CM list from the Web API. Only the cache file is used, so without one no CM is ever reached |
+| `TINYSTEAM_CMLIST` | CM list cache file (default `…/TinySteamClient/cmlist.bin`); without a usable cache the eight CMs the real client carries built in serve until the Web API has named a list |
+| `TINYSTEAM_CMLIST_OFFLINE` | Non-zero: never ask the Web API for the CM list. The cache file is all there is beyond the eight built-in CMs |
 | `TINYSTEAM_CMLIST_MAXAGE` | Hours before the cached CM list is refreshed from the Web API, default `24` (1..8760) |
 | `TINYSTEAM_WEBAPI_TIMEOUT` | Seconds one Web API request may take, default `8` (1..120) |
 | `TINYSTEAM_WEBAPI_ADDR_TIMEOUT` | Seconds one address of the Web API host may take, default `4` (1..120, never more than `TINYSTEAM_WEBAPI_TIMEOUT`) |

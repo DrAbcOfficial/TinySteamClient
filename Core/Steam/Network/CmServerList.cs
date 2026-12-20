@@ -10,20 +10,19 @@ namespace TinySteamClient.Steam.Network;
 /// The CM endpoints the backend connects to, shared by every session of the process.
 /// </summary>
 /// <remarks>
-/// Starting a session never waits for Steam's Web API: the list comes from the cache file, or is
-/// empty when there is none, and the logon goes ahead with it. The Web API is asked in the
-/// background and the list is installed once an answer has arrived; until then an attempt finds no
-/// endpoint and fails at once, and the next one after the refresh connects. On some networks the
-/// Web API is reachable only intermittently - it sits behind a CDN whose edge servers are not all
-/// equally reachable - so the request below starts with a different address on every attempt and
-/// tries the others in turn.
+/// Starting a session never waits for Steam's Web API: the list comes from the cache file, or from
+/// the eight CMs the real client carries built in when there is none, and the logon goes ahead with
+/// it. The Web API is asked in the background and the list is installed once an answer has arrived.
+/// On some networks the Web API is reachable only intermittently - it sits behind a CDN whose edge
+/// servers are not all equally reachable - so the request below starts with a different address on
+/// every attempt and tries the others in turn.
 /// </remarks>
 internal sealed class CmServerList : IServerListProvider
 {
     /// <summary>How long a list is used as it is before the Web API is asked again (TINYSTEAM_CMLIST_MAXAGE, in hours).</summary>
     public static readonly TimeSpan RefreshAfter = TimeSpan.FromHours(Math.Clamp(Runtime.GetEnvInt("TINYSTEAM_CMLIST_MAXAGE", 24), 1, 8760));
 
-    /// <summary>TINYSTEAM_CMLIST_OFFLINE: never ask the Web API. The cache file is all there is, so without one no CM is ever reached.</summary>
+    /// <summary>TINYSTEAM_CMLIST_OFFLINE: never ask the Web API. The list is then the cache file's, or the built-in eight when there is none.</summary>
     private static readonly bool s_offline = Runtime.GetEnvInt("TINYSTEAM_CMLIST_OFFLINE", 0) != 0;
 
     /// <summary>TINYSTEAM_WEBAPI_TIMEOUT: how long one request to the Web API may take, in seconds.</summary>
@@ -38,6 +37,25 @@ internal sealed class CmServerList : IServerListProvider
 
     /// <summary>TINYSTEAM_WEBAPI_ATTEMPTS: how often the Web API is asked before a refresh is given up on.</summary>
     private static readonly int Attempts = Math.Clamp(Runtime.GetEnvInt("TINYSTEAM_WEBAPI_ATTEMPTS", 3), 1, 10);
+
+    /// <summary>
+    /// The netfilter (TCP) CMs of the public universe that steamclient64.dll carries built in, in
+    /// their order there. A game server that has no cached list connects to these until the Web API
+    /// has answered; the real client connects to them when it has none cached and the Web API does
+    /// not answer. They are not written to the cache file: a list is kept for a day only once Steam
+    /// has named it.
+    /// </summary>
+    private static readonly ServerRecord[] s_builtIn =
+    [
+        ServerRecord.CreateServer("162.254.193.102", 27017, ProtocolTypes.Tcp),
+        ServerRecord.CreateServer("162.254.193.74", 27017, ProtocolTypes.Tcp),
+        ServerRecord.CreateServer("162.254.192.74", 27017, ProtocolTypes.Tcp),
+        ServerRecord.CreateServer("162.254.192.75", 27017, ProtocolTypes.Tcp),
+        ServerRecord.CreateServer("162.254.192.71", 27017, ProtocolTypes.Tcp),
+        ServerRecord.CreateServer("162.254.192.87", 27017, ProtocolTypes.Tcp),
+        ServerRecord.CreateServer("162.254.195.66", 27017, ProtocolTypes.Tcp),
+        ServerRecord.CreateServer("162.254.195.71", 27017, ProtocolTypes.Tcp),
+    ];
 
     private static readonly CmServerList s_instance = new(DefaultPath());
 
@@ -68,9 +86,9 @@ internal sealed class CmServerList : IServerListProvider
         }
         else
         {
-            // Older than anything, so that the first session asks the Web API.
-            current = new State([], DateTime.MinValue);
-            Runtime.Log($"CM server list: no cache at {path}, the Web API is asked for one");
+            // Dated before anything, so that every session asks the Web API until it has answered.
+            current = new State(s_builtIn, DateTime.MinValue);
+            Runtime.Log($"CM server list: no cache at {path}; the {s_builtIn.Length} built-in CMs serve until the Web API has answered");
         }
 
         if (s_offline)
@@ -165,6 +183,8 @@ internal sealed class CmServerList : IServerListProvider
                     }
                 }
             }
+
+            Runtime.Log($"CM server list: the Web API did not answer in {Attempts} attempt(s); the list stays as it is");
         }
         catch (OperationCanceledException)
         {
@@ -187,23 +207,50 @@ internal sealed class CmServerList : IServerListProvider
         }
     }
 
+    /// <summary>
+    /// One request to the Web API: ISteamDirectory/GetCMList, the call the real client makes when it
+    /// has no CM cached, whose serverlist is the netfilter (TCP) CMs. SteamKit's own directory
+    /// request is not used: it asks GetCMListForConnect, which answers with websocket CMs only, as
+    /// does GetCMList once a launcher type is named.
+    /// </summary>
     private static async Task<IReadOnlyCollection<ServerRecord>> FetchAsync(int attempt, CancellationToken token)
     {
-        // SteamKit's own directory request, with an HttpClient that gives up quickly and starts
-        // with a different one of the host's addresses on every attempt.
+        // SteamKit's Web API client, with an HttpClient that gives up quickly and starts with a
+        // different one of the host's addresses on every attempt.
         SteamConfiguration configuration = SteamConfiguration.Create(b => b
-            .WithDirectoryFetch(true)
-            .WithCellID(0)
-            .WithProtocolTypes(ProtocolTypes.Tcp)
             .WithHttpClientFactory(_ => CreateHttpClient(attempt)));
 
-        IReadOnlyCollection<ServerRecord> list = await SteamDirectory.LoadAsync(configuration, token).ConfigureAwait(false);
+        WebAPI.AsyncInterface directory = configuration.GetAsyncWebAPIInterface("ISteamDirectory");
+        // SteamKit hands the client out with a timeout of its own, a hundred seconds.
+        directory.Timeout = RequestTimeout;
 
-        // The answer mixes "netfilter" (TCP) and websocket entries; this core speaks TCP only.
-        List<ServerRecord> tcp = [.. list
-            .Where(record => (record.ProtocolTypes & ProtocolTypes.Tcp) != 0)
-            .Select(record => ServerRecord.CreateServer(record.GetHost(), record.GetPort(), ProtocolTypes.Tcp))];
+        // Cell 0: a game server knows no cell. The real client sends the one it was told at logon.
+        Dictionary<string, object?> arguments = new() { ["cellid"] = 0u };
+        KeyValue response = await directory.CallAsync(HttpMethod.Get, "GetCMList", version: 1, arguments).ConfigureAwait(false);
+        // The call cannot be stopped; an answer nobody waits for any more is dropped here.
+        token.ThrowIfCancellationRequested();
+
+        if (response["result"].AsInteger(0) != 1)
+        {
+            throw new Exception($"the Web API answered result {response["result"].AsInteger(0)}: {response["message"].AsString()}");
+        }
+
+        // The answer names the websocket CMs next to the netfilter ones; this core speaks TCP only.
+        List<ServerRecord> tcp = [.. response["serverlist"].Children
+            .Select(entry => TcpServerOf(entry.Value))
+            .OfType<ServerRecord>()];
         return tcp.Count > 0 ? tcp : throw new Exception("the Web API listed no TCP servers");
+    }
+
+    /// <summary>An address of the Web API's server list, "ip:port", as a TCP record; null for anything else.</summary>
+    private static ServerRecord? TcpServerOf(string? address)
+    {
+        if (!ServerRecord.TryCreateSocketServer(address ?? string.Empty, out ServerRecord? parsed))
+        {
+            return null;
+        }
+
+        return ServerRecord.CreateServer(parsed!.GetHost(), parsed.GetPort(), ProtocolTypes.Tcp);
     }
 
     private static HttpClient CreateHttpClient(int attempt)
