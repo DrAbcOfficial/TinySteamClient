@@ -80,6 +80,29 @@ The address Steam hands out is where the server browser queries over UDP, so the
 be reachable from the internet: a server behind NAT needs a forward for it, and without a public
 address it is there for Favorites on the LAN only.
 
+## Players
+
+A user that connects with a GoldSrc / Source connect blob is reported to Steam the way the real
+client reports it: with `GSUserPlaying`, carrying the user's SteamID, the address it connected from
+and its 20-byte game connect token, while the server is logged on - and otherwise with the
+`GSPlayerList` that follows the next logon. `SendUserDisconnect` sends `GSDisconnectNotice`. The
+certificate in the blob is checked locally first (Valve's signature, the app id, the expiry), and a
+token is good once.
+
+What the engine hears is what the real client's callbacks say:
+
+- `GSClientApprove_t` when Steam approves the user, and nothing else.
+- `GSClientDeny_t` when Steam denies the user - unless the engine named the server private
+  (`k_eSteamServerFlagPrivate`) - and for a user Steam has said nothing about for five minutes,
+  with `SteamValidationStalled`.
+- A blob that is refused is reported through `GSClientDeny_t` with `NotLoggedOn` only to an engine
+  that handed it over without asking for a SteamID; one that asked gets `false` and nothing else.
+  A blob that is not even laid out like one is refused without a word.
+- A ticket handed to `BeginAuthSession` goes to Steam in a `ClientAuthList` that is held back a
+  second, to gather the tickets of everyone joining at once. The verdict is
+  `ValidateAuthTicketResponse_t`, with the owner, once Steam's state for the ticket is past its
+  pending ones.
+
 ## Environment variables
 
 | Variable | Purpose |
@@ -97,8 +120,6 @@ address it is there for Favorites on the LAN only.
 | `TINYSTEAM_CONNECT_BUDGET` | Seconds a connection attempt may take before the pump gives up on it, default `30` (1..600) |
 | `TINYSTEAM_LOGON_BUDGET` | Seconds a logon may take before the pump gives up on it, default `30` (1..600) |
 | `TINYSTEAM_RETRY_MAX` | Longest wait between two connection attempts in seconds, default `300` (1..3600) |
-| `TINYSTEAM_TICKET_MODE` | What goes into the ticket field: `0` the whole blob (default), `1` length-prefixed token, `2` token only |
-| `TINYSTEAM_TICKET_TYPE` | `CMsgAuthTicket.ticket_type`, default `0` |
 | `TINYSTEAM_TRACE_MSGS` | `1` = log every message Steam sends |
 | `TINYSTEAM_A2S_ALWAYS` | Answer A2S even before advertising |
 | `TINYSTEAM_A2S_LEGACY` | Use the GoldSrc `'m'` layout for A2S_INFO |

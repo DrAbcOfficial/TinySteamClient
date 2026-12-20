@@ -62,6 +62,28 @@ internal sealed partial class GameServerSession
     /// <summary>Largest ticket handed to BeginAuthSession.</summary>
     public const int MaxTicketBytes = BuildConstants.MaxTicketBytes;
 
+    /// <summary>
+    /// How long Steam has to rule on a user that connected with a connect blob. The real client
+    /// looks every ten seconds, and reports every user still without a verdict after five minutes.
+    /// </summary>
+    public const int LegacyVerdictMilliseconds = 300_000;
+
+    /// <summary>Where Steam is on a user that connected with a connect blob.</summary>
+    internal enum ConnectVerdict
+    {
+        /// <summary>Not a user with a connect blob: a bot.</summary>
+        None,
+
+        /// <summary>Waiting for GSClientApprove_t or GSClientDeny_t.</summary>
+        Pending,
+
+        /// <summary>Approved: the user is playing.</summary>
+        Approved,
+
+        /// <summary>Reported to the engine as SteamValidationStalled; its disconnect is what removes the user.</summary>
+        Stalled,
+    }
+
     /// <summary>The player record behind each SteamID the game told us about.</summary>
     private sealed class Player
     {
@@ -69,10 +91,13 @@ internal sealed partial class GameServerSession
         public string Name = string.Empty;
         public int Score;
 
-        /// <summary>Where a user with a connect blob connected from, and the token it brought: what
-        /// GSUserPlaying and GSPlayerList carry of it. Neither for a bot.</summary>
+        /// <summary>A user that connected with a connect blob: where it connected from and the token
+        /// it brought, which GSUserPlaying and GSPlayerList carry; when it connected, in
+        /// milliseconds of the session's clock; and where Steam is on it.</summary>
         public uint Ip;
         public byte[] Token = [];
+        public long ConnectedAtMilliseconds;
+        public ConnectVerdict Verdict;
     }
 
     public CallbackQueue Callbacks { get; } = new(Runtime.HSteamUser);
@@ -131,6 +156,9 @@ internal sealed partial class GameServerSession
 
     /// <summary>The flags of InitGameServer. They go into the logon status as the engine handed them.</summary>
     private uint engineFlags;
+
+    /// <summary>k_ESteamServerFlagPrivate of the engine's flags: a server named so is not told of the users Steam denies.</summary>
+    private const uint PrivateFlag = 0x20;
     private string version = string.Empty;
     private string gameDescription = string.Empty;
     private string modDir = string.Empty;
@@ -539,9 +567,8 @@ internal sealed partial class GameServerSession
         if (!connected)
         {
             // The SDK has no "not connected" result here; the verdict callback carries it instead
-            // (UserNotConnectedToSteam). Queued outside the lock: posting one allocates and takes
-            // the callback queue's own lock.
-            PostValidateAuthTicket(steamId, EAuthSessionResponse.UserNotConnectedToSteam, 0);
+            // (UserNotConnectedToSteam).
+            OnTicketDropped(steamId);
             return EBeginAuthSessionResultOK;
         }
 
@@ -550,7 +577,7 @@ internal sealed partial class GameServerSession
             // The backend went away between the check above and the hand-over: nobody will ask
             // Steam about this ticket, so the caller gets the verdict a ticket dropped while not
             // logged on gets. The session itself stays the engine's to close, as the SDK has it.
-            PostVerdict(steamId, EAuthSessionResponse.UserNotConnectedToSteam, 0);
+            OnTicketDropped(steamId);
         }
 
         return EBeginAuthSessionResultOK;
@@ -563,6 +590,12 @@ internal sealed partial class GameServerSession
             authSessions.Remove(steamId);
             verdictSubscribers.Remove(steamId);
         }
+
+        // An anonymous game server account is a bot, and for a bot the real client's EndAuthSession is its SendUserDisconnect.
+        if (((steamId >> 52) & 0xF) == (uint)EAccountType.AnonGameServer)
+        {
+            SendUserDisconnect(steamId);
+        }
     }
 
     public bool RequestUserGroupStatus(ulong user, ulong group)
@@ -573,9 +606,12 @@ internal sealed partial class GameServerSession
 
     /// <summary>
     /// The GoldSrc / Source connect blob. On success the SteamID is trusted for the connection and
-    /// the token goes to Steam, whose verdict arrives as GSClientApprove_t or GSClientDeny_t.
+    /// the token goes to Steam as GSUserPlaying, whose verdict arrives as GSClientApprove_t or
+    /// GSClientDeny_t. The engine may hand the blob over without asking for the SteamID
+    /// (<paramref name="steamIdWanted"/> false): the real client then reports a blob whose
+    /// certificate is at fault to the engine itself, as GSClientDeny_t with reason NotLoggedOn.
     /// </summary>
-    public bool SendUserConnectAndAuthenticate(uint clientIp, ReadOnlySpan<byte> blob, out ulong steamId)
+    public bool SendUserConnectAndAuthenticate(uint clientIp, ReadOnlySpan<byte> blob, out ulong steamId, bool steamIdWanted)
     {
         steamId = 0;
         if (blob.IsEmpty || blob.Length > MaxBlobBytes)
@@ -583,21 +619,27 @@ internal sealed partial class GameServerSession
             return false;
         }
 
-        if (!LegacyTicket.TryParse(blob, out LegacyTicket ticket, out string error))
+        if (!LegacyTicket.TryParse(blob, out LegacyTicket ticket, out string error, out LegacyTicket.Rejection rejection))
         {
             Runtime.Log($"SendUserConnectAndAuthenticate: rejected ({error})");
+            if (rejection == LegacyTicket.Rejection.Certificate)
+            {
+                PostConnectDenied(steamIdWanted);
+            }
+
             return false;
         }
 
-        string? rejection = CheckTicket(ticket);
-        if (rejection == null && IsReplayedToken(ticket))
+        string? rejectionText = CheckTicket(ticket);
+        if (rejectionText == null && IsReplayedToken(ticket))
         {
-            rejection = "token was already used";
+            rejectionText = "token was already used";
         }
 
-        if (rejection != null)
+        if (rejectionText != null)
         {
-            Runtime.Log($"SendUserConnectAndAuthenticate: rejected ({rejection}) steamID={ticket.SteamID:X17}");
+            Runtime.Log($"SendUserConnectAndAuthenticate: rejected ({rejectionText}) steamID={ticket.SteamID:X17}");
+            PostConnectDenied(steamIdWanted);
             return false;
         }
 
@@ -612,11 +654,18 @@ internal sealed partial class GameServerSession
             steamId = ticket.SteamID;
 
             // The real client keeps the address and the token with the user: both go to Steam for it.
-            players[ticket.SteamID] = new Player { ConnectedAt = Stopwatch.GetTimestamp(), Ip = clientIp, Token = ticket.Token };
+            players[ticket.SteamID] = new Player
+            {
+                ConnectedAt = Stopwatch.GetTimestamp(),
+                Ip = clientIp,
+                Token = ticket.Token,
+                ConnectedAtMilliseconds = NowMilliseconds,
+                Verdict = ConnectVerdict.Pending,
+            };
         }
 
-        Runtime.Log($"SendUserConnectAndAuthenticate: steamID={ticket.SteamID:X17} app={ticket.AppId} from {FormatAddress(clientIp)}, handing ticket to Steam");
-        if (target == null || !target.SubmitTicket(ticket))
+        Runtime.Log($"SendUserConnectAndAuthenticate: steamID={ticket.SteamID:X17} app={ticket.AppId} from {FormatAddress(clientIp)}, handing token to Steam");
+        if (target == null || !target.SubmitConnect(ticket.SteamID, clientIp, ticket.Token))
         {
             // The backend went away between the check above and the hand-over. Take the connection
             // back out: nothing would ever disconnect it, and the player count would keep it.
@@ -626,6 +675,51 @@ internal sealed partial class GameServerSession
         }
 
         return true;
+    }
+
+    /// <summary>
+    /// The users Steam has not ruled on although it has had <see cref="LegacyVerdictMilliseconds"/>
+    /// to, as the real client's ten-second check finds them: each is reported to the engine as
+    /// SteamValidationStalled, once - its record is marked, and stays until the engine lets the
+    /// user go.
+    /// </summary>
+    public void ReportStalledVerdicts()
+    {
+        long now = NowMilliseconds;
+        ulong[] stalled;
+        lock (sync)
+        {
+            List<ulong> stalledList = new();
+            foreach (KeyValuePair<ulong, Player> entry in players)
+            {
+                if (entry.Value.Verdict == ConnectVerdict.Pending && entry.Value.ConnectedAtMilliseconds + LegacyVerdictMilliseconds < now)
+                {
+                    entry.Value.Verdict = ConnectVerdict.Stalled;
+                    stalledList.Add(entry.Key);
+                }
+            }
+
+            stalled = stalledList.ToArray();
+        }
+
+        // Outside the lock: posting one allocates and takes the callback queue's own lock.
+        foreach (ulong steamId in stalled)
+        {
+            PostDeny(steamId, EDenyReason.SteamValidationStalled, string.Empty);
+        }
+    }
+
+    /// <summary>
+    /// What the real client does about a connect blob it refuses when the engine handed it over
+    /// without asking for a SteamID: the engine is told through GSClientDeny_t, with no SteamID to
+    /// name and NotLoggedOn for the reason. An engine that asked gets its answer from the return.
+    /// </summary>
+    private void PostConnectDenied(bool steamIdWanted)
+    {
+        if (!steamIdWanted)
+        {
+            PostDeny(0, EDenyReason.NotLoggedOn, string.Empty);
+        }
     }
 
     /// <summary>Same shape the real client hands out: universe Public, AnonGameServer, instance 1, sequential account.</summary>
@@ -644,11 +738,24 @@ internal sealed partial class GameServerSession
         }
     }
 
+    /// <summary>
+    /// A user leaves. One that connected with a connect blob is reported to Steam as gone
+    /// (GSDisconnectNotice); a user with an open auth session is let go as EndAuthSession lets it
+    /// go, which is what the real client does for it here while telling the engine it should have.
+    /// </summary>
     public void SendUserDisconnect(ulong steamId)
     {
+        bool wasUser;
         lock (sync)
         {
-            players.Remove(steamId);
+            authSessions.Remove(steamId);
+            verdictSubscribers.Remove(steamId);
+            wasUser = players.Remove(steamId, out Player? player) && player.Token.Length != 0;
+        }
+
+        if (wasUser)
+        {
+            Volatile.Read(ref backend)?.SubmitDisconnect(steamId);
         }
     }
 

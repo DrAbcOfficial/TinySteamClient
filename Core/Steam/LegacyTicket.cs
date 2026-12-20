@@ -59,9 +59,30 @@ internal sealed class LegacyTicket
     /// <summary>The complete blob as the client sent it.</summary>
     public byte[] Blob { get; init; } = [];
 
+    /// <summary>
+    /// Why a blob is refused, as far as the real client distinguishes: one that is not even laid
+    /// out like a connect blob it answers quietly, and one whose certificate is at fault it also
+    /// reports to an engine that handed the blob over without asking for a SteamID.
+    /// </summary>
+    public enum Rejection
+    {
+        /// <summary>Not refused.</summary>
+        None,
+
+        /// <summary>The length fields do not add up: there is no certificate to judge.</summary>
+        Layout,
+
+        /// <summary>There is a certificate, and it is not one this server can accept.</summary>
+        Certificate,
+    }
+
     public static bool TryParse(ReadOnlySpan<byte> blob, out LegacyTicket ticket, out string error)
+        => TryParse(blob, out ticket, out error, out _);
+
+    public static bool TryParse(ReadOnlySpan<byte> blob, out LegacyTicket ticket, out string error, out Rejection rejection)
     {
         ticket = null!;
+        rejection = Rejection.Layout;
 
         // The length fields in front of the token and of the certificate.
         const int BlobHeaderLength = 4 + TokenLength + 4;
@@ -72,8 +93,11 @@ internal sealed class LegacyTicket
             return false;
         }
 
+        // From here on there is a certificate, and anything wrong is wrong with it.
+
         // The certificate follows whole: anything shorter than a bare header with its signature is
         // not one, and longer than the rest of the blob it cannot be.
+        rejection = Rejection.Certificate;
         uint certificateLength = BinaryPrimitives.ReadUInt32LittleEndian(blob[(BlobHeaderLength - 4)..]);
         int certificateMinLength = CertificateHeaderMinLength + SignatureLength;
         if (certificateLength < certificateMinLength || certificateLength > blob.Length - BlobHeaderLength)
@@ -119,6 +143,7 @@ internal sealed class LegacyTicket
         };
 
         error = string.Empty;
+        rejection = Rejection.None;
         return true;
     }
 }

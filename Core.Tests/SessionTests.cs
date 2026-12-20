@@ -55,9 +55,9 @@ internal static class SessionTests
             Check.Equal(1, session.BeginAuthSession(new byte[GameServerSession.MaxTicketBytes + 1], Player), "an oversized ticket");
 
             // Connect blobs: nothing here carries a signature by Valve.
-            Check.False(session.SendUserConnectAndAuthenticate(Sender, [], out _), "an empty blob");
-            Check.False(session.SendUserConnectAndAuthenticate(Sender, new byte[GameServerSession.MaxBlobBytes + 1], out _), "an oversized blob");
-            Check.False(session.SendUserConnectAndAuthenticate(Sender, new byte[202], out ulong id), "an unsigned blob");
+            Check.False(session.SendUserConnectAndAuthenticate(Sender, [], out _, steamIdWanted: true), "an empty blob");
+            Check.False(session.SendUserConnectAndAuthenticate(Sender, new byte[GameServerSession.MaxBlobBytes + 1], out _, steamIdWanted: true), "an oversized blob");
+            Check.False(session.SendUserConnectAndAuthenticate(Sender, new byte[202], out ulong id, steamIdWanted: true), "an unsigned blob");
             Check.Equal(0ul, id, "no SteamID for a rejected blob");
         });
     }

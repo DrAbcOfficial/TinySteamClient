@@ -155,7 +155,12 @@ TINYSTEAM_API void TINYSTEAM_CONV TinySteam_GS_GetPublicIP(TinySteamIPAddress* o
 TINYSTEAM_API int32_t TINYSTEAM_CONV TinySteam_GS_HandleIncomingPacket(const void* pData, int32_t cbData, uint32_t srcIP, uint16_t srcPort);
 TINYSTEAM_API int32_t TINYSTEAM_CONV TinySteam_GS_GetNextOutgoingPacket(void* pOut, int32_t cbMaxOut, uint32_t* pNetAdr, uint16_t* pPort);
 
-/* The GoldSrc / Source engine connect blob. Returns 0, and leaves *pSteamIDUser at 0, when rejected. */
+/*
+ * The GoldSrc / Source engine connect blob. Returns 0, and leaves *pSteamIDUser at 0, when
+ * rejected. pSteamIDUser may be NULL, as the engine's may be: a blob whose certificate is at
+ * fault is then reported through GSClientDeny_t, which is what the real client does when it was
+ * given no SteamID to fill in.
+ */
 TINYSTEAM_API int32_t TINYSTEAM_CONV TinySteam_GS_SendUserConnectAndAuthenticate(
     uint32_t unIPClient, const void* pvAuthBlob, uint32_t cubAuthBlobSize, uint64_t* pSteamIDUser);
 TINYSTEAM_API uint64_t TINYSTEAM_CONV TinySteam_GS_CreateUnauthenticatedUserConnection(void);

@@ -162,41 +162,82 @@ internal sealed partial class GameServerSession
         Callbacks.Post(CallbackId.GSPolicyResponse, payload);
     }
 
+    /// <summary>
+    /// Steam approves a user: GSClientApprove_t, and nothing else. A user that came in through
+    /// BeginAuthSession has its verdict reported as ValidateAuthTicketResponse_t, from
+    /// ClientTicketAuthComplete; this one only says that its record is approved.
+    /// </summary>
     public void OnClientApproved(ulong clientSteamId, ulong ownerSteamId)
     {
-        // GSClientApprove_t
+        lock (sync)
+        {
+            if (players.TryGetValue(clientSteamId, out Player? player))
+            {
+                player.Verdict = ConnectVerdict.Approved;
+            }
+        }
+
         Span<byte> payload = stackalloc byte[16];
         PayloadWriter writer = new(payload);
         writer.Write(clientSteamId);
         writer.Write(ownerSteamId);
         Callbacks.Post(CallbackId.GSClientApprove, writer.Finish());
-        PostVerdict(clientSteamId, EAuthSessionResponse.OK, ownerSteamId);
     }
 
+    /// <summary>
+    /// Steam denies a user (GSDeny): GSClientDeny_t unless the engine named the server private,
+    /// 0x20 of its flags - a LAN server is not told - and the user's record goes either way.
+    /// </summary>
     public void OnClientDenied(ulong clientSteamId, EDenyReason reason, string text)
     {
-        // GSClientDeny_t: SteamID, reason, then m_rgchOptionalText[128], which the engine logs.
+        bool report;
+        lock (sync)
+        {
+            players.Remove(clientSteamId);
+            report = (engineFlags & PrivateFlag) == 0;
+        }
+
+        if (report)
+        {
+            PostDeny(clientSteamId, reason, text);
+        }
+    }
+
+    /// <summary>GSClientDeny_t: SteamID, reason, then m_rgchOptionalText[128], which the engine logs.</summary>
+    private void PostDeny(ulong clientSteamId, EDenyReason reason, string text)
+    {
         Span<byte> payload = stackalloc byte[144];
         PayloadWriter writer = new(payload);
         writer.Write(clientSteamId);
         writer.Write((int)reason);
         writer.WriteText(text, 128);
         Callbacks.Post(CallbackId.GSClientDeny, writer.Finish());
-
-        EAuthSessionResponse response = reason switch
-        {
-            EDenyReason.NoLicense => EAuthSessionResponse.NoLicenseOrExpired,
-            EDenyReason.Cheater => EAuthSessionResponse.VACBanned,
-            EDenyReason.LoggedInElseWhere => EAuthSessionResponse.LoggedInElseWhere,
-            _ => EAuthSessionResponse.AuthTicketInvalid,
-        };
-        PostVerdict(clientSteamId, response, 0);
     }
 
-    /// <summary>Result of a BeginAuthSession ticket, delivered as ValidateAuthTicketResponse_t.</summary>
-    public void OnTicketVerdict(ulong clientSteamId, EAuthSessionResponse response)
+    /// <summary>
+    /// Nobody will ask Steam about this ticket, a game server session without a logon: the one
+    /// that handed it over gets the verdict a ticket has while Steam is off the line,
+    /// UserNotConnectedToSteam. The real client has nothing to report there, it simply sends
+    /// nothing when the time comes; a game left waiting for its verdict would wait for good.
+    /// </summary>
+    public void OnTicketDropped(ulong clientSteamId)
     {
-        PostVerdict(clientSteamId, response, 0);
+        PostVerdict(clientSteamId, EAuthSessionResponse.UserNotConnectedToSteam, 0);
+    }
+
+    /// <summary>
+    /// Where Steam is on a ticket handed to BeginAuthSession, from ClientTicketAuthComplete.
+    /// Reported as ValidateAuthTicketResponse_t only once the session has left its pending
+    /// states, as the real client reports it: only then does the response mean anything.
+    /// </summary>
+    public void OnTicketVerdict(ulong clientSteamId, EAuthSessionResponse response, uint state, ulong ownerSteamId)
+    {
+        if (state <= 2)
+        {
+            return;
+        }
+
+        PostVerdict(clientSteamId, response, ownerSteamId);
     }
 
     public void OnClientKicked(ulong clientSteamId, EDenyReason reason)

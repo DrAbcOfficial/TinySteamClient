@@ -16,6 +16,9 @@ internal static class Program
         Run("CoreApi: A2S exports", CoreApiTests.Exports);
         Run("CertificateVerifier", CertificateVerifierTests.Run);
         Run("LegacyTicket", LegacyTicketTests.Run);
+    Run("Connect blob: refusal", ConnectTests.Refusal);
+    Run("Connect blob: verdicts", ConnectTests.Verdicts);
+    Run("Connect blob: ticket verdicts", ConnectTests.TicketVerdicts);
         Run("ServerQuery: info", ServerQueryTests.Info);
         Run("ServerQuery: players and rules", ServerQueryTests.PlayersAndRules);
         Run("ServerQuery: challenge reply", ServerQueryTests.Challenge);

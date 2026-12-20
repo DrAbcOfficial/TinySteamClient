@@ -27,9 +27,19 @@ internal static class CertificateVerifier
     private static readonly BigInteger s_modulus = ReadBigEndian(Convert.FromHexString(ModulusHex));
     private static readonly BigInteger s_exponent = new(PublicExponent);
 
+    /// <summary>What stands in for Valve's key while the offline checks run: they sign their
+    /// certificates with a key of their own, as nothing they can build is signed by Valve's.
+    /// Null for the real check.</summary>
+    internal static CheckSignature? Check { get; set; }
+
+    internal delegate bool CheckSignature(ReadOnlySpan<byte> signedData, ReadOnlySpan<byte> signature, out string? reason);
+
     public static bool Verify(ReadOnlySpan<byte> signedData, ReadOnlySpan<byte> signature, out string? reason)
     {
-        return Verify(signedData, signature, s_modulus, ModulusBytes, s_exponent, out reason);
+        CheckSignature? check = Check;
+        return check != null
+            ? check(signedData, signature, out reason)
+            : Verify(signedData, signature, s_modulus, ModulusBytes, s_exponent, out reason);
     }
 
     /// <summary>The same check against a key named by the caller; the tests bring their own.</summary>

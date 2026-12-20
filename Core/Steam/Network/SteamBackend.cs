@@ -49,9 +49,14 @@ internal sealed class SteamBackend : ClientMsgHandler
     /// <summary>TINYSTEAM_RETRY_MAX: the longest wait between two attempts; the sequence above is cut off there.</summary>
     private static readonly int s_retryMaxSeconds = Math.Clamp(Runtime.GetEnvInt("TINYSTEAM_RETRY_MAX", 300), 1, 3600);
 
-    /// <summary>What goes into the ticket field for a legacy connect blob: 0 blob, 1 length-prefixed token, 2 token.</summary>
-    private static readonly int s_ticketMode = Runtime.GetEnvInt("TINYSTEAM_TICKET_MODE", 0);
-    private static readonly uint s_ticketType = unchecked((uint)Runtime.GetEnvInt("TINYSTEAM_TICKET_TYPE", 0));
+    /// <summary>
+    /// How long the real client holds a ClientAuthList back after BeginAuthSession handed it a
+    /// ticket, to gather the tickets of everyone joining in the same moment.
+    /// </summary>
+    private const int AuthListDelayMilliseconds = 1000;
+
+    /// <summary>How often the real client looks for users that connected with a connect blob and that Steam has not ruled on.</summary>
+    private const int VerdictCheckMilliseconds = 10_000;
 
     /// <summary>TINYSTEAM_TRACE_MSGS=1 logs every message Steam sends, for investigating protocol questions.</summary>
     private static readonly bool s_traceMessages = Runtime.GetEnvInt("TINYSTEAM_TRACE_MSGS", 0) != 0;
@@ -80,6 +85,24 @@ internal sealed class SteamBackend : ClientMsgHandler
     private long phaseEnteredAt;
     private long retryAt;
     private bool logOnPending;
+
+    /// <summary>The tickets handed to BeginAuthSession that have not gone out yet.</summary>
+    private readonly List<CMsgAuthTicket> pendingTickets = [];
+
+    /// <summary>Every app id the engine began a session for: every ClientAuthList names them all.</summary>
+    private readonly List<uint> authApps = [];
+
+    /// <summary>When the next ClientAuthList goes out, on the pump's clock; -1 while none waits.</summary>
+    private long authListDueAt = -1;
+
+    /// <summary>message_sequence of the last ClientAuthList. The real client counts from one.</summary>
+    private uint authListSequence;
+
+    /// <summary>The highest ticket_sequence Steam has answered with, which the real client reports back as last_request_seq_from_server.</summary>
+    private uint lastAuthSequenceFromServer;
+
+    /// <summary>When the pump next looks for users Steam has not ruled on.</summary>
+    private long nextVerdictCheckAt;
 
     public SteamBackend(GameServerSession owner, uint appId)
     {
@@ -179,18 +202,26 @@ internal sealed class SteamBackend : ClientMsgHandler
         }
     }
 
-    public bool SubmitTicket(LegacyTicket ticket) => TrySubmit(() => SendLegacyTicket(ticket));
+    /// <summary>
+    /// A user that connected with a connect blob. GSUserPlaying tells Steam of it at once while
+    /// Steam is on the line; off the line it is the GSPlayerList after the next logon that does.
+    /// </summary>
+    public bool SubmitConnect(ulong steamId, uint ip, byte[] token)
+    {
+        return TrySubmit(() => SendUserPlaying(steamId, ip, token));
+    }
 
-    /// <summary>Any ticket handed to BeginAuthSession: Steam expects it back verbatim with its CRC.</summary>
+    /// <summary>A user that connected with a connect blob left: GSDisconnectNotice tells Steam.</summary>
+    public bool SubmitDisconnect(ulong steamId) => TrySubmit(() => SendUserDisconnect(steamId));
+
+    /// <summary>
+    /// A ticket handed to BeginAuthSession. It goes out in the next ClientAuthList, which the real
+    /// client holds back a second to gather more; Steam expects the ticket back verbatim, with
+    /// its CRC.
+    /// </summary>
     public bool SubmitRawTicket(ulong steamId, byte[] ticket, uint app)
     {
-        return TrySubmit(() => SendAuthList(new CMsgAuthTicket
-        {
-            steamid = steamId,
-            gameid = app,
-            ticket_crc = Crc32.HashToUInt32(ticket),
-            ticket = ticket,
-        }, app));
+        return TrySubmit(() => QueueAuthTicket(steamId, ticket, app));
     }
 
     public bool RequestGroupStatus(ulong user, ulong group)
@@ -358,6 +389,13 @@ internal sealed class SteamBackend : ClientMsgHandler
             retryAt = 0;
         }
 
+        // The real client's ten-second look for users Steam has not ruled on runs whatever the logon state is.
+        if (now >= nextVerdictCheckAt)
+        {
+            nextVerdictCheckAt = now + VerdictCheckMilliseconds;
+            owner.ReportStalledVerdicts();
+        }
+
         if (!wantLogOn)
         {
             switch (phase)
@@ -402,6 +440,12 @@ internal sealed class SteamBackend : ClientMsgHandler
                 if (owner.TakeHeartbeatRequest())
                 {
                     SendHeartbeat();
+                }
+
+                if (authListDueAt >= 0 && now >= authListDueAt)
+                {
+                    authListDueAt = -1;
+                    SendAuthList();
                 }
 
                 break;
@@ -560,12 +604,6 @@ internal sealed class SteamBackend : ClientMsgHandler
 
             case SteamGameServer.StatusReplyCallback policy:
                 owner.OnPolicyResponse(policy.IsSecure);
-                break;
-
-            case SteamGameServer.TicketAuthCallback ticket:
-                // The answer to BeginAuthSession: reported through ValidateAuthTicketResponse_t only.
-                Runtime.Log($"Steam: ticket auth complete for {ticket.SteamID}: {ticket.AuthSessionResponse} (state {ticket.State})");
-                owner.OnTicketVerdict(ticket.SteamID.ConvertToUInt64(), ticket.AuthSessionResponse);
                 break;
         }
     }
@@ -769,43 +807,103 @@ internal sealed class SteamBackend : ClientMsgHandler
         Runtime.Log("Steam: -> AMGameServerRemove");
     }
 
-    private void SendLegacyTicket(LegacyTicket ticket)
-    {
-        byte[] payload = s_ticketMode switch
-        {
-            1 => [.. BitConverter.GetBytes(ticket.Token.Length), .. ticket.Token],
-            2 => ticket.Token,
-            _ => ticket.Blob,
-        };
-        SendAuthList(new CMsgAuthTicket
-        {
-            steamid = ticket.SteamID,
-            gameid = appId,
-            ticket_crc = Crc32.HashToUInt32(payload),
-            ticket = payload,
-            ticket_type = s_ticketType,
-        }, appId);
-        Runtime.Log($"Steam: legacy ticket for {ticket.SteamID} submitted (mode {s_ticketMode}, {payload.Length} bytes)");
-    }
-
-    /// <summary>The message a game server sends to have Steam judge tickets it was handed.</summary>
-    private void SendAuthList(CMsgAuthTicket ticket, uint app)
+    /// <summary>
+    /// GSUserPlaying, what the real client sends from SendUserConnectAndAuthenticate while it is
+    /// logged on: who is playing, where the user connected from, and the user's game connect
+    /// token - the token alone, not the certificate behind it; Steam judges the token.
+    /// </summary>
+    private void SendUserPlaying(ulong steamId, uint ip, byte[] token)
     {
         if (phase != Phase.LoggedOn || !client.IsConnected)
         {
-            Runtime.Log("Steam: ticket dropped, not logged on");
+            // Off the line nothing is sent; the user is in the GSPlayerList that follows the next logon.
+            Runtime.Log($"Steam: GSUserPlaying for {steamId} waits for a logon");
+            return;
+        }
+
+        ClientMsgProtobuf<CMsgGSUserPlaying> playing = new(EMsg.GSUserPlaying, SteamKitProtobuf.Model);
+        playing.Body.steam_id = steamId;
+        playing.Body.token = token;
+        playing.Body.public_ip = new CMsgIPAddress { v4 = ip };
+        client.Send(playing);
+        Runtime.Log($"Steam: -> GSUserPlaying: {steamId}, token {token.Length} bytes");
+    }
+
+    /// <summary>
+    /// GSDisconnectNotice, what the real client sends from SendUserDisconnect for a user that
+    /// connected with a connect blob: Steam is to stop counting the user as playing here.
+    /// </summary>
+    private void SendUserDisconnect(ulong steamId)
+    {
+        if (phase != Phase.LoggedOn || !client.IsConnected)
+        {
+            return;
+        }
+
+        ClientMsgProtobuf<CMsgGSDisconnectNotice> notice = new(EMsg.GSDisconnectNotice, SteamKitProtobuf.Model);
+        notice.Body.steam_id = steamId;
+        client.Send(notice);
+        Runtime.Log($"Steam: -> GSDisconnectNotice: {steamId}");
+    }
+
+    /// <summary>
+    /// A ticket as the real client's BeginAuthSession enters it for its ClientAuthList: a session
+    /// that is new (estate 1), with no result yet, for the pipe the engine was handed, and of the
+    /// type BeginAuthSession hands over. The send is held back by <see cref="AuthListDelayMilliseconds"/>,
+    /// and the delay starts again with every ticket.
+    /// </summary>
+    private void QueueAuthTicket(ulong steamId, byte[] ticket, uint app)
+    {
+        pendingTickets.Add(new CMsgAuthTicket
+        {
+            estate = 1,
+            eresult = 0xFFFFFFFF,
+            steamid = steamId,
+            gameid = app,
+            h_steam_pipe = (uint)Runtime.HSteamPipe,
+            ticket_crc = Crc32.HashToUInt32(ticket),
+            ticket = ticket,
+            ticket_type = 3,
+        });
+
+        if (!authApps.Contains(app))
+        {
+            authApps.Add(app);
+        }
+
+        authListDueAt = Environment.TickCount64 + AuthListDelayMilliseconds;
+    }
+
+    /// <summary>
+    /// The message a game server sends to have Steam judge the tickets it was handed. The real
+    /// client names every app it began sessions for, counts its messages from one, and reports
+    /// the highest sequence Steam has answered with.
+    /// </summary>
+    private void SendAuthList()
+    {
+        if (phase != Phase.LoggedOn || !client.IsConnected)
+        {
+            Runtime.Log($"Steam: {pendingTickets.Count} ticket(s) dropped, not logged on");
             // Whoever waits for a verdict gets one: nobody is connected to Steam on their behalf
             // (k_EAuthSessionResponseUserNotConnectedToSteam).
-            owner.OnTicketVerdict(ticket.steamid, EAuthSessionResponse.UserNotConnectedToSteam);
+            foreach (CMsgAuthTicket pending in pendingTickets)
+            {
+                owner.OnTicketDropped(pending.steamid);
+            }
+
+            pendingTickets.Clear();
             return;
         }
 
         ClientMsgProtobuf<CMsgClientAuthList> auth = new(EMsg.ClientAuthList, SteamKitProtobuf.Model);
-        auth.Body.tickets.Add(ticket);
-        auth.Body.app_ids.Add(app);
-        auth.SourceJobID = client.GetNextJobID();
+        auth.Body.tokens_left = (uint)pendingTickets.Count;
+        auth.Body.last_request_seq_from_server = lastAuthSequenceFromServer;
+        auth.Body.message_sequence = ++authListSequence;
+        auth.Body.tickets.AddRange(pendingTickets);
+        auth.Body.app_ids.AddRange(authApps);
         client.Send(auth);
-        Runtime.Log($"Steam: -> ClientAuthList: ticket {ticket.ticket.Length} bytes, type {ticket.ticket_type}, crc {ticket.ticket_crc:X8}, game {ticket.gameid}, app_ids [{string.Join(", ", auth.Body.app_ids)}]");
+        Runtime.Log($"Steam: -> ClientAuthList: {pendingTickets.Count} ticket(s), sequence {authListSequence}, type 3, game(s) [{string.Join(", ", authApps)}]");
+        pendingTickets.Clear();
     }
 
     // ---------------------------------------------------------------------------------------
@@ -821,6 +919,18 @@ internal sealed class SteamBackend : ClientMsgHandler
 
         switch (packetMsg.MsgType)
         {
+            case EMsg.ClientTicketAuthComplete:
+                {
+                    // Read here rather than through SteamKit's callback, which does not carry the
+                    // owner. The real client reports the ticket's state to the game only once it
+                    // has left its pending states, and keeps the highest sequence it has seen.
+                    CMsgClientTicketAuthComplete body = new ClientMsgProtobuf<CMsgClientTicketAuthComplete>(packetMsg, SteamKitProtobuf.Model).Body;
+                    Runtime.Log($"Steam: ticket auth complete for {body.steam_id}: {(EAuthSessionResponse)body.eauth_session_response} (state {body.estate}, sequence {body.ticket_sequence})");
+                    lastAuthSequenceFromServer = Math.Max(lastAuthSequenceFromServer, body.ticket_sequence);
+                    owner.OnTicketVerdict(body.steam_id, (EAuthSessionResponse)body.eauth_session_response, body.estate, body.owner_steam_id);
+                    break;
+                }
+
             case EMsg.ClientAuthListAck:
                 {
                     // Steam's receipt of the tickets: the CRCs it now holds for this connection.

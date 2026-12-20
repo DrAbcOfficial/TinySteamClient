@@ -265,10 +265,13 @@ public:
     SteamAPICall_t ComputeNewPlayerCompatibility(CSteamID)override { return k_uAPICallInvalid; }
     bool SendUserConnectAndAuthenticate_DEPRECATED(uint32 unIPClient, const void* pvAuthBlob, uint32 cubAuthBlobSize, CSteamID* pSteamIDUser) override
     {
+        // The core is told whether the engine asked for a SteamID: of a blob it refuses it
+        // reports one only to an engine that did not.
         uint64_t steamID = 0;
-        const bool accepted = TinySteam_GS_SendUserConnectAndAuthenticate(unIPClient, pvAuthBlob, cubAuthBlobSize, &steamID) != 0;
+        const bool accepted = TinySteam_GS_SendUserConnectAndAuthenticate(
+            unIPClient, pvAuthBlob, cubAuthBlobSize, pSteamIDUser ? &steamID : nullptr) != 0;
         if (pSteamIDUser)
-            *pSteamIDUser = SteamIDFrom(steamID);
+            *pSteamIDUser = SteamIDFrom(accepted ? steamID : 0);
         return accepted;
     }
     void SendUserDisconnect_DEPRECATED(CSteamID steamIDUser)override { TinySteam_GS_SendUserDisconnect(steamIDUser.ConvertToUint64()); }

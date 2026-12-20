@@ -316,6 +316,11 @@ internal static unsafe class CoreApi
         }
     }
 
+    /// <summary>
+    /// steamIdUser may be null, as the engine's pSteamIDUser may be. The real client reports a
+    /// blob it refuses to an engine that handed it over without a SteamID to fill in; an engine
+    /// that asked for one gets 0 back and no report.
+    /// </summary>
     [UnmanagedCallersOnly(EntryPoint = "TinySteam_GS_SendUserConnectAndAuthenticate")]
     public static int SendUserConnectAndAuthenticate(uint clientIp, nint blob, uint blobSize, ulong* steamIdUser)
     {
@@ -333,7 +338,7 @@ internal static unsafe class CoreApi
         {
             GameServerSession? session = Runtime.GameServer;
             if (session == null
-                || !session.SendUserConnectAndAuthenticate(clientIp, new ReadOnlySpan<byte>((void*)blob, (int)blobSize), out ulong steamId))
+                || !session.SendUserConnectAndAuthenticate(clientIp, new ReadOnlySpan<byte>((void*)blob, (int)blobSize), out ulong steamId, steamIdUser != null))
             {
                 return 0;
             }
