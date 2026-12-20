@@ -369,6 +369,56 @@ public:
 
 #define STEAMGAMESERVER_INTERFACE_VERSION "SteamGameServer015"
 
+// SteamGameServer016 is not the next row of appended methods: the six deprecated ones at the end
+// of SteamGameServer015 are gone and RestrictPlayersToSteamClan is new, so it is a class with a
+// vtable of its own. No public Steamworks SDK declares the interface yet; the methods it shares
+// with SteamGameServer015 are declared as they are there.
+class ISteamGameServer016
+{
+public:
+    virtual bool InitGameServer(uint32 unIP, uint16 usGamePort, uint16 usQueryPort, uint32 unFlags, AppId_t nGameAppId, const char* pchVersionString) = 0;
+    virtual void SetProduct(const char* pszProduct) = 0;
+    virtual void SetGameDescription(const char* pszGameDescription) = 0;
+    virtual void SetModDir(const char* pszModDir) = 0;
+    virtual void SetDedicatedServer(bool bDedicated) = 0;
+    virtual void LogOn(const char* pszToken) = 0;
+    virtual void LogOnAnonymous() = 0;
+    virtual void LogOff() = 0;
+    virtual bool BLoggedOn() = 0;
+    virtual bool BSecure() = 0;
+    virtual CSteamID GetSteamID() = 0;
+    virtual bool WasRestartRequested() = 0;
+    virtual void SetMaxPlayerCount(int cPlayersMax) = 0;
+    virtual void SetBotPlayerCount(int cBotplayers) = 0;
+    virtual void SetServerName(const char* pszServerName) = 0;
+    virtual void SetMapName(const char* pszMapName) = 0;
+    virtual void SetPasswordProtected(bool bPasswordProtected) = 0;
+    virtual void SetSpectatorPort(uint16 unSpectatorPort) = 0;
+    virtual void SetSpectatorServerName(const char* pszSpectatorServerName) = 0;
+    virtual void ClearAllKeyValues() = 0;
+    virtual void SetKeyValue(const char* pKey, const char* pValue) = 0;
+    virtual void SetGameTags(const char* pchGameTags) = 0;
+    virtual void SetGameData(const char* pchGameData) = 0;
+    virtual void SetRegion(const char* pszRegion) = 0;
+    virtual void SetAdvertiseServerActive(bool bActive) = 0;
+    virtual HAuthTicket GetAuthSessionTicket(void* pTicket, int cbMaxTicket, uint32* pcbTicket, const SteamNetworkingIdentity* pSnid) = 0;
+    virtual EBeginAuthSessionResult BeginAuthSession(const void* pAuthTicket, int cbAuthTicket, CSteamID steamID) = 0;
+    virtual void EndAuthSession(CSteamID steamID) = 0;
+    virtual void CancelAuthTicket(HAuthTicket hAuthTicket) = 0;
+    virtual EUserHasLicenseForAppResult UserHasLicenseForApp(CSteamID steamID, AppId_t appID) = 0;
+    virtual bool RequestUserGroupStatus(CSteamID steamIDUser, CSteamID steamIDGroup) = 0;
+    virtual void GetGameplayStats() = 0;
+    virtual SteamAPICall_t GetServerReputation() = 0;
+    virtual SteamIPAddress_t GetPublicIP() = 0;
+    virtual bool HandleIncomingPacket(const void* pData, int cbData, uint32 srcIP, uint16 srcPort) = 0;
+    virtual int GetNextOutgoingPacket(void* pOut, int cbMaxOut, uint32* pNetAdr, uint16* pPort) = 0;
+    virtual bool RestrictPlayersToSteamClan(CSteamID steamIDClan) = 0;
+    virtual CSteamID CreateUnauthenticatedUserConnection() = 0;
+    virtual bool BUpdateUserData(CSteamID steamIDUser, const char* pchPlayerName, uint32 uScore) = 0;
+};
+
+#define STEAMGAMESERVER016_INTERFACE_VERSION "SteamGameServer016"
+
 // The interface the shim opens first; it hands out the other two.
 class ISteamClient
 {

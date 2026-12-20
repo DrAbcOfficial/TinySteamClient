@@ -39,6 +39,10 @@ and the hard bounds of the core are cache variables as well; see [Build-time con
 - No player-side interfaces (`ISteamUser`, `ISteamFriends`, …): they return nothing.
 - No call results: `GetAPICallResult` always reports failure, and `GetServerReputation`,
   `AssociateWithClan` and `ComputeNewPlayerCompatibility` return invalid handles.
+- `RestrictPlayersToSteamClan`, the one method `SteamGameServer016` adds, is granted and nothing
+  further happens: the real client answers it through a call result. `SteamGameServer002` to `016`
+  are served; 016 dropped six deprecated methods of 015, so it is not the same vtable with a slot
+  appended.
 - No `ISteamNetworkingSockets`, so FakeIP is unavailable.
 - `LogOn(token)` cannot redeem a logon token and is treated as an anonymous logon.
 - `SetProduct`, `SetGameData`, `SetRegion` and `SetMasterServerHeartbeatInterval` are accepted but not
@@ -130,4 +134,5 @@ buffer the engine offers to `GetNextOutgoingPacket` is dropped rather than cut, 
   Certificate signatures. Taken from the public [node-steam-crypto](https://github.com/DoctorMcKay/node-steam-crypto)
   (MIT).
 - Steamworks SDK: the declarations in `native/include/steamworks.h` are written after Valve's Steamworks SDK
-  1.65 headers; copyright Valve Corporation.
+  1.65 headers; copyright Valve Corporation. `SteamGameServer016` is the exception, which no public SDK
+  declares yet: its 39 slots are the ones `steamclient64.dll` serves.

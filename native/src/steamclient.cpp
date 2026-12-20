@@ -56,7 +56,9 @@ static_assert(offsetof(TinySteamCallbackMsg, user) == offsetof(CallbackMsg_t, m_
 // One object serves every version of an interface whose history is a row of appended methods: a
 // caller built against an older header reaches the same methods through the leading slots of the
 // vtable. Valve's own client works the same way; the ranges below are those sets, cut off at the
-// version this header declares. Anything newer or malformed is refused, and the request is logged.
+// version this header declares. SteamGameServer016 is the exception: its vtable is not an
+// extension of the others', so it gets an object of its own (CSteamGameServer016). Anything newer
+// or malformed is refused, and the request is logged.
 bool IsInterfaceVersion(const char* version, const char* name, int oldest, int newest)
 {
     if (version == nullptr)
@@ -76,7 +78,8 @@ bool IsInterfaceVersion(const char* version, const char* name, int oldest, int n
 }
 
 bool IsSteamClientVersion(const char* version) { return IsInterfaceVersion(version, "SteamClient", 6, 23); }
-bool IsGameServerVersion(const char* version) { return IsInterfaceVersion(version, "SteamGameServer", 2, 15); }
+bool IsGameServerVersion(const char* version) { return IsInterfaceVersion(version, "SteamGameServer", 2, 16); }
+bool IsGameServer016Version(const char* version) { return IsInterfaceVersion(version, "SteamGameServer", 16, 16); }
 bool IsUtilsVersion(const char* version) { return IsInterfaceVersion(version, "SteamUtils", 1, 11); }
 
 // What the shim asked for, and whether it was served.
@@ -167,7 +170,11 @@ public:
     bool IsRunningUnderProton() override { return false; }
 };
 
-class CSteamGameServer final : public ISteamGameServer
+// The methods that SteamGameServer015 and SteamGameServer016 have in common, written once. Both
+// interface classes declare them with the same signatures, so one set of overrides serves either:
+// instantiated for one of the two, each override lands in that interface's slot for its method.
+template<class Interface>
+class CSteamGameServerMethods : public Interface
 {
 public:
     bool InitGameServer(uint32 unIP, uint16 usGamePort, uint16 usQueryPort, uint32 unFlags, AppId_t nGameAppId, const char* pchVersionString) override
@@ -240,6 +247,20 @@ public:
     {
         return TinySteam_GS_GetNextOutgoingPacket(pOut, cbMaxOut, pNetAdr, pPort);
     }
+
+    // In 015 these follow the deprecated connect and disconnect, in 016 RestrictPlayersToSteamClan.
+    CSteamID CreateUnauthenticatedUserConnection() override { return SteamIDFrom(TinySteam_GS_CreateUnauthenticatedUserConnection()); }
+    bool BUpdateUserData(CSteamID steamIDUser, const char* pchPlayerName, uint32 uScore) override
+    {
+        return TinySteam_GS_BUpdateUserData(steamIDUser.ConvertToUint64(), pchPlayerName, uScore) != 0;
+    }
+};
+
+// SteamGameServer002 to 015: the common methods, then the clan calls, the deprecated connect and
+// disconnect, and the deprecated heartbeat controls that end the 015 vtable.
+class CSteamGameServer final : public CSteamGameServerMethods<ISteamGameServer>
+{
+public:
     SteamAPICall_t AssociateWithClan(CSteamID)override { return k_uAPICallInvalid; }
     SteamAPICall_t ComputeNewPlayerCompatibility(CSteamID)override { return k_uAPICallInvalid; }
     bool SendUserConnectAndAuthenticate_DEPRECATED(uint32 unIPClient, const void* pvAuthBlob, uint32 cubAuthBlobSize, CSteamID* pSteamIDUser) override
@@ -250,19 +271,30 @@ public:
             *pSteamIDUser = SteamIDFrom(steamID);
         return accepted;
     }
-    CSteamID CreateUnauthenticatedUserConnection() override { return SteamIDFrom(TinySteam_GS_CreateUnauthenticatedUserConnection()); }
     void SendUserDisconnect_DEPRECATED(CSteamID steamIDUser)override { TinySteam_GS_SendUserDisconnect(steamIDUser.ConvertToUint64()); }
-    bool BUpdateUserData(CSteamID steamIDUser, const char* pchPlayerName, uint32 uScore) override
-    {
-        return TinySteam_GS_BUpdateUserData(steamIDUser.ConvertToUint64(), pchPlayerName, uScore) != 0;
-    }
     void SetMasterServerHeartbeatInterval_DEPRECATED(int)override {}
     void ForceMasterServerHeartbeat_DEPRECATED() override { TinySteam_GS_ForceMasterServerHeartbeat(); }
+};
+
+// SteamGameServer016: 39 slots.
+// The first 36 are SteamGameServer015's, in the same order. Then the vtable goes its own way: the
+// deprecated AssociateWithClan, ComputeNewPlayerCompatibility, SendUserConnectAndAuthenticate,
+// SendUserDisconnect and the two heartbeat methods are gone, RestrictPlayersToSteamClan is new,
+// and CreateUnauthenticatedUserConnection and BUpdateUserData follow it. A caller built against
+// 016 must not be handed the object above: past GetNextOutgoingPacket it would reach other
+// methods than it asked for.
+class CSteamGameServer016 final : public CSteamGameServerMethods<ISteamGameServer016>
+{
+public:
+    // The real client queues a job for this and reports through a call result. None are produced
+    // here, so the request is granted and goes no further.
+    bool RestrictPlayersToSteamClan(CSteamID)override { return true; }
 };
 
 // Plain objects with nothing to construct; defined here because CSteamClient hands out their addresses.
 CSteamUtils g_utils;
 CSteamGameServer g_gameServer;
+CSteamGameServer016 g_gameServer016;
 
 class CSteamClient final : public ISteamClient
 {
@@ -375,7 +407,15 @@ private:
     // The lookups themselves; the public methods log what was asked for.
     static ISteamGameServer* GameServerFor(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion)
     {
-        return OwnsSession(hSteamUser, hSteamPipe) && IsGameServerVersion(pchVersion) ? &g_gameServer : nullptr;
+        if (!OwnsSession(hSteamUser, hSteamPipe) || !IsGameServerVersion(pchVersion))
+        {
+            return nullptr;
+        }
+
+        // SteamGameServer016 has the vtable of its own class. The SDK declares this lookup as
+        // handing out ISteamGameServer whatever the version asked for, and the caller reads the
+        // pointer through the header it was built against - the version it named.
+        return IsGameServer016Version(pchVersion) ? reinterpret_cast<ISteamGameServer*>(&g_gameServer016) : &g_gameServer;
     }
 
     static ISteamUtils* UtilsFor(HSteamPipe hSteamPipe, const char* pchVersion)

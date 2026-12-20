@@ -110,6 +110,18 @@ auto shape(R (C::*method)(A...)) -> List<typename Shape<R>::type, typename Shape
     X(CreateUnauthenticatedUserConnection) X(SendUserDisconnect_DEPRECATED) X(BUpdateUserData) \
     X(SetMasterServerHeartbeatInterval_DEPRECATED) X(ForceMasterServerHeartbeat_DEPRECATED)
 
+// SteamGameServer016, in the order steamclient64.dll serves it: the first 36 of SteamGameServer015,
+// then three of its own. No public SDK declares it, so the list is its own reference below.
+#define ISTEAMGAMESERVER016_METHODS(X) \
+    X(InitGameServer) X(SetProduct) X(SetGameDescription) X(SetModDir) X(SetDedicatedServer) \
+    X(LogOn) X(LogOnAnonymous) X(LogOff) X(BLoggedOn) X(BSecure) X(GetSteamID) X(WasRestartRequested) \
+    X(SetMaxPlayerCount) X(SetBotPlayerCount) X(SetServerName) X(SetMapName) X(SetPasswordProtected) \
+    X(SetSpectatorPort) X(SetSpectatorServerName) X(ClearAllKeyValues) X(SetKeyValue) X(SetGameTags) \
+    X(SetGameData) X(SetRegion) X(SetAdvertiseServerActive) X(GetAuthSessionTicket) X(BeginAuthSession) \
+    X(EndAuthSession) X(CancelAuthTicket) X(UserHasLicenseForApp) X(RequestUserGroupStatus) \
+    X(GetGameplayStats) X(GetServerReputation) X(GetPublicIP) X(HandleIncomingPacket) X(GetNextOutgoingPacket) \
+    X(RestrictPlayersToSteamClan) X(CreateUnauthenticatedUserConnection) X(BUpdateUserData)
+
 #define ISTEAMCLIENT_METHODS(X) \
     X(CreateSteamPipe) X(BReleaseSteamPipe) X(ConnectToGlobalUser) X(CreateLocalUser) X(ReleaseUser) \
     X(GetISteamUser) X(GetISteamGameServer) X(SetLocalIPBinding) X(GetISteamFriends) X(GetISteamUtils) \
@@ -149,6 +161,7 @@ struct UtilsEndSdk : ::ISteamUtils { virtual void end() = 0; };
 struct UtilsEndHand : hand::ISteamUtils { virtual void end() = 0; };
 struct GameServerEndSdk : ::ISteamGameServer { virtual void end() = 0; };
 struct GameServerEndHand : hand::ISteamGameServer { virtual void end() = 0; };
+struct GameServer016EndHand : hand::ISteamGameServer016 { virtual void end() = 0; };
 struct ClientEndSdk : ::ISteamClient { virtual void end() = 0; };
 struct ClientEndHand : hand::ISteamClient { virtual void end() = 0; };
 
@@ -159,6 +172,7 @@ struct ClientEndHand : hand::ISteamClient { virtual void end() = 0; };
 #define UTILS_HAND(Method) HAND_SLOT(ISteamUtils, Method)
 #define GAME_SERVER_SDK(Method) SDK_SLOT(ISteamGameServer, Method)
 #define GAME_SERVER_HAND(Method) HAND_SLOT(ISteamGameServer, Method)
+#define GAME_SERVER016_HAND(Method) HAND_SLOT(ISteamGameServer016, Method)
 #define CLIENT_SDK(Method) SDK_SLOT(ISteamClient, Method)
 #define CLIENT_HAND(Method) HAND_SLOT(ISteamClient, Method)
 
@@ -169,6 +183,9 @@ const char* const utilsNames[] = { ISTEAMUTILS_METHODS(NAME) };
 const Encoding gameServerSdk[] = { ISTEAMGAMESERVER_METHODS(GAME_SERVER_SDK) };
 const Encoding gameServerHand[] = { ISTEAMGAMESERVER_METHODS(GAME_SERVER_HAND) };
 const char* const gameServerNames[] = { ISTEAMGAMESERVER_METHODS(NAME) };
+// SteamGameServer016 has no SDK side.
+const Encoding gameServer016Hand[] = { ISTEAMGAMESERVER016_METHODS(GAME_SERVER016_HAND) };
+const char* const gameServer016Names[] = { ISTEAMGAMESERVER016_METHODS(NAME) };
 const Encoding clientSdk[] = { ISTEAMCLIENT_METHODS(CLIENT_SDK) };
 const Encoding clientHand[] = { ISTEAMCLIENT_METHODS(CLIENT_HAND) };
 const char* const clientNames[] = { ISTEAMCLIENT_METHODS(NAME) };
@@ -238,6 +255,49 @@ bool checkInterface(const char* interface, const char* const (&names)[N], const 
         std::printf("%s has %zu methods in steamworks.h, %zu in the SDK\n", interface, slot(ownEnd), slot(sdkEnd));
         agreed = false;
     }
+    return agreed;
+}
+
+/// <summary>How many of SteamGameServer015's methods SteamGameServer016 keeps, in the same slots.</summary>
+constexpr size_t GameServer016SharedMethods = 36;
+
+// SteamGameServer016 against this file's own list. No public SDK declares the interface; the list
+// is the order of the real client, so what is checked is that every method sits in its
+// slot, that the first 36 are the methods SteamGameServer015 has in those slots, and that nothing
+// follows BUpdateUserData.
+bool checkGameServer016()
+{
+    constexpr size_t Count = sizeof(gameServer016Hand) / sizeof(gameServer016Hand[0]);
+    static_assert(sizeof(gameServer016Names) / sizeof(gameServer016Names[0]) == Count, "the two SteamGameServer016 lists differ in length");
+
+    bool agreed = true;
+    for (size_t i = 0; i < Count; ++i)
+    {
+        const size_t ownSlot = slot(gameServer016Hand[i]);
+        if (ownSlot != i)
+        {
+            std::printf("ISteamGameServer016::%s is vtable slot %zu in steamworks.h, not %zu\n",
+                        gameServer016Names[i], ownSlot, i);
+            agreed = false;
+        }
+
+        // SteamGameServer015's methods were checked to be in their slots above, so the same name
+        // at the same index is the same method in the same slot.
+        if (i < GameServer016SharedMethods && std::strcmp(gameServer016Names[i], gameServerNames[i]) != 0)
+        {
+            std::printf("ISteamGameServer016::%s is where steamworks.h has ISteamGameServer::%s\n",
+                        gameServer016Names[i], gameServerNames[i]);
+            agreed = false;
+        }
+    }
+
+    const size_t end = slot(encode(&GameServer016EndHand::end));
+    if (end != Count)
+    {
+        std::printf("ISteamGameServer016 has %zu methods in steamworks.h, %zu in the list of this check\n", end, Count);
+        agreed = false;
+    }
+
     return agreed;
 }
 
@@ -375,6 +435,7 @@ int main()
                             encode(&GameServerEndSdk::end), encode(&GameServerEndHand::end)) && agreed;
     agreed = checkInterface("ISteamClient", clientNames, clientSdk, clientHand,
                             encode(&ClientEndSdk::end), encode(&ClientEndHand::end)) && agreed;
+    agreed = checkGameServer016() && agreed;
 
     if (agreed)
         std::puts("steamworks.h matches the Steamworks SDK headers");
