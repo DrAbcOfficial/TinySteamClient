@@ -427,6 +427,12 @@ internal sealed class SteamBackend : ClientMsgHandler
 
         switch (phase)
         {
+            case Phase.LoggingOff when now - phaseEnteredAt > LogOffGraceMilliseconds:
+                // The engine logged on again before Steam had closed the connection of the logoff.
+                // It is closed here, as after any logoff, and the logon starts over.
+                client.Disconnect();
+                break;
+
             case Phase.Idle when !gaveUp && now >= retryAt:
                 BeginAttempt();
                 currentServer = PickServer();
@@ -507,10 +513,15 @@ internal sealed class SteamBackend : ClientMsgHandler
         }
     }
 
-    /// <summary>How long to wait before the next attempt: the backoff for the failures so far, cut off at TINYSTEAM_RETRY_MAX.</summary>
-    private static long RetryDelayMilliseconds(int failures)
+    /// <summary>
+    /// How long to wait before the next attempt: the backoff for the failures so far, the one just
+    /// reported included - two seconds after the first, five after the second, and so on - cut off
+    /// at TINYSTEAM_RETRY_MAX.
+    /// </summary>
+    /// <param name="failures">How many attempts have failed by now, the one being reported included.</param>
+    internal static long RetryDelayMilliseconds(int failures)
     {
-        return Math.Min(RetryDelaySeconds[Math.Min(failures, RetryDelaySeconds.Length - 1)], s_retryMaxSeconds) * 1000L;
+        return Math.Min(RetryDelaySeconds[Math.Clamp(failures - 1, 0, RetryDelaySeconds.Length - 1)], s_retryMaxSeconds) * 1000L;
     }
 
     /// <param name="refused">Steam answered the logon with an error, so the server itself is fine.</param>
@@ -646,7 +657,10 @@ internal sealed class SteamBackend : ClientMsgHandler
             // A connection lost while logged on is SteamServersDisconnected_t, with NoConnection;
             // the real client reconnects after it without another word to the engine.
             owner.OnLoggedOff(EResult.NoConnection);
-            if (wantLogOn)
+
+            // The disconnect of a logoff the engine asked for is no failure to wait out, whichever
+            // side closed the connection: with a logon asked for behind it, the next attempt is at once.
+            if (wantLogOn && !userInitiated)
             {
                 failures++;
                 retryAt = now + RetryDelayMilliseconds(failures);
