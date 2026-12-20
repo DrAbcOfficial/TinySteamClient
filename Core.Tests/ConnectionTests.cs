@@ -124,7 +124,10 @@ internal static class ConnectionTests
         });
     }
 
-    /// <summary>A logon that was lost is SteamServersDisconnected_t with Steam's reason, and no connect failure on top.</summary>
+    /// <summary>
+    /// A logon that was lost is SteamServersDisconnected_t with Steam's reason, one the engine ends
+    /// with LogOff the same with OK, and no connect failure on top of either.
+    /// </summary>
     public static void Logoffs()
     {
         SessionTests.WithSession(session =>
@@ -169,6 +172,22 @@ internal static class ConnectionTests
             Check.Bytes(BitConverter.GetBytes((int)EResult.GSLTDenied), ConnectTests.Next(session)!.Value.payload, "GSLTDenied, as Steam said it");
             backend.OnDisconnected(now, userInitiated: false);
             Check.True(ConnectTests.Next(session) == null, "one callback");
+
+            // The engine logs off: the logon is over at once, and reported as ended with OK.
+            backend.BeginAttempt();
+            backend.OnConnected(now);
+            backend.OnLoggedOn(now, EResult.OK, 1ul << 56, 0x0A000001, "DE");
+            Check.Equal(101, ConnectTests.Next(session)!.Value.id, "SteamServersConnected_t once more");
+            session.LogOff();
+            Check.False(session.LoggedOn, "not logged on from LogOff on");
+            Check.Equal(0ul, session.SteamId, "and no SteamID");
+            Check.True(ConnectTests.Next(session) == null, "nothing reported before the pump has seen to it");
+            backend.BeginLogOff();
+            callback = ConnectTests.Next(session);
+            Check.Equal(103, callback!.Value.id, "SteamServersDisconnected_t");
+            Check.Bytes(BitConverter.GetBytes((int)EResult.OK), callback.Value.payload, "with OK");
+            backend.OnDisconnected(now, userInitiated: true);
+            Check.True(ConnectTests.Next(session) == null, "and nothing more when the connection is gone");
             backend.Shutdown();
         });
     }

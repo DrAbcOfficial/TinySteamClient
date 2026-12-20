@@ -76,8 +76,10 @@ what the real client's callbacks say:
   a login token, `RateLimitExceeded`, and `InvalidName` the second time. Nothing more is tried then
   until the engine calls `LogOn` again.
 - `SteamServersDisconnected_t` when a logon is lost: with `NoConnection` for a connection that
-  dropped, with Steam's reason when Steam logged the server off. The real client reconnects after
-  it without another word, unless the reason is one of those it does not reconnect after.
+  dropped, with Steam's reason when Steam logged the server off, and with `OK` for one the engine
+  ended with `LogOff` - once the connection is gone, `BLoggedOn` being false from `LogOff` on. The
+  real client reconnects after a lost one without another word, unless the reason is one of those it
+  does not reconnect after.
 - `GSPolicyResponse_t` for every answer Steam gives to the logon status, with the server's secure
   flag - the same answer twice included.
 

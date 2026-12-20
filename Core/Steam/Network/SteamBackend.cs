@@ -477,12 +477,18 @@ internal sealed class SteamBackend : ClientMsgHandler
         gameServer.LogOnAnonymous(appId);
     }
 
-    private void BeginLogOff()
+    /// <summary>
+    /// The engine asked to leave. Its LogOff has cleared the logon of the session already, as the
+    /// real client's does; the logon is still reported as ended, with OK, the way the real client
+    /// reports it when the connection goes.
+    /// </summary>
+    /// <remarks>Apart from telling Steam, so that the checks can end a logon the way the pump does.</remarks>
+    internal void BeginLogOff()
     {
         logOnPending = false;
         phase = Phase.LoggingOff;
         phaseEnteredAt = Environment.TickCount64;
-        owner.OnLoggedOff(EResult.OK);
+        owner.OnLoggedOff(EResult.OK, engineAsked: true);
         gameServer.LogOff();
     }
 

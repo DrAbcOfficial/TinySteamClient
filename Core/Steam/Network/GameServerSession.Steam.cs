@@ -120,13 +120,18 @@ internal sealed partial class GameServerSession
         Callbacks.Post(CallbackId.SteamServerConnectFailure, writer.Finish());
     }
 
-    /// <summary>The session ended; only worth telling the engine about when we were logged on.</summary>
-    public void OnLoggedOff(EResult result)
+    /// <summary>
+    /// The logon ended: SteamServersDisconnected_t with the reason, for a logon that was on. One the
+    /// engine ends with LogOff is told the same way, with OK - the real client reports it when the
+    /// connection is gone, and LogOff has cleared the logon by then, so the backend says when it is
+    /// the one ending it.
+    /// </summary>
+    public void OnLoggedOff(EResult result, bool engineAsked = false)
     {
         bool wasLoggedOn;
         lock (sync)
         {
-            wasLoggedOn = loggedOn;
+            wasLoggedOn = loggedOn || engineAsked;
             loggedOn = false;
             steamID = 0;
             secure = false;
