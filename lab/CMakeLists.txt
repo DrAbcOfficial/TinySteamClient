@@ -28,7 +28,7 @@ target_include_directories(tinysteam_lab SYSTEM PRIVATE "${TINYSTEAM_ROOT_DIR}/n
 if(WIN32)
   target_compile_definitions(tinysteam_lab PRIVATE _CRT_SECURE_NO_WARNINGS NOMINMAX WIN32_LEAN_AND_MEAN)
   target_compile_options(tinysteam_lab PRIVATE /W4)
-  target_link_libraries(tinysteam_lab PRIVATE ws2_32)
+  target_link_libraries(tinysteam_lab PRIVATE ws2_32 advapi32)
 else()
   find_package(Threads REQUIRED)
   target_link_libraries(tinysteam_lab PRIVATE ${CMAKE_DL_LIBS} Threads::Threads)

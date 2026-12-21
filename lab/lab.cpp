@@ -4,6 +4,9 @@
 //   tinysteam_lab run [options]       loads the library next to itself, or the one --dll names, logs
 //                                     a game server on to Steam and checks what comes back
 //   tinysteam_lab probe <ip> <port>   asks the server browser queries of a server running the shim
+//   tinysteam_lab steamapi --sdk <dll> [options]
+//                                     puts Valve's own steam_api.dll or steam_api64.dll between: it loads
+//                                     the library as it does for an engine, and everything goes through it
 //
 // The offline checks (Core.Tests) need nothing but the .NET SDK and prove the layouts and the rules;
 // this one proves them against the real Steam and over a real socket. run connects to Steam, and
@@ -20,6 +23,22 @@
 // first), so that the library finds the CMs the way it does on a machine it has never run on:
 // from the Web API, or from the eight it carries built in while that does not answer. --cache
 // keeps the file of the run before.
+//
+// steamapi puts the SDK's own shim between host and library. Valve's steam_api.dll of Steamworks
+// SDK 1.34 (the one in Half-Life's folder, which asks for the interfaces of that SDK beside the
+// game server before it lets one start) or a steam_api64.dll of 1.58 on (the generation of the
+// Sven Co-op engine, which hands out flat functions) is named with --sdk; it loads the library the
+// way it does for an engine, from the working directory first and then from the directory of this
+// program, and what an engine does is done through its code: the init, the callbacks it dispatches
+// into the objects registered with it, and - of the later generation - the flat functions it
+// jumps into the vtable with. The library it loaded is compared with the one this program loads
+// itself; if it is another, nothing further is asked of it.
+//
+// Which library the SDK's shim loads is its own search. The generation of 1.58 on loads a local one
+// first; the one of 1.34 loads the client the registry names while Steam runs
+// (HKCU\Software\Valve\Steam\ActiveProcess\SteamClientDll) before it looks for a
+// steamclient.dll of its own - and names nothing on a server machine. --steam-not-running hides
+// the user's registry from this process for the init, as it is where Steam does not run.
 
 #include "steamworks.h"
 
@@ -30,6 +49,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <functional>
 #include <set>
@@ -905,10 +925,8 @@ struct Heard
     std::string lastFailure;
 };
 
-void hear(const CallbackMsg_t& message, Heard& heard)
+void hear(int callback, const uint8_t* bytes, int length, Heard& heard)
 {
-    const uint8_t* bytes = message.m_pubParam;
-    const int length = message.m_cubParam;
     auto integer = [&](int at)
     {
         int value = 0;
@@ -917,10 +935,10 @@ void hear(const CallbackMsg_t& message, Heard& heard)
         return value;
     };
 
-    switch (message.m_iCallback)
+    switch (callback)
     {
     case 101:
-        line("callback 101 SteamServersConnected_t");
+        line("callback %d SteamServersConnected_t", callback);
         heard.connected = true;
         break;
     case 102:
@@ -956,7 +974,7 @@ void hear(const CallbackMsg_t& message, Heard& heard)
             std::snprintf(byte, sizeof byte, "%02x ", bytes[i]);
             dump += byte;
         }
-        line("callback %d of %d bytes: %s", message.m_iCallback, length, dump.c_str());
+        line("callback %d of %d bytes: %s", callback, length, dump.c_str());
         break;
     }
     }
@@ -970,6 +988,7 @@ struct Options
 {
     std::string program;
     std::string library;
+    std::string sdk;    // steamapi: Valve's steam_api.dll / steam_api64.dll
     uint32_t appId = 70;
     uint16_t port = 27015;
     uint16_t queryPort = 0xFFFF;    // MASTERSERVERUPDATERPORT_USEGAMESOCKETSHARE, what GoldSrc passes
@@ -981,6 +1000,7 @@ struct Options
     bool advertise = true;
     bool cache = false;
     bool trace = false;
+    bool steamNotRunning = false;    // steamapi: the user's registry hidden for the init, as where no Steam runs
     std::string name = "TinySteamClient lab: an online check, not a game server";
 };
 
@@ -990,9 +1010,36 @@ template<class GameServer>
 class Host
 {
 public:
+    using HandleDatagram = std::function<bool(const void*, int, uint32_t, uint16_t)>;
+    using NextPacket = std::function<int(void*, int, uint32_t*, uint16_t*)>;
+
     Host(GameServer* gameServer, HSteamPipe pipe, BGetCallbackFn getCallback, FreeLastCallbackFn freeCallback, const Options& options)
         : m_gameServer(gameServer), m_pipe(pipe), m_getCallback(getCallback), m_freeCallback(freeCallback), m_options(options)
     {
+        m_read = [this]
+        {
+            CallbackMsg_t message = {};
+            while (m_getCallback(m_pipe, &message))
+            {
+                hear(message.m_iCallback, message.m_pubParam, message.m_cubParam, m_heard);
+                m_freeCallback(m_pipe);
+            }
+        };
+    }
+
+    // A host whose callbacks come pumped: what the SDK's shim dispatches into the objects
+    // registered with it lands in heard() as what the library hands out does.
+    Host(GameServer* gameServer, std::function<void()> read, const Options& options)
+        : m_gameServer(gameServer), m_options(options), m_read(std::move(read))
+    {
+    }
+
+    // Where the engine of the SDK's flat generation goes with the datagrams of the game port:
+    // through the SDK's functions, not straight into the vtable.
+    void route(HandleDatagram handle, NextPacket next)
+    {
+        m_handle = std::move(handle);
+        m_next = std::move(next);
     }
 
     bool open(std::string& error)
@@ -1038,10 +1085,16 @@ public:
         return user;
     }
 
-    // SteamGameServer016 has no way to set it; the library keeps its 300 seconds there.
+    // The interval between two heartbeats, through whichever method the version has for it:
+    // SetHeartbeatInterval in SteamGameServer011 and 013, SetMasterServerHeartbeatInterval from
+    // 014 on. SteamGameServer016 has none; the library keeps its 300 seconds there.
+    static constexpr bool setsInterval = !std::is_same_v<GameServer, ISteamGameServer016>;
+
     void heartbeatInterval(int seconds)
     {
-        if constexpr (std::is_same_v<GameServer, ISteamGameServer>)
+        if constexpr (std::is_same_v<GameServer, ISteamGameServer011> || std::is_same_v<GameServer, ISteamGameServer013>)
+            m_gameServer->SetHeartbeatInterval(seconds);
+        else if constexpr (setsInterval)
             m_gameServer->SetMasterServerHeartbeatInterval_DEPRECATED(seconds);
     }
 
@@ -1057,7 +1110,10 @@ private:
             if (received <= 0)
                 break;
             m_received++;
-            m_gameServer->HandleIncomingPacket(buffer, received, fromAddress, fromPort);
+            if (m_handle)
+                m_handle(buffer, received, fromAddress, fromPort);
+            else
+                m_gameServer->HandleIncomingPacket(buffer, received, fromAddress, fromPort);
         }
     }
 
@@ -1068,7 +1124,8 @@ private:
         {
             uint32_t address = 0;
             uint16_t port = 0;
-            int length = m_gameServer->GetNextOutgoingPacket(buffer, sizeof buffer, &address, &port);
+            int length = m_next ? m_next(buffer, sizeof buffer, &address, &port)
+                                : m_gameServer->GetNextOutgoingPacket(buffer, sizeof buffer, &address, &port);
             if (length <= 0)
                 break;
             m_sent++;
@@ -1079,12 +1136,7 @@ private:
 
     void read()
     {
-        CallbackMsg_t message = {};
-        while (m_getCallback(m_pipe, &message))
-        {
-            hear(message, m_heard);
-            m_freeCallback(m_pipe);
-        }
+        m_read();
     }
 
     GameServer* m_gameServer;
@@ -1094,6 +1146,9 @@ private:
     const Options& m_options;
     UdpSocket m_socket;
     Heard m_heard;
+    std::function<void()> m_read;
+    HandleDatagram m_handle;
+    NextPacket m_next;
     int m_received = 0;
     int m_sent = 0;
 };
@@ -1218,13 +1273,37 @@ void reportLog(const std::string& path, const Options& options)
 // run
 // ---------------------------------------------------------------------------------------
 
+// The public address as an IPv4 number, whatever the version returns.
 template<class GameServer>
-void serve(Host<GameServer>& host, const Options& options)
+uint32_t publicIPv4(GameServer* gameServer)
+{
+    if constexpr (std::is_same_v<GameServer, ISteamGameServer011>)
+        return gameServer->GetPublicIP();
+    else
+        return gameServer->GetPublicIP().m_unIPv4;
+}
+
+// The advertise switch: EnableHeartbeats in SteamGameServer011 to 013, SetAdvertiseServerActive
+// from 014 on.
+template<class GameServer>
+void advertise(GameServer* gameServer, bool active)
+{
+    if constexpr (std::is_same_v<GameServer, ISteamGameServer011> || std::is_same_v<GameServer, ISteamGameServer013>)
+        gameServer->EnableHeartbeats(active);
+    else
+        gameServer->SetAdvertiseServerActive(active);
+}
+
+// initialize is false when the SDK's shim has started the library already. afterLogon runs once
+// the server is on the line.
+template<class GameServer>
+void serve(Host<GameServer>& host, const Options& options, bool initialize = true, const std::function<void()>& afterLogon = {})
 {
     GameServer* gameServer = host.gameServer();
     Heard& heard = host.heard();
 
-    check(gameServer->InitGameServer(0, options.port, options.queryPort, 0, options.appId, "lab"), "InitGameServer");
+    if (initialize)
+        check(gameServer->InitGameServer(0, options.port, options.queryPort, 0, options.appId, "lab"), "InitGameServer");
 
     // What an engine tells the library of its server.
     gameServer->SetProduct("valve");
@@ -1245,7 +1324,7 @@ void serve(Host<GameServer>& host, const Options& options)
 
     check(!gameServer->BLoggedOn(), "not logged on before LogOnAnonymous");
     check(gameServer->GetSteamID().ConvertToUint64() == 0, "no SteamID before the logon");
-    check(gameServer->GetPublicIP().m_unIPv4 == 0, "no public address before the logon");
+    check(publicIPv4(gameServer) == 0, "no public address before the logon");
 
     Expected expected;
     expected.appId = options.appId;
@@ -1267,7 +1346,7 @@ void serve(Host<GameServer>& host, const Options& options)
         return;
 
     const uint64_t steamId = gameServer->GetSteamID().ConvertToUint64();
-    const uint32_t publicAddress = gameServer->GetPublicIP().m_unIPv4;
+    const uint32_t publicAddress = publicIPv4(gameServer);
     line("logged on as SteamID %llu, public address %s", static_cast<unsigned long long>(steamId), describe(publicAddress).c_str());
     check(gameServer->BLoggedOn(), "BLoggedOn after the callback");
     check(((steamId >> 52) & 0xF) == 4, "the SteamID is an anonymous game server's", std::to_string((steamId >> 52) & 0xF));
@@ -1275,6 +1354,8 @@ void serve(Host<GameServer>& host, const Options& options)
     check(publicAddress != 0 && publicAddress != kLoopback, "Steam named a public address");
     check(host.waitFor([&] { return heard.policy; }, 10), "GSPolicyResponse_t follows the logon status");
     check(gameServer->BSecure() == heard.policySecure, "BSecure agrees with the policy response");
+    if (afterLogon)
+        afterLogon();
 
     // The probe comes from the machine's own address, which is not loopback to the library: the
     // handshake is asked for as it would be of a stranger.
@@ -1305,7 +1386,7 @@ void serve(Host<GameServer>& host, const Options& options)
         if (options.advertise)
         {
             host.heartbeatInterval(options.heartbeatSeconds);
-            gameServer->SetAdvertiseServerActive(true);
+            advertise(gameServer, true);
             host.pump(300);
             probe.sequence(&expected);
 
@@ -1314,16 +1395,21 @@ void serve(Host<GameServer>& host, const Options& options)
             if (gameServer->WasRestartRequested())
                 line("Steam wants the server restarted (WasRestartRequested), as it does of a server of a version it does not know");
 
-            // Half way: the map changes while the server is on the list.
-            host.pump(options.advertiseSeconds * 500);
+            // Half way: the map changes while the server is on the list. The library reports a
+            // change of the description with the heartbeat that is due ten seconds after the first
+            // of a burst; where the interval was set to less than that, the periodic heartbeat
+            // comes sooner and has the new revision all the same, and where the version cannot set
+            // it (SteamGameServer016) the time is given.
+            const int half = options.advertiseSeconds * 500;
+            host.pump(half);
             expected.map = "boot_camp";
             gameServer->SetMapName("boot_camp");
-            host.pump(options.advertiseSeconds * 500);
+            host.pump(Host<GameServer>::setsInterval ? half : std::max(half, 12000));
             Info info;
             if (probe.infoReply("the reply after the map changed is an S2A_INFO", info))
                 check(info.map == expected.map, "the reply names the map set meanwhile", info.map);
 
-            gameServer->SetAdvertiseServerActive(false);
+            advertise(gameServer, false);
             host.pump(300);
             const std::vector<std::vector<uint8_t>>& gone = probe.send(infoRequest("Source Engine Query"));
             check(gone.empty(), "nothing is answered once the engine stops advertising", describe(gone));
@@ -1361,10 +1447,12 @@ void serve(Host<GameServer>& host, const Options& options)
     check(gameServer->GetSteamID().ConvertToUint64() == 0, "no SteamID after the logoff");
 }
 
-int run(const Options& options)
+// What a run wants of the environment: the library's log goes next to this program unless the
+// environment names one, the trace of every message Steam sends only on request, and the list of
+// CMs is not the one cached from a run before unless --cache says so. The library reads the
+// variables when it is loaded, which is why they are set here and not in main. Where the log went.
+std::string prepare(const Options& options)
 {
-    // The library's log goes next to this program unless the environment names one; the trace of
-    // every message Steam sends only on request.
     std::string logPath;
     if (std::getenv("TINYSTEAM_LOG") == nullptr)
     {
@@ -1373,8 +1461,6 @@ int run(const Options& options)
         setEnvironment("TINYSTEAM_LOG", logPath);
     }
 
-    // The list of CMs is not cached from a run before unless --cache says so. The library reads
-    // the variable when it is loaded, which is why it is set here and not in main.
     std::string listPath;
     if (std::getenv("TINYSTEAM_CMLIST") == nullptr)
     {
@@ -1385,6 +1471,12 @@ int run(const Options& options)
     }
     if (options.trace)
         setEnvironment("TINYSTEAM_TRACE_MSGS", "1");
+    return logPath;
+}
+
+int run(const Options& options)
+{
+    const std::string logPath = prepare(options);
 
     Library library;
     std::string error;
@@ -1462,6 +1554,400 @@ int run(const Options& options)
 }
 
 // ---------------------------------------------------------------------------------------
+// steamapi: through Valve's own steam_api
+// ---------------------------------------------------------------------------------------
+
+// Callback structs are packed to 4 bytes where 32-bit Windows aligns uint64 to 4, so the size of
+// SteamServerConnectFailure_t, an EResult and a bool, differs with the word size.
+const int kConnectFailureBytes = sizeof(void*) == 4 ? 5 : 8;
+
+// CCallbackBase as steam_api_common.h declares it: the SDK's shim dispatches into Run. Of the
+// flags, k_ECallbackFlagsGameServer (2) marks a callback of the game server, the only kind
+// SteamGameServer_RunCallbacks runs - what STEAM_GAMESERVER_CALLBACK arranges with a
+// CCallback<> whose game server parameter is true.
+struct SdkCallback
+{
+    virtual void Run(void* pvParam) = 0;
+    virtual void Run(void* pvParam, bool bIOFailure, SteamAPICall_t hSteamAPICall) = 0;
+    virtual int GetCallbackSizeBytes() = 0;
+    uint8 m_nCallbackFlags;
+    int m_iCallback;
+};
+
+// One registered callback, telling the Heard of the run what came.
+struct Sink : SdkCallback
+{
+    Heard* target;
+    int bytes;
+    int count = 0;
+
+    Sink(int callback, int size, Heard& heard) : target(&heard), bytes(size)
+    {
+        m_nCallbackFlags = 2;
+        m_iCallback = callback;
+    }
+
+    void Run(void* pvParam) override
+    {
+        count++;
+        if (pvParam != nullptr)
+            hear(m_iCallback, static_cast<const uint8_t*>(pvParam), bytes, *target);
+    }
+    void Run(void* pvParam, bool, SteamAPICall_t) override { Run(pvParam); }
+    int GetCallbackSizeBytes() override { return bytes; }
+};
+
+std::string threeDigits(int number)
+{
+    char digits[4];
+    std::snprintf(digits, sizeof digits, "%03d", number);
+    return digits;
+}
+
+// Valve's steam_api.dll or steam_api64.dll, loaded where an engine links it. Two generations are
+// told apart by their entry points:
+//   Steamworks SDK 1.58 on   SteamInternal_GameServer_Init_V2. The interfaces come through
+//                            accessors named for their version (SteamAPI_SteamGameServer_v015),
+//                            and every method has a flat function that jumps into its slot.
+//   Steamworks SDK 1.34      SteamGameServer_Init. The interfaces come through SteamGameServer
+//                            and SteamGameServerUtils, and the engine calls the methods itself.
+class Sdk
+{
+public:
+    bool open(const std::string& path, std::string& error)
+    {
+        if (!m_library.open(path, error))
+            return false;
+
+        if (m_library.symbol("SteamInternal_GameServer_Init_V2") != nullptr)
+        {
+            m_flat = true;
+            m_gameServerNumber = accessorNumber("SteamAPI_SteamGameServer_v");
+            m_utilsNumber = accessorNumber("SteamAPI_SteamGameServerUtils_v");
+            if (m_gameServerNumber < 11 || m_gameServerNumber > 16 || m_utilsNumber < 1 || m_utilsNumber > 11)
+                error = "its accessors name game server version " + threeDigits(m_gameServerNumber) + " and utils version "
+                    + threeDigits(m_utilsNumber) + ", which this program does not declare";
+        }
+        else if (m_library.symbol("SteamGameServer_Init") == nullptr)
+        {
+            error = "neither SteamInternal_GameServer_Init_V2 nor SteamGameServer_Init is in it";
+        }
+        return error.empty();
+    }
+
+    // What the start of an engine does: the SDK's shim asks for every interface it insists on,
+    // beside the game server, and lets the library start the server. The server mode is 2,
+    // authenticate the users who connect. The later generation is given the version string and
+    // answers an error text; the 1.34 one takes the port of the master server updater before the
+    // game port, which Half-Life's engine passes along with the game port and 0xFFFF for the query
+    // port, the socket the game shares.
+    bool init(uint16_t gamePort, uint16_t queryPort, std::string& error)
+    {
+        m_error.assign(1024, '\0');
+        if (m_flat)
+        {
+            auto init = reinterpret_cast<int (*)(uint32_t, uint16_t, uint16_t, int, const char*, const char*, char*, int)>(
+                m_library.symbol("SteamInternal_GameServer_Init_V2"));
+            const std::string version = std::string("SteamGameServer") + threeDigits(m_gameServerNumber);
+            const int result = init(0, gamePort, queryPort, 2, version.c_str(), nullptr, &m_error[0], int(m_error.size()));
+            error = "result " + std::to_string(result) + ": " + m_error.c_str();
+            return result == 0;
+        }
+
+        auto init = reinterpret_cast<bool (*)(uint32_t, uint16_t, uint16_t, uint16_t, int, const char*)>(m_library.symbol("SteamGameServer_Init"));
+        const bool started = init(0, gamePort, gamePort, queryPort, 2, STEAMGAMESERVER011_INTERFACE_VERSION);
+        error = "it returned false";
+        return started;
+    }
+
+    bool flatGeneration() const { return m_flat; }
+    int gameServerNumber() const { return m_gameServerNumber; }
+    int utilsNumber() const { return m_utilsNumber; }
+
+    // What the accessors hand out, as they hand it out: an interface pointer.
+    void* gameServer() const
+    {
+        return accessor(m_flat ? "SteamAPI_SteamGameServer_v" + threeDigits(m_gameServerNumber) : std::string("SteamGameServer"));
+    }
+
+    void* utils() const
+    {
+        return accessor(m_flat ? "SteamAPI_SteamGameServerUtils_v" + threeDigits(m_utilsNumber) : std::string("SteamGameServerUtils"));
+    }
+
+    // A flat function of the later generation: a jump into a slot of the game server's vtable.
+    void* flat(const char* method) const
+    {
+        return m_library.symbol((std::string("SteamAPI_ISteamGameServer_") + method).c_str());
+    }
+
+    void registerCallback(SdkCallback* callback)
+    {
+        reinterpret_cast<void (*)(SdkCallback*, int)>(m_library.symbol("SteamAPI_RegisterCallback"))(callback, callback->m_iCallback);
+    }
+
+    void runCallbacks()
+    {
+        reinterpret_cast<void (*)()>(m_library.symbol("SteamGameServer_RunCallbacks"))();
+    }
+
+    void shutdown()
+    {
+        reinterpret_cast<void (*)()>(m_library.symbol("SteamGameServer_Shutdown"))();
+    }
+
+private:
+    void* accessor(const std::string& name) const
+    {
+        const auto get = reinterpret_cast<void* (*)()>(m_library.symbol(name.c_str()));
+        return get != nullptr ? get() : nullptr;
+    }
+
+    // The version number in the first accessor there is, from the newest down.
+    int accessorNumber(const std::string& prefix) const
+    {
+        for (int number = 20; number >= 1; number--)
+        {
+            if (m_library.symbol((prefix + threeDigits(number)).c_str()) != nullptr)
+                return number;
+        }
+        return 0;
+    }
+
+    Library m_library;
+    bool m_flat = false;
+    int m_gameServerNumber = 11;    // the 1.34 generation: SteamGameServer011 and SteamUtils005
+    int m_utilsNumber = 5;
+    std::string m_error;
+};
+
+#if defined(_WIN32)
+// The path of a module the process has loaded; empty when it has not.
+std::wstring modulePath(const wchar_t* name)
+{
+    HMODULE module = GetModuleHandleW(name);
+    wchar_t path[MAX_PATH] = {};
+    if (module != nullptr)
+        GetModuleFileNameW(module, path, MAX_PATH);
+    return path;
+}
+
+// While Steam runs it names its client in HKCU\Software\Valve\Steam\ActiveProcess, and the
+// SDK's shim of 1.34 loads that one before it looks for a steamclient.dll of its own. For the init
+// of the SDK's shim, this stands an empty key of its own in for the user's registry, as it is on a
+// machine where Steam does not run; it is dropped again as soon as the init is over.
+class HiddenRegistry
+{
+public:
+    explicit HiddenRegistry(bool hide)
+    {
+        if (!hide)
+            return;
+        HKEY key = nullptr;
+        if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\TinySteamClient\\lab-registry", 0, nullptr, REG_OPTION_VOLATILE, KEY_READ, nullptr, &key, nullptr)
+                != ERROR_SUCCESS
+            || RegOverridePredefKey(HKEY_CURRENT_USER, key) != ERROR_SUCCESS)
+        {
+            line("the user's registry could not be hidden from this process; the SDK's shim finds the Steam that runs, if one does");
+            if (key != nullptr)
+                RegCloseKey(key);
+            return;
+        }
+        m_key = key;
+        line("the user's registry is hidden from this process for the init, as on a machine where Steam does not run");
+    }
+
+    ~HiddenRegistry() { show(); }
+
+    void show()
+    {
+        if (m_key == nullptr)
+            return;
+        RegOverridePredefKey(HKEY_CURRENT_USER, nullptr);
+        RegCloseKey(m_key);
+        m_key = nullptr;
+        RegDeleteKeyW(HKEY_CURRENT_USER, L"Software\\TinySteamClient\\lab-registry");
+        RegDeleteKeyW(HKEY_CURRENT_USER, L"Software\\TinySteamClient");    // fails while anything else is in it
+    }
+
+private:
+    HKEY m_key = nullptr;
+};
+#endif
+
+// What the library says it was asked for, as far as the SDK's shim is concerned: every name it
+// asked for, each told served or not, and what it reported missing.
+void reportAsks(const std::string& logPath)
+{
+    std::vector<std::string> missing;
+    const std::string text = readFile(logPath);
+    size_t at = 0;
+    while (at < text.size())
+    {
+        const size_t end = text.find('\n', at);
+        const std::string entry = text.substr(at, (end == std::string::npos ? text.size() : end) - at);
+        for (const char* needle : { "shim asks for \"", "shim reports \"" })
+        {
+            const size_t found = entry.find(needle);
+            if (found != std::string::npos)
+            {
+                line("library: %s", entry.c_str() + found);
+                const bool served = entry.find(": served", found) != std::string::npos;
+                const bool asked = std::strcmp(needle, "shim asks for \"") == 0;
+                if (!served || !asked)
+                    missing.push_back(entry.substr(found, entry.find('"', found + strlen(needle)) - found + 1));
+            }
+        }
+        at += entry.size() + 1;
+    }
+    check(missing.empty(), "every interface the SDK's shim asked the library for was there", join(missing));
+}
+
+// The run, for whichever game server version the SDK's shim hands out.
+template<class GameServer>
+void throughSdk(Sdk& sdk, const Options& options)
+{
+    auto* gameServer = reinterpret_cast<GameServer*>(sdk.gameServer());
+    check(gameServer != nullptr, "the SDK's shim hands out the game server");
+    if (gameServer == nullptr)
+        return;
+
+    // GetAppID is where the version asked for has it: the slot after GetCurrentBatteryPower in
+    // SteamUtils011, one on before.
+    const uint32_t appId = sdk.utilsNumber() <= 10 ? reinterpret_cast<ISteamUtils010*>(sdk.utils())->GetAppID()
+                                                   : static_cast<ISteamUtils*>(sdk.utils())->GetAppID();
+    check(appId == options.appId, "GetAppID through SteamUtils" + threeDigits(sdk.utilsNumber()) + " is " + std::to_string(options.appId),
+        std::to_string(appId));
+
+    Host<GameServer> host(gameServer, [&] { sdk.runCallbacks(); }, options);
+    Sink connected(101, 1, host.heard());
+    Sink connectFailure(102, kConnectFailureBytes, host.heard());
+    Sink disconnected(103, 4, host.heard());
+    Sink policy(115, 1, host.heard());
+    for (SdkCallback* sink : { static_cast<SdkCallback*>(&connected), static_cast<SdkCallback*>(&connectFailure),
+                                static_cast<SdkCallback*>(&disconnected), static_cast<SdkCallback*>(&policy) })
+        sdk.registerCallback(sink);
+
+    std::function<void()> afterLogon;
+    if (sdk.flatGeneration())
+    {
+        // The engine of this generation goes through the flat functions, and so do the datagrams
+        // of the game port. What a method returns through a hidden pointer - a CSteamID, a
+        // SteamIPAddress_t - a flat function hands back by value, as a number or a struct: the two
+        // are held against each other once the server is on the line.
+        auto handle = reinterpret_cast<bool (*)(void*, const void*, int, uint32_t, uint16_t)>(sdk.flat("HandleIncomingPacket"));
+        auto next = reinterpret_cast<int (*)(void*, void*, int, uint32_t*, uint16_t*)>(sdk.flat("GetNextOutgoingPacket"));
+        check(handle != nullptr && next != nullptr, "the flat functions of the socket sharing are there");
+        host.route(
+            [handle, gameServer](const void* data, int length, uint32_t address, uint16_t port)
+            {
+                return handle(gameServer, data, length, address, port) != 0;
+            },
+            [next, gameServer](void* out, int capacity, uint32_t* address, uint16_t* port)
+            {
+                return next(gameServer, out, capacity, address, port);
+            });
+
+        auto steamId = reinterpret_cast<uint64_t (*)(void*)>(sdk.flat("GetSteamID"));
+        auto publicIp = reinterpret_cast<SteamIPAddress_t (*)(void*)>(sdk.flat("GetPublicIP"));
+        afterLogon = [gameServer, steamId, publicIp]
+        {
+            check(steamId(gameServer) == gameServer->GetSteamID().ConvertToUint64(), "SteamAPI_ISteamGameServer_GetSteamID agrees with the method");
+            const SteamIPAddress_t address = publicIp(gameServer);
+            check(address.m_unIPv4 == publicIPv4(gameServer), "SteamAPI_ISteamGameServer_GetPublicIP agrees with the method");
+        };
+    }
+
+    std::string error;
+    if (host.open(error))
+        serve(host, options, false, afterLogon);
+    else
+        check(false, "the game port's UDP socket", error);
+
+    check(connected.count > 0 && policy.count > 0, "the SDK's shim dispatched the callbacks into the objects registered with it",
+        std::to_string(connected.count) + " connected, " + std::to_string(policy.count) + " policy, "
+            + std::to_string(connectFailure.count) + " failed attempts, " + std::to_string(disconnected.count) + " disconnected");
+}
+
+int steamapi(const Options& options)
+{
+    // The SDK's shim asks the library for the app id itself, which the engine of a run hands to
+    // InitGameServer; SteamAppId is where the library and the SDK's shim both look for it.
+    setEnvironment("SteamAppId", std::to_string(options.appId));
+    const std::string logPath = prepare(options);
+
+    Sdk sdk;
+    std::string error;
+    if (!sdk.open(options.sdk, error))
+    {
+        line("could not go through %s: %s", options.sdk.c_str(), error.c_str());
+        return 2;
+    }
+    line("loaded %s: the SDK's shim of Steamworks %s", options.sdk.c_str(), sdk.flatGeneration() ? "1.58 on" : "1.34");
+
+#if defined(_WIN32)
+    // The library is loaded in the init, and that is when the registry is hidden.
+    HiddenRegistry hiddenRegistry(options.steamNotRunning);
+#endif
+    const bool started = sdk.init(options.port, options.queryPort, error);
+#if defined(_WIN32)
+    hiddenRegistry.show();
+#endif
+    if (!started)
+    {
+        check(false, "the SDK's game server init", error);
+        reportAsks(logPath);
+        return 2;
+    }
+    check(true, "the SDK's game server init, with SteamGameServer" + threeDigits(sdk.gameServerNumber()) + " and SteamUtils"
+        + threeDigits(sdk.utilsNumber()));
+
+#if defined(_WIN32)
+    // The SDK's shim loads the library by its own search; which one it got is compared with the
+    // one this program loads itself, and another is not asked anything.
+    const std::wstring loaded = modulePath(sizeof(void*) == 4 ? L"steamclient.dll" : L"steamclient64.dll");
+    std::error_code failure;
+    const bool ours = !loaded.empty()
+        && std::filesystem::equivalent(std::filesystem::path(loaded), std::filesystem::path(options.library), failure);
+    check(ours, "the SDK's shim loaded the library this program loads", std::filesystem::path(loaded).string());
+    if (!ours)
+    {
+        if (!sdk.flatGeneration())
+            line("of 1.34 the SDK's shim loads the client the registry names while Steam runs, before a local one; --steam-not-running hides it, as where none runs");
+        sdk.shutdown();
+        return 2;
+    }
+#endif
+    reportAsks(logPath);
+
+    const int number = sdk.gameServerNumber();
+    if (!sdk.flatGeneration() || number <= 12)
+        throughSdk<ISteamGameServer011>(sdk, options);
+    else if (number == 13)
+        throughSdk<ISteamGameServer013>(sdk, options);
+    else if (number == 14)
+        throughSdk<ISteamGameServer014>(sdk, options);
+    else if (number == 15)
+        throughSdk<ISteamGameServer>(sdk, options);
+    else
+        throughSdk<ISteamGameServer016>(sdk, options);
+
+    // What the shutdown of an engine does, done by the SDK's shim.
+    sdk.shutdown();
+    check(has(logPath, "ReleaseUser: shutting down the game server session"), "the SDK's shutdown ended the session");
+    if (has(logPath, "CM server list: asking the Web API"))
+    {
+        auto until = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+        while (!has(logPath, "refreshed from the Web API") && !has(logPath, "the Web API did not answer") && !has(logPath, "TINYSTEAM_CMLIST_OFFLINE")
+            && !has(logPath, "CM server list: refresh failed") && std::chrono::steady_clock::now() < until)
+            std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    }
+    if (!logPath.empty())
+        reportLog(logPath, options);
+    return summary();
+}
+
+// ---------------------------------------------------------------------------------------
 // probe
 // ---------------------------------------------------------------------------------------
 
@@ -1501,7 +1987,10 @@ void usage()
         "tinysteam_lab run [--app 70] [--port 27015] [--interface 15|16] [--advertise-seconds 30]\n"
         "                 [--heartbeat 10] [--logon-seconds 90] [--logons 2] [--no-advertise] [--cache]\n"
         "                 [--trace] [--name text] [--dll path]\n"
-        "tinysteam_lab probe <ip> <port> [--from <ip>]\n");
+        "tinysteam_lab probe <ip> <port> [--from <ip>]\n"
+        "tinysteam_lab steamapi --sdk <steam_api dll> [--app 70] [--port 27015] [--advertise-seconds 30]\n"
+        "                 [--logon-seconds 90] [--no-advertise] [--cache] [--trace] [--name text]\n"
+        "                 [--steam-not-running]\n");
 }
 
 }    // namespace
@@ -1563,6 +2052,10 @@ int main(int argc, char** argv)
             options.name = value();
         else if (word == "--dll")
             options.library = value();
+        else if (word == "--sdk")
+            options.sdk = value();
+        else if (word == "--steam-not-running")
+            options.steamNotRunning = true;
         else if (word == "--from")
             from = value();
         else if (word == "-h" || word == "--help")
@@ -1582,6 +2075,16 @@ int main(int argc, char** argv)
             return 2;
         }
         return run(options);
+    }
+
+    if (mode == "steamapi")
+    {
+        if (options.sdk.empty() || options.appId == 0 || options.port == 0)
+        {
+            usage();
+            return 2;
+        }
+        return steamapi(options);
     }
 
     if (mode == "probe" && positional.size() == 2)
