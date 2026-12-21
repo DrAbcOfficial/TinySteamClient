@@ -53,33 +53,52 @@ static_assert(offsetof(TinySteamCallbackMsg, user) == offsetof(CallbackMsg_t, m_
     && offsetof(TinySteamCallbackMsg, size) == offsetof(CallbackMsg_t, m_cubParam),
     "TinySteamCallbackMsg must mirror CallbackMsg_t");
 
-// One object serves every version of an interface whose history is a row of appended methods: a
-// caller built against an older header reaches the same methods through the leading slots of the
-// vtable. Valve's own client works the same way; the ranges below are those sets, cut off at the
-// version this header declares. SteamGameServer016 is the exception: its vtable is not an
-// extension of the others', so it gets an object of its own (CSteamGameServer016). Anything newer
-// or malformed is refused, and the request is logged.
-bool IsInterfaceVersion(const char* version, const char* name, int oldest, int newest)
+// ---------------------------------------------------------------------------------------
+// Interface versions
+// ---------------------------------------------------------------------------------------
+
+// Valve's own client serves every version of these interfaces with a vtable of its own. Where the
+// versions of a range differ only in how far their vtable reaches, a caller built against an older
+// header reaches the same methods through the leading slots, and one object serves the range. Where
+// a version reorders or changes methods, it gets an object with its own vtable (steamworks.h says
+// which each has). The ranges
+// below are what this module declares. Anything else is refused, and the request is logged.
+
+// The number in a version string such as "SteamGameServer015", or -1 for anything else.
+int InterfaceNumber(const char* version, const char* name)
 {
     if (version == nullptr)
-        return false;
+        return -1;
 
     const size_t length = strlen(name);
     if (strncmp(version, name, length) != 0)
-        return false;
+        return -1;
 
     const char* digits = version + length;
     if (digits[0] < '0' || digits[0] > '9' || digits[1] < '0' || digits[1] > '9'
         || digits[2] < '0' || digits[2] > '9' || digits[3] != '\0')
-        return false;
+        return -1;
 
-    const int number = (digits[0] - '0') * 100 + (digits[1] - '0') * 10 + (digits[2] - '0');
+    return (digits[0] - '0') * 100 + (digits[1] - '0') * 10 + digits[2] - '0';
+}
+
+bool IsInterfaceVersion(const char* version, const char* name, int oldest, int newest)
+{
+    const int number = InterfaceNumber(version, name);
     return number >= oldest && number <= newest;
 }
 
-bool IsSteamClientVersion(const char* version) { return IsInterfaceVersion(version, "SteamClient", 6, 23); }
-bool IsGameServerVersion(const char* version) { return IsInterfaceVersion(version, "SteamGameServer", 2, 16); }
-bool IsGameServer016Version(const char* version) { return IsInterfaceVersion(version, "SteamGameServer", 16, 16); }
+// One exact name, for the interfaces that exist in one version here.
+bool IsVersion(const char* version, const char* name)
+{
+    return version != nullptr && strcmp(version, name) == 0;
+}
+
+// SteamClient006 to 011 order their accessors differently from 012 on (GetISteamUtils at 8, the
+// generic interface at 13), and the vtables of SteamGameServer002 to 010 are no leading part of
+// 011's: neither is served.
+bool IsSteamClientVersion(const char* version) { return IsInterfaceVersion(version, "SteamClient", 12, 23); }
+bool IsGameServerVersion(const char* version) { return IsInterfaceVersion(version, "SteamGameServer", 11, 16); }
 bool IsUtilsVersion(const char* version) { return IsInterfaceVersion(version, "SteamUtils", 1, 11); }
 
 // What the shim asked for, and whether it was served.
@@ -91,8 +110,14 @@ void LogInterfaceRequest(const char* version, bool served)
     TinySteam_Log(line);
 }
 
-// The three objects live as long as the process, like the interfaces of Valve's client.
-class CSteamUtils final : public ISteamUtils
+// ---------------------------------------------------------------------------------------
+// SteamUtils
+// ---------------------------------------------------------------------------------------
+
+// The methods ISteamUtils and ISteamUtils010 share, written once: both declare them with the same
+// signatures, so one set of overrides lands in each interface's slot for its method.
+template<class Interface>
+class CSteamUtilsMethods : public Interface
 {
 public:
     uint32 GetSecondsSinceAppActive() override { return TinySteam_Utils_GetSecondsSinceAppActive(); }
@@ -167,12 +192,59 @@ public:
     bool DismissGamepadTextInput() override { return false; }
     ESteamHardwareType IsRunningOnSteamHardware() override { return k_ESteamHardwareTypeNone; }
     ESteamHardwareDefaultConfig GetSteamHardwareDefaultConfig() override { return static_cast<ESteamHardwareDefaultConfig>(0); }
+};
+
+// SteamUtils011: the methods above, and IsRunningUnderProton at the end.
+class CSteamUtils final : public CSteamUtilsMethods<ISteamUtils>
+{
+public:
     bool IsRunningUnderProton() override { return false; }
 };
 
-// The methods that SteamGameServer015 and SteamGameServer016 have in common, written once. Both
-// interface classes declare them with the same signatures, so one set of overrides serves either:
-// instantiated for one of the two, each override lands in that interface's slot for its method.
+// SteamUtils001 to 010: the same methods one slot on, around GetCSERIPPort and the slot 011
+// dropped. What a dedicated server asks of the interface - GetAppID above all - is thereby where
+// the header it was built against has it.
+class CSteamUtils010 final : public CSteamUtilsMethods<ISteamUtils010>
+{
+public:
+    // No CSER server to name.
+    bool GetCSERIPPort(uint32* unIP, uint16* usPort) override
+    {
+        if (unIP)
+            *unIP = 0;
+        if (usPort)
+            *usPort = 0;
+        return false;
+    }
+    bool RemovedIn011() override { return false; }
+};
+
+// ---------------------------------------------------------------------------------------
+// SteamGameServer
+// ---------------------------------------------------------------------------------------
+
+// Servers do not hand out session tickets through this module.
+HAuthTicket NoAuthSessionTicket(uint32* pcbTicket)
+{
+    if (pcbTicket)
+        *pcbTicket = 0;
+    return k_HAuthTicketInvalid;
+}
+
+// The public address Steam told the core.
+SteamIPAddress_t PublicIP()
+{
+    static_assert(sizeof(SteamIPAddress_t) == sizeof(TinySteamIPAddress), "TinySteamIPAddress must mirror SteamIPAddress_t");
+    static_assert(offsetof(SteamIPAddress_t, m_eType) == offsetof(TinySteamIPAddress, type), "TinySteamIPAddress must mirror SteamIPAddress_t");
+
+    SteamIPAddress_t address;
+    TinySteam_GS_GetPublicIP(reinterpret_cast<TinySteamIPAddress*>(&address));
+    return address;
+}
+
+// What SteamGameServer011 to 016 declare alike, written once: every version's class declares these
+// methods with one signature, so one set of overrides serves each - instantiated for one of the
+// interfaces, every override lands in that interface's slot for its method.
 template<class Interface>
 class CSteamGameServerMethods : public Interface
 {
@@ -205,15 +277,7 @@ public:
     void SetGameTags(const char* pchGameTags)override { TinySteam_GS_SetGameTags(pchGameTags); }
     void SetGameData(const char* pchGameData)override { TinySteam_GS_SetGameData(pchGameData); }
     void SetRegion(const char* pszRegion)override { TinySteam_GS_SetRegion(pszRegion); }
-    void SetAdvertiseServerActive(bool bActive)override { TinySteam_GS_SetAdvertiseServerActive(bActive ? 1 : 0); }
 
-    // Servers do not hand out session tickets through this module.
-    HAuthTicket GetAuthSessionTicket(void*, int, uint32* pcbTicket, const SteamNetworkingIdentity*) override
-    {
-        if (pcbTicket)
-            *pcbTicket = 0;
-        return k_HAuthTicketInvalid;
-    }
     EBeginAuthSessionResult BeginAuthSession(const void* pAuthTicket, int cbAuthTicket, CSteamID steamID) override
     {
         return static_cast<EBeginAuthSessionResult>(TinySteam_GS_BeginAuthSession(pAuthTicket, cbAuthTicket, steamID.ConvertToUint64()));
@@ -230,15 +294,6 @@ public:
     }
     void GetGameplayStats() override {}
     SteamAPICall_t GetServerReputation() override { return k_uAPICallInvalid; }
-    SteamIPAddress_t GetPublicIP() override
-    {
-        static_assert(sizeof(SteamIPAddress_t) == sizeof(TinySteamIPAddress), "TinySteamIPAddress must mirror SteamIPAddress_t");
-        static_assert(offsetof(SteamIPAddress_t, m_eType) == offsetof(TinySteamIPAddress, type), "TinySteamIPAddress must mirror SteamIPAddress_t");
-
-        SteamIPAddress_t address;
-        TinySteam_GS_GetPublicIP(reinterpret_cast<TinySteamIPAddress*>(&address));
-        return address;
-    }
     bool HandleIncomingPacket(const void* pData, int cbData, uint32 srcIP, uint16 srcPort) override
     {
         return TinySteam_GS_HandleIncomingPacket(pData, cbData, srcIP, srcPort) != 0;
@@ -248,7 +303,6 @@ public:
         return TinySteam_GS_GetNextOutgoingPacket(pOut, cbMaxOut, pNetAdr, pPort);
     }
 
-    // In 015 these follow the deprecated connect and disconnect, in 016 RestrictPlayersToSteamClan.
     CSteamID CreateUnauthenticatedUserConnection() override { return SteamIDFrom(TinySteam_GS_CreateUnauthenticatedUserConnection()); }
     bool BUpdateUserData(CSteamID steamIDUser, const char* pchPlayerName, uint32 uScore) override
     {
@@ -256,17 +310,53 @@ public:
     }
 };
 
-// SteamGameServer002 to 015: the common methods, then the clan calls, the deprecated connect and
-// disconnect, and the deprecated heartbeat controls that end the 015 vtable.
-class CSteamGameServer final : public CSteamGameServerMethods<ISteamGameServer>
+// SteamGameServer011 to 013: after the server data come the deprecated connect and disconnect,
+// the auth session, the heartbeat controls under their first names, and the clan calls. GetPublicIP
+// is left to the versions: a number in 011 and 012, an address in 013.
+template<class Interface>
+class CSteamGameServerMethods011 : public CSteamGameServerMethods<Interface>
+{
+public:
+    bool SendUserConnectAndAuthenticate(uint32 unIPClient, const void* pvAuthBlob, uint32 cubAuthBlobSize, CSteamID* pSteamIDUser) override
+    {
+        // The core is told whether the engine asked for a SteamID: of a blob it refuses it
+        // reports one only to an engine that did not.
+        uint64_t steamID = 0;
+        const bool accepted = TinySteam_GS_SendUserConnectAndAuthenticate(
+            unIPClient, pvAuthBlob, cubAuthBlobSize, pSteamIDUser ? &steamID : nullptr) != 0;
+        if (pSteamIDUser)
+            *pSteamIDUser = SteamIDFrom(accepted ? steamID : 0);
+        return accepted;
+    }
+    void SendUserDisconnect(CSteamID steamIDUser)override { TinySteam_GS_SendUserDisconnect(steamIDUser.ConvertToUint64()); }
+    HAuthTicket GetAuthSessionTicket(void*, int, uint32* pcbTicket) override { return NoAuthSessionTicket(pcbTicket); }
+    void EnableHeartbeats(bool bActive)override { TinySteam_GS_SetAdvertiseServerActive(bActive ? 1 : 0); }
+    void SetHeartbeatInterval(int iHeartbeatInterval)override { TinySteam_GS_SetMasterServerHeartbeatInterval(iHeartbeatInterval); }
+    void ForceHeartbeat() override { TinySteam_GS_ForceMasterServerHeartbeat(); }
+    SteamAPICall_t AssociateWithClan(CSteamID)override { return k_uAPICallInvalid; }
+    SteamAPICall_t ComputeNewPlayerCompatibility(CSteamID)override { return k_uAPICallInvalid; }
+};
+
+// SteamGameServer014 to 016: the advertise switch stands where the connect used to, the auth
+// session follows, and GetPublicIP returns an address.
+template<class Interface>
+class CSteamGameServerMethods014 : public CSteamGameServerMethods<Interface>
+{
+public:
+    void SetAdvertiseServerActive(bool bActive)override { TinySteam_GS_SetAdvertiseServerActive(bActive ? 1 : 0); }
+    SteamIPAddress_t GetPublicIP() override { return PublicIP(); }
+};
+
+// SteamGameServer014 and 015: the clan calls, the deprecated connect and disconnect, and the
+// deprecated heartbeat controls that end the vtable.
+template<class Interface>
+class CSteamGameServerMethodsDeprecated : public CSteamGameServerMethods014<Interface>
 {
 public:
     SteamAPICall_t AssociateWithClan(CSteamID)override { return k_uAPICallInvalid; }
     SteamAPICall_t ComputeNewPlayerCompatibility(CSteamID)override { return k_uAPICallInvalid; }
     bool SendUserConnectAndAuthenticate_DEPRECATED(uint32 unIPClient, const void* pvAuthBlob, uint32 cubAuthBlobSize, CSteamID* pSteamIDUser) override
     {
-        // The core is told whether the engine asked for a SteamID: of a blob it refuses it
-        // reports one only to an engine that did not.
         uint64_t steamID = 0;
         const bool accepted = TinySteam_GS_SendUserConnectAndAuthenticate(
             unIPClient, pvAuthBlob, cubAuthBlobSize, pSteamIDUser ? &steamID : nullptr) != 0;
@@ -279,6 +369,47 @@ public:
     void ForceMasterServerHeartbeat_DEPRECATED() override { TinySteam_GS_ForceMasterServerHeartbeat(); }
 };
 
+// SteamGameServer011 and 012, the interface of Steamworks SDK 1.34 - the one GoldSrc's engine was
+// built against. A caller built for them must not be handed the 015 object: from slot 24 on it
+// would reach other methods than it asked for (GetAuthSessionTicket where it expects
+// CreateUnauthenticatedUserConnection, SetAdvertiseServerActive where it expects EnableHeartbeats).
+class CSteamGameServer011 final : public CSteamGameServerMethods011<ISteamGameServer011>
+{
+public:
+    // An IPv4 address, or 0 when the public address is IPv6.
+    uint32 GetPublicIP() override
+    {
+        const SteamIPAddress_t address = PublicIP();
+        return address.m_eType == k_ESteamIPTypeIPv4 ? address.m_unIPv4 : 0;
+    }
+};
+
+// SteamGameServer013.
+class CSteamGameServer013 final : public CSteamGameServerMethods011<ISteamGameServer013>
+{
+public:
+    SteamIPAddress_t GetPublicIP() override { return PublicIP(); }
+};
+
+// SteamGameServer014: the order of 015, the auth session ticket still as in 011.
+class CSteamGameServer014 final : public CSteamGameServerMethodsDeprecated<ISteamGameServer014>
+{
+public:
+    HAuthTicket GetAuthSessionTicket(void*, int, uint32* pcbTicket) override { return NoAuthSessionTicket(pcbTicket); }
+};
+
+// SteamGameServer015: the common methods, the advertise switch, the auth session, then the clan
+// calls, the deprecated connect and disconnect, and the deprecated heartbeat controls that end the
+// vtable.
+class CSteamGameServer final : public CSteamGameServerMethodsDeprecated<ISteamGameServer>
+{
+public:
+    HAuthTicket GetAuthSessionTicket(void*, int, uint32* pcbTicket, const SteamNetworkingIdentity*) override
+    {
+        return NoAuthSessionTicket(pcbTicket);
+    }
+};
+
 // SteamGameServer016: 39 slots.
 // The first 36 are SteamGameServer015's, in the same order. Then the vtable goes its own way: the
 // deprecated AssociateWithClan, ComputeNewPlayerCompatibility, SendUserConnectAndAuthenticate,
@@ -286,18 +417,301 @@ public:
 // and CreateUnauthenticatedUserConnection and BUpdateUserData follow it. A caller built against
 // 016 must not be handed the object above: past GetNextOutgoingPacket it would reach other
 // methods than it asked for.
-class CSteamGameServer016 final : public CSteamGameServerMethods<ISteamGameServer016>
+class CSteamGameServer016 final : public CSteamGameServerMethods014<ISteamGameServer016>
 {
 public:
+    HAuthTicket GetAuthSessionTicket(void*, int, uint32* pcbTicket, const SteamNetworkingIdentity*) override
+    {
+        return NoAuthSessionTicket(pcbTicket);
+    }
+
     // The real client queues a job for this and reports through a call result. None are produced
     // here, so the request is granted and goes no further.
     bool RestrictPlayersToSteamClan(CSteamID)override { return true; }
 };
 
+// ---------------------------------------------------------------------------------------
+// The interfaces of Steamworks SDK 1.34 beside GameServer and Utils
+// ---------------------------------------------------------------------------------------
+
+// Valve's steam_api.dll of that time - the one in Half-Life's folder - hands the game server out
+// only if SteamClient012 also hands out Apps005, HTTP002, Networking005 and GameServerStats001,
+// and Half-Life's engine calls ISteamUser016 without checking for null. The objects below answer
+// the way the real client does when a feature is unavailable; where the core has something real,
+// they go to it.
+
+// The user of the pipe is the game server itself.
+class CSteamUser016 final : public ISteamUser016
+{
+public:
+    HSteamUser GetHSteamUser() override { return g_user.load(std::memory_order_acquire); }
+    bool BLoggedOn() override { return TinySteam_GS_BLoggedOn() != 0; }
+    CSteamID GetSteamID() override { return SteamIDFrom(TinySteam_GS_GetSteamID()); }
+
+    // No client auth blob is made here.
+    int InitiateGameConnection(void*, int, CSteamID, uint32, uint16, bool) override { return 0; }
+    void TerminateGameConnection(uint32, uint16) override {}
+    void TrackAppUsageEvent(CGameID, int, const char*) override {}
+    bool GetUserDataFolder(char*, int) override { return false; }
+
+    // This module has no voice codec.
+    void StartVoiceRecording() override {}
+    void StopVoiceRecording() override {}
+    EVoiceResult GetAvailableVoice(uint32* pcbCompressed, uint32* pcbUncompressed, uint32) override
+    {
+        if (pcbCompressed)
+            *pcbCompressed = 0;
+        if (pcbUncompressed)
+            *pcbUncompressed = 0;
+        return k_EVoiceResultNotInitialized;
+    }
+    EVoiceResult GetVoice(bool, void*, uint32, uint32* nBytesWritten, bool, void*, uint32, uint32* nUncompressBytesWritten, uint32) override
+    {
+        if (nBytesWritten)
+            *nBytesWritten = 0;
+        if (nUncompressBytesWritten)
+            *nUncompressBytesWritten = 0;
+        return k_EVoiceResultNotInitialized;
+    }
+    EVoiceResult DecompressVoice(const void*, uint32, void*, uint32, uint32* nBytesWritten, uint32) override
+    {
+        if (nBytesWritten)
+            *nBytesWritten = 0;
+        return k_EVoiceResultNotInitialized;
+    }
+    uint32 GetVoiceOptimalSampleRate() override { return 0; }
+
+    HAuthTicket GetAuthSessionTicket(void*, int, uint32* pcbTicket) override { return NoAuthSessionTicket(pcbTicket); }
+    EBeginAuthSessionResult BeginAuthSession(const void* pAuthTicket, int cbAuthTicket, CSteamID steamID) override
+    {
+        return static_cast<EBeginAuthSessionResult>(TinySteam_GS_BeginAuthSession(pAuthTicket, cbAuthTicket, steamID.ConvertToUint64()));
+    }
+    void EndAuthSession(CSteamID steamID) override { TinySteam_GS_EndAuthSession(steamID.ConvertToUint64()); }
+    void CancelAuthTicket(HAuthTicket) override {}
+    EUserHasLicenseForAppResult UserHasLicenseForApp(CSteamID, AppId_t) override
+    {
+        return k_EUserHasLicenseResultNoAuth;
+    }
+    bool BIsBehindNAT() override { return false; }
+    void AdvertiseGame(CSteamID, uint32, uint16) override {}
+    SteamAPICall_t RequestEncryptedAppTicket(void*, int) override { return k_uAPICallInvalid; }
+    bool GetEncryptedAppTicket(void*, int, uint32* pcbTicket) override
+    {
+        if (pcbTicket)
+            *pcbTicket = 0;
+        return false;
+    }
+};
+
+// The game was not launched through Steam: it owns nothing.
+class CSteamApps005 final : public ISteamApps005
+{
+public:
+    bool BIsSubscribed() override { return false; }
+    bool BIsLowViolence() override { return false; }
+    bool BIsCybercafe() override { return false; }
+    bool BIsVACBanned() override { return false; }
+    const char* GetCurrentGameLanguage() override { return TinySteam_Utils_GetSteamUILanguage(); }
+    const char* GetAvailableGameLanguages() override { return ""; }
+    bool BIsSubscribedApp(AppId_t) override { return false; }
+    bool BIsDlcInstalled(AppId_t) override { return false; }
+    uint32 GetEarliestPurchaseUnixTime(AppId_t) override { return 0; }
+    bool BIsSubscribedFromFreeWeekend() override { return false; }
+    int GetDLCCount() override { return 0; }
+    bool BGetDLCDataByIndex(int, AppId_t*, bool*, char*, int) override { return false; }
+    void InstallDLC(AppId_t) override {}
+    void UninstallDLC(AppId_t) override {}
+    void RequestAppProofOfPurchaseKey(AppId_t) override {}
+    bool GetCurrentBetaName(char* pchName, int cchNameBufferSize) override
+    {
+        if (pchName != nullptr && cchNameBufferSize > 0)
+            pchName[0] = '\0';
+        return false;
+    }
+    bool MarkContentCorrupt(bool) override { return false; }
+    uint32 GetInstalledDepots(DepotId_t*, uint32) override { return 0; }
+    uint32 GetAppInstallDir(AppId_t, char* pchFolder, uint32 cchFolderBufferSize) override
+    {
+        if (pchFolder != nullptr && cchFolderBufferSize > 0)
+            pchFolder[0] = '\0';
+        return 0;
+    }
+    SteamAPICall_t RegisterActivationCode(const char*) override { return k_uAPICallInvalid; }
+};
+
+// No HTTP request can be sent, so none is ever created: every handle is invalid.
+class CSteamHTTP002 final : public ISteamHTTP002
+{
+public:
+    HTTPRequestHandle CreateHTTPRequest(EHTTPMethod, const char*) override { return k_HTTPRequestInvalid; }
+    bool SetHTTPRequestContextValue(HTTPRequestHandle, uint64) override { return false; }
+    bool SetHTTPRequestNetworkActivityTimeout(HTTPRequestHandle, uint32) override { return false; }
+    bool SetHTTPRequestHeaderValue(HTTPRequestHandle, const char*, const char*) override { return false; }
+    bool SetHTTPRequestGetOrPostParameter(HTTPRequestHandle, const char*, const char*) override { return false; }
+    bool SendHTTPRequest(HTTPRequestHandle, SteamAPICall_t* pCallHandle) override
+    {
+        if (pCallHandle)
+            *pCallHandle = k_uAPICallInvalid;
+        return false;
+    }
+    bool SendHTTPRequestAndStreamResponse(HTTPRequestHandle hRequest, SteamAPICall_t* pCallHandle) override
+    {
+        return SendHTTPRequest(hRequest, pCallHandle);
+    }
+    bool DeferHTTPRequest(HTTPRequestHandle) override { return false; }
+    bool PrioritizeHTTPRequest(HTTPRequestHandle) override { return false; }
+    bool GetHTTPResponseHeaderSize(HTTPRequestHandle, const char*, uint32* unResponseHeaderSize) override
+    {
+        if (unResponseHeaderSize)
+            *unResponseHeaderSize = 0;
+        return false;
+    }
+    bool GetHTTPResponseHeaderValue(HTTPRequestHandle, const char*, uint8*, uint32) override { return false; }
+    bool GetHTTPResponseBodySize(HTTPRequestHandle, uint32* unBodySize) override
+    {
+        if (unBodySize)
+            *unBodySize = 0;
+        return false;
+    }
+    bool GetHTTPResponseBodyData(HTTPRequestHandle, uint8*, uint32) override { return false; }
+    bool GetHTTPStreamingResponseBodyData(HTTPRequestHandle, uint32, uint8*, uint32) override { return false; }
+    bool ReleaseHTTPRequest(HTTPRequestHandle) override { return false; }
+    bool GetHTTPDownloadProgressPct(HTTPRequestHandle, float* pflPercentOut) override
+    {
+        if (pflPercentOut)
+            *pflPercentOut = 0.0f;
+        return false;
+    }
+    bool SetHTTPRequestRawPostBody(HTTPRequestHandle, const char*, uint8*, uint32) override { return false; }
+};
+
+// There is no peer to reach.
+class CSteamNetworking005 final : public ISteamNetworking005
+{
+public:
+    bool SendP2PPacket(CSteamID, const void*, uint32, EP2PSend, int) override { return false; }
+    bool IsP2PPacketAvailable(uint32* pcubMsgSize, int) override
+    {
+        if (pcubMsgSize)
+            *pcubMsgSize = 0;
+        return false;
+    }
+    bool ReadP2PPacket(void*, uint32, uint32* pcubMsgSize, CSteamID*, int) override
+    {
+        if (pcubMsgSize)
+            *pcubMsgSize = 0;
+        return false;
+    }
+    bool AcceptP2PSessionWithUser(CSteamID) override { return false; }
+    bool CloseP2PSessionWithUser(CSteamID) override { return false; }
+    bool CloseP2PChannelWithUser(CSteamID, int) override { return false; }
+    bool GetP2PSessionState(CSteamID, P2PSessionState_t* pConnectionState) override
+    {
+        if (pConnectionState)
+            memset(pConnectionState, 0, sizeof *pConnectionState);
+        return false;
+    }
+    bool AllowP2PPacketRelay(bool) override { return true; }
+    SNetListenSocket_t CreateListenSocket(int, uint32, uint16, bool) override { return 0; }
+    SNetSocket_t CreateP2PConnectionSocket(CSteamID, int, int, bool) override { return 0; }
+    SNetSocket_t CreateConnectionSocket(uint32, uint16, int) override { return 0; }
+    bool DestroySocket(SNetSocket_t, bool) override { return false; }
+    bool DestroyListenSocket(SNetListenSocket_t, bool) override { return false; }
+    bool SendDataOnSocket(SNetSocket_t, void*, uint32, bool) override { return false; }
+    bool IsDataAvailableOnSocket(SNetSocket_t, uint32* pcubMsgSize) override
+    {
+        if (pcubMsgSize)
+            *pcubMsgSize = 0;
+        return false;
+    }
+    bool RetrieveDataFromSocket(SNetSocket_t, void*, uint32, uint32* pcubMsgSize) override
+    {
+        if (pcubMsgSize)
+            *pcubMsgSize = 0;
+        return false;
+    }
+    bool IsDataAvailable(SNetListenSocket_t, uint32* pcubMsgSize, SNetSocket_t* phSocket) override
+    {
+        if (pcubMsgSize)
+            *pcubMsgSize = 0;
+        if (phSocket)
+            *phSocket = 0;
+        return false;
+    }
+    bool RetrieveData(SNetListenSocket_t, void*, uint32, uint32* pcubMsgSize, SNetSocket_t* phSocket) override
+    {
+        if (pcubMsgSize)
+            *pcubMsgSize = 0;
+        if (phSocket)
+            *phSocket = 0;
+        return false;
+    }
+    bool GetSocketInfo(SNetSocket_t, CSteamID*, int* peSocketStatus, uint32* punIPRemote, uint16* punPortRemote) override
+    {
+        if (peSocketStatus)
+            *peSocketStatus = 0;
+        if (punIPRemote)
+            *punIPRemote = 0;
+        if (punPortRemote)
+            *punPortRemote = 0;
+        return false;
+    }
+    bool GetListenSocketInfo(SNetListenSocket_t, uint32* pnIP, uint16* pnPort) override
+    {
+        if (pnIP)
+            *pnIP = 0;
+        if (pnPort)
+            *pnPort = 0;
+        return false;
+    }
+    ESNetSocketConnectionType GetSocketConnectionType(SNetSocket_t) override { return k_ESNetSocketConnectionTypeNotConnected; }
+    int GetMaxPacketSize(SNetSocket_t) override { return 0; }
+};
+
+// Achievements and statistics of the players are not kept.
+class CSteamGameServerStats001 final : public ISteamGameServerStats001
+{
+public:
+    SteamAPICall_t RequestUserStats(CSteamID) override { return k_uAPICallInvalid; }
+    bool GetUserStat(CSteamID, const char*, int32* pData) override
+    {
+        if (pData)
+            *pData = 0;
+        return false;
+    }
+    bool GetUserStat(CSteamID, const char*, float* pData) override
+    {
+        if (pData)
+            *pData = 0.0f;
+        return false;
+    }
+    bool GetUserAchievement(CSteamID, const char*, bool* pbAchieved) override
+    {
+        if (pbAchieved)
+            *pbAchieved = false;
+        return false;
+    }
+    bool SetUserStat(CSteamID, const char*, int32) override { return false; }
+    bool SetUserStat(CSteamID, const char*, float) override { return false; }
+    bool UpdateUserAvgRateStat(CSteamID, const char*, float, double) override { return false; }
+    bool SetUserAchievement(CSteamID, const char*) override { return false; }
+    bool ClearUserAchievement(CSteamID, const char*) override { return false; }
+    SteamAPICall_t StoreUserStats(CSteamID) override { return k_uAPICallInvalid; }
+};
+
 // Plain objects with nothing to construct; defined here because CSteamClient hands out their addresses.
 CSteamUtils g_utils;
+CSteamUtils010 g_utils010;
 CSteamGameServer g_gameServer;
+CSteamGameServer011 g_gameServer011;
+CSteamGameServer013 g_gameServer013;
+CSteamGameServer014 g_gameServer014;
 CSteamGameServer016 g_gameServer016;
+CSteamUser016 g_user016;
+CSteamApps005 g_apps005;
+CSteamHTTP002 g_http002;
+CSteamNetworking005 g_networking005;
+CSteamGameServerStats001 g_gameServerStats001;
 
 class CSteamClient final : public ISteamClient
 {
@@ -348,11 +762,21 @@ public:
         g_user.store(0);
     }
 
+    // The SDK declares every lookup as handing out its interface whatever version was asked for,
+    // and the caller reads the pointer through the header it was built against - the version it
+    // named. So each lookup hands out the object with that version's vtable, and nothing when the
+    // version is not among those declared here.
     ISteamGameServer* GetISteamGameServer(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) override
     {
         ISteamGameServer* result = GameServerFor(hSteamUser, hSteamPipe, pchVersion);
         LogInterfaceRequest(pchVersion, result != nullptr);
         return result;
+    }
+
+    ISteamUser* GetISteamUser(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) override
+    {
+        return reinterpret_cast<ISteamUser*>(FixedInterface(hSteamUser, hSteamPipe, pchVersion,
+            STEAMUSER016_INTERFACE_VERSION, &g_user016));
     }
 
     ISteamUtils* GetISteamUtils(HSteamPipe hSteamPipe, const char* pchVersion) override
@@ -375,22 +799,38 @@ public:
         return result;
     }
 
+    ISteamGameServerStats* GetISteamGameServerStats(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion)override
+    {
+        return reinterpret_cast<ISteamGameServerStats*>(FixedInterface(hSteamUser, hSteamPipe, pchVersion,
+            STEAMGAMESERVERSTATS001_INTERFACE_VERSION, &g_gameServerStats001));
+    }
+    ISteamApps* GetISteamApps(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion)override
+    {
+        return reinterpret_cast<ISteamApps*>(FixedInterface(hSteamUser, hSteamPipe, pchVersion,
+            STEAMAPPS005_INTERFACE_VERSION, &g_apps005));
+    }
+    ISteamNetworking* GetISteamNetworking(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion)override
+    {
+        return reinterpret_cast<ISteamNetworking*>(FixedInterface(hSteamUser, hSteamPipe, pchVersion,
+            STEAMNETWORKING005_INTERFACE_VERSION, &g_networking005));
+    }
+    ISteamHTTP* GetISteamHTTP(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion)override
+    {
+        return reinterpret_cast<ISteamHTTP*>(FixedInterface(hSteamUser, hSteamPipe, pchVersion,
+            STEAMHTTP002_INTERFACE_VERSION, &g_http002));
+    }
+
     void SetLocalIPBinding(const SteamIPAddress_t&, uint16)override {}
-    ISteamUser* GetISteamUser(HSteamUser, HSteamPipe, const char*)override { return nullptr; }
     ISteamFriends* GetISteamFriends(HSteamUser, HSteamPipe, const char*)override { return nullptr; }
     ISteamMatchmaking* GetISteamMatchmaking(HSteamUser, HSteamPipe, const char*)override { return nullptr; }
     ISteamMatchmakingServers* GetISteamMatchmakingServers(HSteamUser, HSteamPipe, const char*)override { return nullptr; }
     ISteamUserStats* GetISteamUserStats(HSteamUser, HSteamPipe, const char*)override { return nullptr; }
-    ISteamGameServerStats* GetISteamGameServerStats(HSteamUser, HSteamPipe, const char*)override { return nullptr; }
-    ISteamApps* GetISteamApps(HSteamUser, HSteamPipe, const char*)override { return nullptr; }
-    ISteamNetworking* GetISteamNetworking(HSteamUser, HSteamPipe, const char*)override { return nullptr; }
     ISteamRemoteStorage* GetISteamRemoteStorage(HSteamUser, HSteamPipe, const char*)override { return nullptr; }
     ISteamScreenshots* GetISteamScreenshots(HSteamUser, HSteamPipe, const char*)override { return nullptr; }
     void RunFrame() override {}
     uint32 GetIPCCallCount() override { return 0; }
     void SetWarningMessageHook(SteamAPIWarningMessageHook_t)override {}
     bool BShutdownIfAllPipesClosed() override { return true; }
-    ISteamHTTP* GetISteamHTTP(HSteamUser, HSteamPipe, const char*)override { return nullptr; }
     ISteamController* GetISteamController(HSteamUser, HSteamPipe, const char*)override { return nullptr; }
     ISteamUGC* GetISteamUGC(HSteamUser, HSteamPipe, const char*)override { return nullptr; }
     ISteamMusic* GetISteamMusic(HSteamUser, HSteamPipe, const char*)override { return nullptr; }
@@ -410,21 +850,41 @@ private:
     // The lookups themselves; the public methods log what was asked for.
     static ISteamGameServer* GameServerFor(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion)
     {
-        if (!OwnsSession(hSteamUser, hSteamPipe) || !IsGameServerVersion(pchVersion))
-        {
+        if (!OwnsSession(hSteamUser, hSteamPipe))
             return nullptr;
-        }
 
-        // SteamGameServer016 has the vtable of its own class. The SDK declares this lookup as
-        // handing out ISteamGameServer whatever the version asked for, and the caller reads the
-        // pointer through the header it was built against - the version it named.
-        return IsGameServer016Version(pchVersion) ? reinterpret_cast<ISteamGameServer*>(&g_gameServer016) : &g_gameServer;
+        void* object = nullptr;
+        switch (InterfaceNumber(pchVersion, "SteamGameServer"))
+        {
+        case 11:    // 011 and 012 differ in LogOn alone
+        case 12: object = &g_gameServer011; break;
+        case 13: object = &g_gameServer013; break;
+        case 14: object = &g_gameServer014; break;
+        case 15: object = &g_gameServer; break;
+        case 16: object = &g_gameServer016; break;
+        default: break;    // 002 to 010 are not declared
+        }
+        return reinterpret_cast<ISteamGameServer*>(object);
     }
 
     static ISteamUtils* UtilsFor(HSteamPipe hSteamPipe, const char* pchVersion)
     {
         // Pipe 0 is never a pipe, and is what the session leaves behind when it is released.
-        return hSteamPipe != 0 && hSteamPipe == g_pipe.load() && IsUtilsVersion(pchVersion) ? &g_utils : nullptr;
+        if (hSteamPipe == 0 || hSteamPipe != g_pipe.load())
+            return nullptr;
+
+        const int number = InterfaceNumber(pchVersion, "SteamUtils");
+        if (number < 1 || number > 11)
+            return nullptr;
+        return number <= 10 ? reinterpret_cast<ISteamUtils*>(&g_utils010) : &g_utils;
+    }
+
+    // An interface that exists in one version here: for the session's pipe and user, else nothing.
+    static void* FixedInterface(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion, const char* expected, void* object)
+    {
+        void* result = OwnsSession(hSteamUser, hSteamPipe) && IsVersion(pchVersion, expected) ? object : nullptr;
+        LogInterfaceRequest(pchVersion, result != nullptr);
+        return result;
     }
 };
 
@@ -487,6 +947,21 @@ TINYSTEAM_EXPORT int Steam_GetAPICallResult(HSteamPipe, SteamAPICall_t, void*, i
 
 // Per-thread allocator housekeeping in Valve's client; nothing to do here.
 TINYSTEAM_EXPORT void Steam_ReleaseThreadLocalMemory() {}
+
+// The SDK shim reports through this what it asked an interface for and did not get.
+TINYSTEAM_EXPORT void Steam_NotifyMissingInterface(HSteamPipe hSteamPipe, const char* pchVersionToService)
+{
+    char line[160];
+    std::snprintf(line, sizeof line, "shim reports \"%s\" missing on pipe %d",
+        pchVersionToService != nullptr ? pchVersionToService : "(null)", hSteamPipe);
+    TinySteam_Log(line);
+}
+
+// Whether CreateInterface above knows the name.
+TINYSTEAM_EXPORT int Steam_IsKnownInterface(const char* pchVersion)
+{
+    return IsSteamClientVersion(pchVersion) ? 1 : 0;
+}
 
 namespace
 {
