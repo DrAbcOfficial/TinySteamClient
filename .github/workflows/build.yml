@@ -1,6 +1,6 @@
 name: build
 
-# Every push and pull request builds the two main targets and runs the core's checks. The release
+# Every push and pull request builds the three main targets and runs the core's checks. The release
 # workflow builds all seven on a tag.
 
 on:
@@ -30,6 +30,9 @@ jobs:
           - rid: win-x64
             os: windows-2025
             configure: '-A x64'
+          - rid: win-x86
+            os: windows-2025
+            configure: '-A Win32'
 
     steps:
       # Third-party actions are pinned to a commit, with the tag they were resolved from beside it.

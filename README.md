@@ -1,6 +1,7 @@
 # TinySteamClient
 
-A minimal `steamclient64.dll` / `steamclient.so` / `steamclient.dylib` for GoldSrc dedicated servers, built on
+A minimal `steamclient64.dll` / `steamclient.dll` / `steamclient.so` / `steamclient.dylib` for GoldSrc dedicated
+servers, built on
 [SteamKit2](https://github.com/SteamRE/SteamKit).
 
 ## Build
@@ -24,6 +25,12 @@ and the hard bounds of the core are cache variables as well; see [Build-time con
 | Linux x64, Linux ARM64 | `steamclient.so` |
 | macOS x64, macOS ARM64 | `steamclient.dylib` |
 
+The classic GoldSrc engines are 32-bit, so their shim is the Windows x86 one:
+
+```
+cmake -S . -B build-x86 -A Win32 -DTINYSTEAM_RID=win-x86 && cmake --build build-x86 --config Release
+```
+
 ## Checks
 
 - `dotnet run --project Core.Tests -c Release` runs the core's offline checks: the layouts that cross the C
@@ -43,6 +50,8 @@ the way a server browser does. It links nothing of the library, so a C++ compile
 cmake -S . -B build -DTINYSTEAM_LAB=ON && cmake --build build --config Release
 build/lab/Release/tinysteam_lab run                 ; against the library built next to it
 build/lab/Release/tinysteam_lab probe <ip> <port>   ; against any server that runs the shim
+build/lab/Release/tinysteam_lab steamapi --sdk <Valve's steam_api dll>
+                                                    ; the same, through Valve's own steam_api
 ```
 
 `run` logs a game server on to the real Steam and holds what comes back against this document: the
@@ -57,17 +66,69 @@ advertises itself.
 
 With a single-configuration generator the program stands in `build/lab/` without the `Release`.
 
+`steamapi` puts Valve's own `steam_api.dll` between the host and the library. `--sdk` names a copy of
+one - `steam_api64.dll` from Sven Co-op's folder, or `steam_api.dll` from Half-Life's - and from then
+on everything goes through its code: the init, the callbacks it dispatches into the objects registered
+with it, and, of the later generation, the flat functions it jumps into the vtable with. The library it
+loads is found by its own search, and which one it got is compared with the one the lab loads itself;
+another is asked nothing. Two generations are told apart:
+
+- Steamworks SDK 1.58 on (`steam_api64.dll`, 64-bit): `SteamInternal_GameServer_Init_V2`, then
+  `SteamClient017` and `023`, `SteamGameServer015` and `SteamUtils011`. A local library comes first in
+  its search.
+- Steamworks SDK 1.34 (`steam_api.dll`, 32-bit): `SteamGameServer_Init`, then `SteamClient012`,
+  `SteamGameServer011`, `SteamUtils005` and what it asks for beside the game server before it lets one
+  start (`SteamUser016`, `STEAMAPPS_INTERFACE_VERSION005`, `STEAMHTTP_INTERFACE_VERSION002`,
+  `SteamNetworking005`, `SteamGameServerStats001`). While Steam runs, it loads the client the registry
+  names (`HKCU\Software\Valve\Steam\ActiveProcess\SteamClientDll`) before it looks for a
+  `steamclient.dll` of its own, so on a machine with a Steam on it the check needs
+  `--steam-not-running`, which hides the user's registry from the process for the init - as it is on a
+  machine where no Steam runs. It needs the 32-bit lab:
+
+```
+cmake -S . -B build-x86 -A Win32 -DTINYSTEAM_RID=win-x86 -DTINYSTEAM_LAB=ON && cmake --build build-x86 --config Release
+build-x86/lab/Release/tinysteam_lab steamapi --sdk <Half-Life>\steam_api.dll --steam-not-running
+```
+
+## Interfaces
+
+What `CreateInterface` and the accessors of `ISteamClient` hand out. Every version gets the vtable the
+real client serves it by, so the calls of an engine land where it expects them:
+
+| Interface | Versions served | |
+| --- | --- | --- |
+| `SteamClient` | 012–023 | one object; 006–011 are refused, their head is laid out differently |
+| `SteamGameServer` | 011–016 | an object per layout: 011 and 012, 013, 014, 015, 016; 002–010 are refused |
+| `SteamUtils` | 001–011 | 001–010 through the vtable that still has `GetCSERIPPort`, so `GetAppID` is where these expect it |
+| `SteamUser016`, `STEAMAPPS_INTERFACE_VERSION005`, `STEAMHTTP_INTERFACE_VERSION002`, `SteamNetworking005`, `SteamGameServerStats001` | one each | what `steam_api.dll` of SDK 1.34 asks for beside the game server; answered, with nothing behind it |
+
+The exports an engine's shim resolves are there as well: `CreateInterface`, `Steam_BGetCallback`,
+`Steam_FreeLastCallback`, `Steam_GetAPICallResult`, `Steam_ReleaseThreadLocalMemory`,
+`Steam_NotifyMissingInterface` and `Steam_IsKnownInterface`. Every interface asked for is logged
+(`shim asks for "SteamGameServer011": served`).
+
 ## Limitations
 
 - **Dedicated servers only.** A client-style init (`SteamAPI_Init`) in the same process makes the shim load
   Valve's own `steamclient64.dll` from the Steam installation, which shadows this module by name.
-- No player-side interfaces (`ISteamUser`, `ISteamFriends`, …): they return nothing.
+- No player-side interfaces beyond the stubs of SDK 1.34: `ISteamUser016`, `ISteamApps005`,
+  `ISteamHTTP002`, `ISteamNetworking005` and `ISteamGameServerStats001` are what Valve's
+  `steam_api.dll` of that SDK asks for before it lets a game server start. They answer, and return
+  nothing an engine could use: no call results, no HTTP request, no P2P. `ISteamFriends` and the rest
+  are refused.
+- **A running Steam wins on the 1.34 generation.** `steam_api.dll` of Steamworks SDK 1.34 - the one in
+  Half-Life's folder, which `hlds.exe` goes through - loads the client that
+  `HKCU\Software\Valve\Steam\ActiveProcess\SteamClientDll` names while Steam runs, before it looks
+  for a `steamclient.dll` of its own. This shim is what that engine gets where no Steam runs, which is
+  what a dedicated server machine is. `steam_api64.dll` of 1.58 on loads a local library first.
+- No voice: `GetVoice` and `DecompressVoice` answer `k_EVoiceResultNotInitialized`, so an engine's
+  Steam voice path decodes nothing.
 - No call results: `GetAPICallResult` always reports failure, and `GetServerReputation`,
   `AssociateWithClan` and `ComputeNewPlayerCompatibility` return invalid handles.
 - `RestrictPlayersToSteamClan`, the one method `SteamGameServer016` adds, is granted and nothing
-  further happens: the real client answers it through a call result. `SteamGameServer002` to `016`
-  are served; 016 dropped six deprecated methods of 015, so it is not the same vtable with a slot
-  appended.
+  further happens: the real client answers it through a call result. 016 dropped the six deprecated
+  methods of 015, and with them the way to set the heartbeat interval: the library's 300 seconds stand
+  there.
 - No `ISteamNetworkingSockets`, so FakeIP is unavailable.
 - `LogOn(token)` cannot redeem a logon token and is treated as an anonymous logon; `UserHasLicenseForApp`
   always reports a license; `GetAuthSessionTicket` issues nothing.
@@ -125,8 +186,9 @@ told Steam.
 
 - A heartbeat goes out only for a server the engine advertises (`SetAdvertiseServerActive(true)`)
   and that has a name, and only while logged on. The first follows at once, then one every 300
-  seconds (`SetMasterServerHeartbeatInterval` sets another; a negative one is the 300 again), and
-  one ten seconds after the description first changed: a burst of changes is reported once.
+  seconds (`SetMasterServerHeartbeatInterval` sets another - `SetHeartbeatInterval` in
+  `SteamGameServer011` to `013`, and nothing in `016`; a negative one is the 300 again), and one ten
+  seconds after the description first changed: a burst of changes is reported once.
 - `SetAdvertiseServerActive(false)` takes the server off the list at once (`AMGameServerRemove`),
   once a heartbeat has put it there, and stops the heartbeats. `ForceMasterServerHeartbeat` makes
   the next one due at once, under the same conditions: a heartbeat is what puts a server on the
@@ -243,4 +305,8 @@ buffer the engine offers to `GetNextOutgoingPacket` is dropped rather than cut, 
   (MIT).
 - Steamworks SDK: the declarations in `native/include/steamworks.h` are written after Valve's Steamworks SDK
   1.65 headers; copyright Valve Corporation. `SteamGameServer016` is the exception, which no public SDK
-  declares yet: its 39 slots are the ones `steamclient64.dll` serves.
+  declares yet: its 39 slots are the ones `steamclient64.dll` serves. So are the interfaces of SDK 1.34
+  that later SDKs no longer declare (`ISteamUtils010`, `ISteamGameServer011`, `013` and `014`,
+  `ISteamUser016`, `ISteamApps005`, `ISteamHTTP002`, `ISteamNetworking005`,
+  `ISteamGameServerStats001`): they are written after the headers of that SDK, and their slots the ones
+  `steamclient64.dll` serves.
