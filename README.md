@@ -44,6 +44,15 @@ cmake -S . -B build-x86 -A Win32 -DTINYSTEAM_RID=win-x86 && cmake --build build-
 - `cmake -S native -B <build> -DTINYSTEAM_SDK_DIR=<Steamworks SDK>` adds `steamworks_check`, which holds
   `native/include/steamworks.h` against the SDK's headers - signatures at compile time, slots at run time:
   `ctest --test-dir <build> -C Release -R steamworks`.
+- Every build of the core reports what departs from the C# it is held to: all the rules of the .NET
+  analyzers and the conventions of [.editorconfig](.editorconfig) - the names, the type spelled out
+  where `var` would do, the file-scoped namespace. `dotnet format <project> --verify-no-changes` says
+  what it would still change.
+- The C++ is held to what [.clang-tidy](.clang-tidy) names, on the compilation database of the build:
+  `cmake -S native -B <build> -G Ninja -DCMAKE_EXPORT_COMPILE_COMMANDS=ON`, then
+  `clang-tidy -p <build> --warnings-as-errors='.*' src/steamclient.cpp tests/layout_check.cpp` in the
+  environment of the compiler, and the same from `lab/` for `lab.cpp`. The file says why each check
+  that is off is off.
 - [The online check](#online-check) runs the published library against the real Steam.
 
 ## Online check
