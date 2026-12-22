@@ -23,7 +23,9 @@ get_filename_component(TINYSTEAM_ROOT_DIR "${CMAKE_CURRENT_SOURCE_DIR}/.." ABSOL
 
 add_executable(tinysteam_lab lab.cpp)
 target_compile_features(tinysteam_lab PRIVATE cxx_std_17)
-target_include_directories(tinysteam_lab SYSTEM PRIVATE "${TINYSTEAM_ROOT_DIR}/native/include")
+# native/include has the Steamworks declarations an engine's shim asks by, native/tests the lists
+# that name every vtable slot of every interface, which the lab goes through version by version.
+target_include_directories(tinysteam_lab SYSTEM PRIVATE "${TINYSTEAM_ROOT_DIR}/native/include" "${TINYSTEAM_ROOT_DIR}/native/tests")
 
 if(WIN32)
   target_compile_definitions(tinysteam_lab PRIVATE _CRT_SECURE_NO_WARNINGS NOMINMAX WIN32_LEAN_AND_MEAN)

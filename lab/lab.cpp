@@ -3,6 +3,8 @@
 //
 //   tinysteam_lab run [options]       loads the library next to itself, or the one --dll names, logs
 //                                     a game server on to Steam and checks what comes back
+//         --interface 2..16             the game server version the engine was built against
+//         --client 6..23                the SteamClient version it asks for first
 //   tinysteam_lab probe <ip> <port>   asks the server browser queries of a server running the shim
 //   tinysteam_lab steamapi --sdk <dll> [options]
 //                                     puts Valve's own steam_api.dll or steam_api64.dll between: it loads
@@ -40,6 +42,7 @@
 // steamclient.dll of its own - and names nothing on a server machine. --steam-not-running hides
 // the user's registry from this process for the init, as it is where Steam does not run.
 
+#include "layouts.h"
 #include "steamworks.h"
 
 #include <algorithm>
@@ -125,12 +128,34 @@ void skip(const std::string& what, const std::string& why)
     line("SKIP %s: %s", what.c_str(), why.c_str());
 }
 
+// A check that prints only when it fails: what one client version hands out is dozens of checks,
+// and what is wanted of them is the count and anything that failed.
+bool quiet(bool ok, const std::string& what, const std::string& detail = std::string())
+{
+    if (ok)
+        g_passed++;
+    else
+    {
+        g_failed++;
+        line("FAIL %s%s%s", what.c_str(), detail.empty() ? "" : ": ", detail.c_str());
+    }
+    return ok;
+}
+
 std::string join(const std::vector<std::string>& parts)
 {
     std::string text;
     for (const std::string& part : parts)
         text += (text.empty() ? "" : "; ") + part;
     return text;
+}
+
+// A version number as the interface names carry it: 006, 015.
+std::string threeDigits(int number)
+{
+    char digits[4];
+    std::snprintf(digits, sizeof digits, "%03d", number);
+    return digits;
 }
 
 int summary()
@@ -993,6 +1018,7 @@ struct Options
     uint16_t port = 27015;
     uint16_t queryPort = 0xFFFF;    // MASTERSERVERUPDATERPORT_USEGAMESOCKETSHARE, what GoldSrc passes
     int interfaceNumber = 15;
+    int clientNumber = 23;    // run: the SteamClient version the engine asks for first
     int advertiseSeconds = 30;
     int heartbeatSeconds = 10;
     int logonSeconds = 90;
@@ -1003,6 +1029,16 @@ struct Options
     bool steamNotRunning = false;    // steamapi: the user's registry hidden for the init, as where no Steam runs
     std::string name = "TinySteamClient lab: an online check, not a game server";
 };
+
+// Whether a class declares a method. The interface classes differ in what they have, and a call to
+// what a class lacks does not compile: the question is put to the compiler, for each class.
+#define DECLARES(Trait, ...) \
+    template<class Of, class = void> struct Trait : std::false_type {}; \
+    template<class Of> struct Trait<Of, std::void_t<decltype __VA_ARGS__>> : std::true_type {};
+
+// HandleIncomingPacket and GetNextOutgoingPacket: on the game server from 011 on, and on the master
+// server updater before.
+DECLARES(DeclaresDatagrams, (std::declval<Of*>()->HandleIncomingPacket(nullptr, 0, 0, 0)))
 
 // What an engine is to the library: a game server interface, the pipe its callbacks come by, and
 // the socket of its game port.
@@ -1112,7 +1148,7 @@ private:
             m_received++;
             if (m_handle)
                 m_handle(buffer, received, fromAddress, fromPort);
-            else
+            else if constexpr (DeclaresDatagrams<GameServer>::value)
                 m_gameServer->HandleIncomingPacket(buffer, received, fromAddress, fromPort);
         }
     }
@@ -1124,8 +1160,11 @@ private:
         {
             uint32_t address = 0;
             uint16_t port = 0;
-            int length = m_next ? m_next(buffer, sizeof buffer, &address, &port)
-                                : m_gameServer->GetNextOutgoingPacket(buffer, sizeof buffer, &address, &port);
+            int length = 0;
+            if (m_next)
+                length = m_next(buffer, sizeof buffer, &address, &port);
+            else if constexpr (DeclaresDatagrams<GameServer>::value)
+                length = m_gameServer->GetNextOutgoingPacket(buffer, sizeof buffer, &address, &port);
             if (length <= 0)
                 break;
             m_sent++;
@@ -1294,69 +1333,19 @@ void advertise(GameServer* gameServer, bool active)
         gameServer->SetAdvertiseServerActive(active);
 }
 
-// initialize is false when the SDK's shim has started the library already. afterLogon runs once
-// the server is on the line.
+// The server browser's queries: nothing is answered off the list; on it, the sequence of a browser's
+// handshake with what the library was told of the server; a heartbeat asked for now, where the
+// version has the call; the map changes and the reply names the new one; and nothing again once the
+// server leaves the list. list switches the listing, map names the map, force asks a heartbeat now
+// (empty where no call of the version does), logPath is where the library's heartbeats are read, and
+// restartRequested says whether Steam wants the server restarted, through whichever interface of
+// the version has the call. The interval between two heartbeats is set before this, through
+// whichever call the version has.
 template<class GameServer>
-void serve(Host<GameServer>& host, const Options& options, bool initialize = true, const std::function<void()>& afterLogon = {})
+void browse(Host<GameServer>& host, const Options& options, const Expected& expected, const std::function<void(bool)>& list,
+            const std::function<void(const char*)>& map, const std::function<void()>& force, const std::string& logPath,
+            const std::function<bool()>& restartRequested)
 {
-    GameServer* gameServer = host.gameServer();
-    Heard& heard = host.heard();
-
-    if (initialize)
-        check(gameServer->InitGameServer(0, options.port, options.queryPort, 0, options.appId, "lab"), "InitGameServer");
-
-    // What an engine tells the library of its server.
-    gameServer->SetProduct("valve");
-    gameServer->SetGameDescription("TinySteamClient lab");
-    gameServer->SetModDir("valve");
-    gameServer->SetDedicatedServer(true);
-    gameServer->SetServerName(options.name.c_str());
-    gameServer->SetMapName("crossfire");
-    gameServer->SetMaxPlayerCount(8);
-    gameServer->SetKeyValue("coop", "0");
-    gameServer->SetKeyValue("deathmatch", "1");
-    gameServer->SetKeyValue("sv_cheats", "0");
-    gameServer->SetGameTags("lab,tinysteam");
-    const int Bots = 2;
-    for (int i = 0; i < Bots; i++)
-        host.bot("lab bot");
-    gameServer->SetBotPlayerCount(Bots);
-
-    check(!gameServer->BLoggedOn(), "not logged on before LogOnAnonymous");
-    check(gameServer->GetSteamID().ConvertToUint64() == 0, "no SteamID before the logon");
-    check(publicIPv4(gameServer) == 0, "no public address before the logon");
-
-    Expected expected;
-    expected.appId = options.appId;
-    expected.gamePort = options.port;
-    expected.name = options.name;
-    expected.map = "crossfire";
-    expected.folder = "valve";
-    expected.game = "TinySteamClient lab";
-    expected.tags = "lab,tinysteam";
-    expected.maxPlayers = 8;
-    expected.players = Bots;
-    expected.bots = Bots;
-
-    gameServer->LogOnAnonymous();
-    check(host.waitFor([&] { return heard.connected; }, options.logonSeconds),
-        "SteamServersConnected_t within " + std::to_string(options.logonSeconds) + " s",
-        heard.lastFailure.empty() ? "nothing was heard" : std::to_string(heard.connectFailures) + " failed attempts, the last " + heard.lastFailure);
-    if (!heard.connected)
-        return;
-
-    const uint64_t steamId = gameServer->GetSteamID().ConvertToUint64();
-    const uint32_t publicAddress = publicIPv4(gameServer);
-    line("logged on as SteamID %llu, public address %s", static_cast<unsigned long long>(steamId), describe(publicAddress).c_str());
-    check(gameServer->BLoggedOn(), "BLoggedOn after the callback");
-    check(((steamId >> 52) & 0xF) == 4, "the SteamID is an anonymous game server's", std::to_string((steamId >> 52) & 0xF));
-    check((steamId >> 56) == 1, "in the public universe", std::to_string(steamId >> 56));
-    check(publicAddress != 0 && publicAddress != kLoopback, "Steam named a public address");
-    check(host.waitFor([&] { return heard.policy; }, 10), "GSPolicyResponse_t follows the logon status");
-    check(gameServer->BSecure() == heard.policySecure, "BSecure agrees with the policy response");
-    if (afterLogon)
-        afterLogon();
-
     // The probe comes from the machine's own address, which is not loopback to the library: the
     // handshake is asked for as it would be of a stranger.
     const uint32_t local = primaryAddress();
@@ -1385,14 +1374,23 @@ void serve(Host<GameServer>& host, const Options& options, bool initialize = tru
 
         if (options.advertise)
         {
-            host.heartbeatInterval(options.heartbeatSeconds);
-            advertise(gameServer, true);
+            list(true);
             host.pump(300);
             probe.sequence(&expected);
 
+            if (force)
+            {
+                const std::string marker = "Steam: -> AMGameServerUpdate";
+                const size_t before = count(readFile(logPath), marker.c_str());
+                force();
+                host.pump(1000);
+                const size_t after = count(readFile(logPath), marker.c_str());
+                check(after > before, "a heartbeat asked for goes out at once", std::to_string(before) + " before, " + std::to_string(after) + " after");
+            }
+
             // Steam answers a heartbeat whose version it does not have for the app with
             // GameServerOutOfDate, which is what WasRestartRequested tells the engine.
-            if (gameServer->WasRestartRequested())
+            if (restartRequested())
                 line("Steam wants the server restarted (WasRestartRequested), as it does of a server of a version it does not know");
 
             // Half way: the map changes while the server is on the list. The library reports a
@@ -1402,14 +1400,13 @@ void serve(Host<GameServer>& host, const Options& options, bool initialize = tru
             // it (SteamGameServer016) the time is given.
             const int half = options.advertiseSeconds * 500;
             host.pump(half);
-            expected.map = "boot_camp";
-            gameServer->SetMapName("boot_camp");
+            map("boot_camp");
             host.pump(Host<GameServer>::setsInterval ? half : std::max(half, 12000));
             Info info;
             if (probe.infoReply("the reply after the map changed is an S2A_INFO", info))
-                check(info.map == expected.map, "the reply names the map set meanwhile", info.map);
+                check(info.map == "boot_camp", "the reply names the map set meanwhile", info.map);
 
-            advertise(gameServer, false);
+            list(false);
             host.pump(300);
             const std::vector<std::vector<uint8_t>>& gone = probe.send(infoRequest("Source Engine Query"));
             check(gone.empty(), "nothing is answered once the engine stops advertising", describe(gone));
@@ -1417,6 +1414,47 @@ void serve(Host<GameServer>& host, const Options& options, bool initialize = tru
     }
 
     line("%d server browser queries reached the library, %d replies went out", host.queries(), host.answers());
+}
+
+// The logon and what follows it, the same for every version: the checks around it, the server
+// browser's queries, and the logoffs and logons after, as on map changes. logOn is LogOnAnonymous
+// from 011 on and LogOn before; address gives the public address as a number where the version has
+// GetPublicIP, and nothing where it has not.
+template<class GameServer>
+void logOnAndRun(Host<GameServer>& host, const Options& options, const Expected& expected, const std::function<void()>& logOn,
+                 const std::function<void()>& afterLogon, const std::function<uint32_t()>& address,
+                 const std::function<void(bool)>& list, const std::function<void(const char*)>& map,
+                 const std::function<void()>& force, const std::string& logPath, const std::function<bool()>& restartRequested)
+{
+    GameServer* gameServer = host.gameServer();
+    Heard& heard = host.heard();
+
+    check(!gameServer->BLoggedOn(), "not logged on before the logon");
+    check(gameServer->GetSteamID().ConvertToUint64() == 0, "no SteamID before the logon");
+    if (address)
+        check(address() == 0, "no public address before the logon");
+
+    logOn();
+    check(host.waitFor([&] { return heard.connected; }, options.logonSeconds),
+        "SteamServersConnected_t within " + std::to_string(options.logonSeconds) + " s",
+        heard.lastFailure.empty() ? "nothing was heard" : std::to_string(heard.connectFailures) + " failed attempts, the last " + heard.lastFailure);
+    if (!heard.connected)
+        return;
+
+    const uint64_t steamId = gameServer->GetSteamID().ConvertToUint64();
+    const uint32_t publicAddress = address ? address() : 0;
+    line("logged on as SteamID %llu, public address %s", static_cast<unsigned long long>(steamId), describe(publicAddress).c_str());
+    check(gameServer->BLoggedOn(), "BLoggedOn after the callback");
+    check(((steamId >> 52) & 0xF) == 4, "the SteamID is an anonymous game server's", std::to_string((steamId >> 52) & 0xF));
+    check((steamId >> 56) == 1, "in the public universe", std::to_string(steamId >> 56));
+    if (address)
+        check(publicAddress != 0 && publicAddress != kLoopback, "Steam named a public address");
+    check(host.waitFor([&] { return heard.policy; }, 10), "GSPolicyResponse_t follows the logon status");
+    check(gameServer->BSecure() == heard.policySecure, "BSecure agrees with the policy response");
+    if (afterLogon)
+        afterLogon();
+
+    browse(host, options, expected, list, map, force, logPath, restartRequested);
 
     // Leaving, and coming back as on a map change.
     for (int logon = 2; logon <= options.logons; logon++)
@@ -1430,7 +1468,7 @@ void serve(Host<GameServer>& host, const Options& options, bool initialize = tru
 
         heard.lastFailure.clear();
         const auto left = std::chrono::steady_clock::now();
-        gameServer->LogOnAnonymous();
+        logOn();
         check(host.waitFor([&] { return heard.connected; }, options.logonSeconds), "SteamServersConnected_t on logon number " + std::to_string(logon),
             heard.lastFailure.empty() ? "nothing was heard" : heard.lastFailure);
         if (!heard.connected)
@@ -1445,6 +1483,232 @@ void serve(Host<GameServer>& host, const Options& options, bool initialize = tru
     gameServer->LogOff();
     check(host.waitFor([&] { return heard.disconnected; }, 5), "SteamServersDisconnected_t follows the last LogOff");
     check(gameServer->GetSteamID().ConvertToUint64() == 0, "no SteamID after the logoff");
+}
+
+const int Bots = 2;    // the users an engine makes for its bots
+
+// What an engine tells the library of its server, in the calls of 011 to 016.
+template<class GameServer>
+void tell(GameServer* gameServer, Host<GameServer>& host, const Options& options)
+{
+    gameServer->SetProduct("valve");
+    gameServer->SetGameDescription("TinySteamClient lab");
+    gameServer->SetModDir("valve");
+    gameServer->SetDedicatedServer(true);
+    gameServer->SetServerName(options.name.c_str());
+    gameServer->SetMapName("crossfire");
+    gameServer->SetMaxPlayerCount(8);
+    gameServer->SetKeyValue("coop", "0");
+    gameServer->SetKeyValue("deathmatch", "1");
+    gameServer->SetKeyValue("sv_cheats", "0");
+    gameServer->SetGameTags("lab,tinysteam");
+    for (int i = 0; i < Bots; i++)
+        host.bot("lab bot");
+    gameServer->SetBotPlayerCount(Bots);
+}
+
+// initialize is false when the SDK's shim has started the library already. afterLogon runs once
+// the server is on the line.
+template<class GameServer>
+void serve(Host<GameServer>& host, const Options& options, bool initialize = true, const std::function<void()>& afterLogon = {})
+{
+    GameServer* gameServer = host.gameServer();
+
+    if (initialize)
+        check(gameServer->InitGameServer(0, options.port, options.queryPort, 0, options.appId, "lab"), "InitGameServer");
+
+    // What an engine tells the library of its server.
+    tell(gameServer, host, options);
+
+    Expected expected;
+    expected.appId = options.appId;
+    expected.gamePort = options.port;
+    expected.name = options.name;
+    expected.map = "crossfire";
+    expected.folder = "valve";
+    expected.game = "TinySteamClient lab";
+    expected.tags = "lab,tinysteam";
+    expected.maxPlayers = 8;
+    expected.players = Bots;
+    expected.bots = Bots;
+
+    if (options.advertise)
+        host.heartbeatInterval(options.heartbeatSeconds);
+    logOnAndRun(host, options, expected, [gameServer] { gameServer->LogOnAnonymous(); }, afterLogon,
+        [&] { return publicIPv4(gameServer); },
+        [&](bool active) { advertise(gameServer, active); },
+        [&](const char* map) { gameServer->SetMapName(map); }, {}, std::string(),
+        [gameServer] { return gameServer->WasRestartRequested(); });
+}
+
+// ---------------------------------------------------------------------------------------
+// The game servers before 011
+// ---------------------------------------------------------------------------------------
+
+// What an engine of the time calls, behind the names its version gives: the type of the server,
+// where 011 has InitGameServer; the status, where it has the setters; the tags under their first
+// names; and a user that is not on Steam under the names of 002 and 003. hasAppId says whether the
+// type names the app id: from 005 on it does not, and the library takes it from where the real
+// client does.
+template<class GameServer> struct Before011;
+
+// 004 to 010: the status under one name, and the user of 011.
+template<class GameServer> struct From004
+{
+    static bool status(GameServer* gameServer, int players, int max, int bots, const char* name, const char* map)
+    {
+        gameServer->UpdateServerStatus(players, max, bots, name, nullptr, map);
+        return true;
+    }
+    static CSteamID user(GameServer* gameServer, const char* name)
+    {
+        CSteamID user = gameServer->CreateUnauthenticatedUserConnection();
+        gameServer->BUpdateUserData(user, name, 0);
+        return user;
+    }
+};
+
+// 005 to 009: the type without the app id, the tags as the game type.
+template<class GameServer> struct Before011 : From004<GameServer>
+{
+    static constexpr bool hasAppId = false;
+    static bool type(GameServer* gameServer, AppId_t, uint32_t flags, uint32_t address, uint16_t port, uint16_t query, const char* dir, const char* version)
+    {
+        return gameServer->BSetServerType(flags, address, port, 0, query, dir, version, false);
+    }
+    static void tags(GameServer* gameServer, const char* text) { gameServer->SetGameType(text); }
+};
+
+// 010: the tags under the name they kept.
+template<> struct Before011<ISteamGameServer010> : From004<ISteamGameServer010>
+{
+    static constexpr bool hasAppId = false;
+    static bool type(ISteamGameServer010* gameServer, AppId_t, uint32_t flags, uint32_t address, uint16_t port, uint16_t query, const char* dir, const char* version)
+    {
+        return gameServer->BSetServerType(flags, address, port, 0, query, dir, version, false);
+    }
+    static void tags(ISteamGameServer010* gameServer, const char* text) { gameServer->SetGameTags(text); }
+};
+
+// 004: the type with the app id.
+template<> struct Before011<ISteamGameServer004> : From004<ISteamGameServer004>
+{
+    static constexpr bool hasAppId = true;
+    static bool type(ISteamGameServer004* gameServer, AppId_t app, uint32_t flags, uint32_t address, uint16_t port, uint16_t query, const char* dir, const char* version)
+    {
+        return gameServer->BSetServerType(static_cast<int32_t>(app), flags, address, port, 0, query, dir, version, false);
+    }
+    static void tags(ISteamGameServer004* gameServer, const char* text) { gameServer->SetGameType(text); }
+};
+
+// 003: everything under the names of the Steam2 era.
+template<> struct Before011<ISteamGameServer003>
+{
+    static constexpr bool hasAppId = true;
+    static bool type(ISteamGameServer003* gameServer, AppId_t app, uint32_t flags, uint32_t address, uint16_t port, uint16_t query, const char* dir, const char* version)
+    {
+        return gameServer->GSSetServerType(static_cast<int32_t>(app), flags, address, port, 0, query, dir, version, false);
+    }
+    static bool status(ISteamGameServer003* gameServer, int players, int max, int bots, const char* name, const char* map)
+    {
+        return gameServer->GSUpdateStatus(players, max, bots, name, nullptr, map);
+    }
+    static void tags(ISteamGameServer003* gameServer, const char* text) { gameServer->GSSetGameType(text); }
+    static CSteamID user(ISteamGameServer003* gameServer, const char* name)
+    {
+        CSteamID user;
+        if (gameServer->GSCreateUnauthenticatedUser(&user))
+            gameServer->GSSetUserData(user, name, 0);
+        return user;
+    }
+};
+
+// 002: the type under the name that carries the ports.
+template<> struct Before011<ISteamGameServer002>
+{
+    static constexpr bool hasAppId = true;
+    static bool type(ISteamGameServer002* gameServer, AppId_t app, uint32_t flags, uint32_t address, uint16_t port, uint16_t query, const char* dir, const char* version)
+    {
+        return gameServer->GSSetServerType2(static_cast<int32_t>(app), flags, address, port, 0, query, dir, version, false);
+    }
+    static bool status(ISteamGameServer002* gameServer, int players, int max, int bots, const char* name, const char* map)
+    {
+        return gameServer->GSUpdateStatus2(players, max, bots, name, nullptr, map);
+    }
+    static void tags(ISteamGameServer002* gameServer, const char* text) { gameServer->GSSetGameType(text); }
+    static CSteamID user(ISteamGameServer002* gameServer, const char* name)
+    {
+        CSteamID user;
+        if (gameServer->GSCreateUnauthenticatedUser(&user))
+            gameServer->GSSetUserData(user, name, 0);
+        return user;
+    }
+};
+
+DECLARES(DeclaresPublicAddress, (std::declval<Of*>()->GetPublicIP()))
+
+// The public address as a number where the game server version has GetPublicIP (008 on), and
+// nothing where it has not: what logOnAndRun is asked for it.
+template<class GameServer>
+std::function<uint32_t()> publicAddress(GameServer* gameServer)
+{
+    if constexpr (DeclaresPublicAddress<GameServer>::value)
+        return [gameServer] { return gameServer->GetPublicIP(); };
+    else
+        return {};
+}
+
+// What an engine of the time does with the game server and the master server updater: the type of
+// its server, what the updater is told of it, the logon of no credentials, the listing through the
+// updater's switch and the map change through the status, and leaving the list through
+// NotifyShutdown. The datagrams of the game port go through the updater, as the engine sent them.
+template<class GameServer>
+void serveOld(Host<GameServer>& host, ISteamMasterServerUpdater* updater, const Options& options, const std::string& logPath)
+{
+    GameServer* gameServer = host.gameServer();
+    using Old = Before011<GameServer>;
+
+    // Dedicated and secure: an engine of the time's flags for a server on the internet.
+    const uint32_t flags = 0x4 | 0x2;
+    check(Old::type(gameServer, Old::hasAppId ? options.appId : 0, flags, 0, options.port, options.queryPort, "valve", "lab"),
+          Old::hasAppId ? "the type of the server is taken, with the app id" : "the type of the server is taken, without the app id");
+
+    updater->SetBasicServerData(0, true, "", "valve", "TinySteamClient lab", 8, false, "valve");
+    updater->SetKeyValue("coop", "0");
+    updater->SetKeyValue("deathmatch", "1");
+    updater->SetKeyValue("sv_cheats", "0");
+    for (int i = 0; i < Bots; i++)
+    {
+        const CSteamID user = Old::user(gameServer, "lab bot");
+        check(user.ConvertToUint64() != 0, "a user that is not on Steam, as an engine makes one for a bot", std::to_string(user.ConvertToUint64()));
+    }
+    check(Old::status(gameServer, 0, 8, Bots, options.name.c_str(), "crossfire"), "the status of the server is taken");
+    Old::tags(gameServer, "lab,tinysteam");
+
+    char address[64] = {};
+    check(!updater->AddMasterServer("127.0.0.1:27011") && !updater->RemoveMasterServer("127.0.0.1:27011")
+          && updater->GetNumMasterServers() == 0 && updater->GetMasterServerAddress(0, address, sizeof address) == 0,
+          "the master server addresses answer false and 0, as the real client does");
+
+    Expected expected;
+    expected.appId = options.appId;
+    expected.gamePort = options.port;
+    expected.name = options.name;
+    expected.map = "crossfire";
+    expected.folder = "valve";
+    expected.game = "TinySteamClient lab";
+    expected.tags = "lab,tinysteam";
+    expected.maxPlayers = 8;
+    expected.players = Bots;
+    expected.bots = Bots;
+
+    if (options.advertise)
+        updater->SetHeartbeatInterval(options.heartbeatSeconds);
+    logOnAndRun(host, options, expected, [gameServer] { gameServer->LogOn(); }, {}, publicAddress(gameServer),
+        [updater](bool active) { if (active) updater->SetActive(true); else updater->NotifyShutdown(); },
+        [&](const char* map) { Old::status(gameServer, 0, 8, Bots, options.name.c_str(), map); },
+        [updater] { updater->ForceHeartbeat(); }, logPath,
+        [updater] { return updater->WasRestartRequested(); });
 }
 
 // What a run wants of the environment: the library's log goes next to this program unless the
@@ -1471,7 +1735,265 @@ std::string prepare(const Options& options)
     }
     if (options.trace)
         setEnvironment("TINYSTEAM_TRACE_MSGS", "1");
+    // SteamGameServer005 to 010 name no app id: the engine of the time had steam_appid.txt, and the
+    // library resolves it as the real client does. The variable stands in for the file.
+    if (options.interfaceNumber >= 5 && options.interfaceNumber <= 10 && options.appId != 0 && std::getenv("TINYSTEAM_APPID") == nullptr)
+        setEnvironment("TINYSTEAM_APPID", std::to_string(options.appId));
     return logPath;
+}
+
+#define NAME_OF(Interface, Name) Name,
+
+// ---------------------------------------------------------------------------------------
+// run: every client version, every game server version
+// ---------------------------------------------------------------------------------------
+
+const char* const g_clientVersions[] = { TINYSTEAM_CLIENT_VERSIONS(NAME_OF) };
+const char* const g_gameServerVersions[] = { TINYSTEAM_GAMESERVER_VERSIONS(NAME_OF) };
+static_assert(sizeof(g_clientVersions) / sizeof(g_clientVersions[0]) == 18, "SteamClient006 to 023, in the order of their numbers");
+static_assert(sizeof(g_gameServerVersions) / sizeof(g_gameServerVersions[0]) == 15, "SteamGameServer002 to 016, in the order of their numbers");
+
+// The accessors a client class declares.
+DECLARES(DeclaresUserWithoutType, (std::declval<Of*>()->CreateLocalUser(static_cast<HSteamPipe*>(nullptr))))
+DECLARES(DeclaresGeneric, (std::declval<Of*>()->GetISteamGenericInterface(HSteamUser(), HSteamPipe(), static_cast<const char*>(nullptr))))
+DECLARES(DeclaresUpdater, (std::declval<Of*>()->GetISteamMasterServerUpdater(HSteamUser(), HSteamPipe(), static_cast<const char*>(nullptr))))
+DECLARES(DeclaresVac, (std::declval<Of*>()->GetIVAC(HSteamUser())))
+DECLARES(DeclaresUniverseName, (std::declval<Of*>()->GetUniverseName(k_EUniversePublic)))
+DECLARES(DeclaresBilling, (std::declval<Of*>()->GetISteamBilling(HSteamUser(), HSteamPipe(), static_cast<const char*>(nullptr))))
+DECLARES(DeclaresContentServer, (std::declval<Of*>()->GetISteamContentServer(HSteamUser(), HSteamPipe(), static_cast<const char*>(nullptr))))
+DECLARES(DeclaresServerStats, (std::declval<Of*>()->GetISteamGameServerStats(HSteamUser(), HSteamPipe(), static_cast<const char*>(nullptr))))
+DECLARES(DeclaresHttp, (std::declval<Of*>()->GetISteamHTTP(HSteamUser(), HSteamPipe(), static_cast<const char*>(nullptr))))
+DECLARES(DeclaresApps, (std::declval<Of*>()->GetISteamApps(HSteamUser(), HSteamPipe(), static_cast<const char*>(nullptr))))
+DECLARES(DeclaresNetworking, (std::declval<Of*>()->GetISteamNetworking(HSteamUser(), HSteamPipe(), static_cast<const char*>(nullptr))))
+DECLARES(DeclaresInit, (std::declval<Of*>()->InitGameServer(0, 0, 0, 0, 0, nullptr)))
+
+// The game server versions before 011 are the ones without InitGameServer.
+template<class GameServer>
+inline constexpr bool IsBefore011 = !DeclaresInit<GameServer>::value;
+
+// The user of a game server: through CreateLocalUser as the version declares it.
+template<class Client, class = void>
+struct LocalUser
+{
+    static HSteamUser of(Client* client, HSteamPipe* pipe)
+    {
+        return client->CreateLocalUser(pipe, k_EAccountTypeGameServer);
+    }
+};
+
+// 006 and 007 name no account type: the library gives the game server's.
+template<class Client>
+struct LocalUser<Client, std::void_t<decltype(std::declval<Client*>()->CreateLocalUser(static_cast<HSteamPipe*>(nullptr)))>>
+{
+    static HSteamUser of(Client* client, HSteamPipe* pipe)
+    {
+        return client->CreateLocalUser(pipe);
+    }
+};
+
+// The updater of the game servers before 011: through the accessor of the versions that have one,
+// by name through the generic accessor of the others.
+template<class Client>
+ISteamMasterServerUpdater* updaterOf(Client* client, HSteamUser user, HSteamPipe pipe)
+{
+    if constexpr (DeclaresUpdater<Client>::value)
+        return client->GetISteamMasterServerUpdater(user, pipe, STEAMMASTERSERVERUPDATER_INTERFACE_VERSION);
+    else if constexpr (DeclaresGeneric<Client>::value)
+        return static_cast<ISteamMasterServerUpdater*>(client->GetISteamGenericInterface(user, pipe, STEAMMASTERSERVERUPDATER_INTERFACE_VERSION));
+    else
+        return nullptr;
+}
+
+// What a client version hands out, asked through the accessors its class has: every game server
+// version and every utils version, the updater, the user of SDK 1.34, and nothing for versions out
+// of range or interfaces not served. On a pipe and user of its own, which are released again. The
+// checks print when they fail; the line at the end gives the count.
+template<class Client>
+void sweep(const char* version, CreateInterfaceFn createInterface)
+{
+    const int passed = g_passed;
+    const int failed = g_failed;
+
+    int status = -1;
+    Client* client = static_cast<Client*>(createInterface(version, &status));
+    if (!quiet(client != nullptr && status == 0, std::string(version) + " is served"))
+        return;
+
+    HSteamPipe pipe = client->CreateSteamPipe();
+    HSteamUser user = LocalUser<Client>::of(client, &pipe);
+    if (!quiet(user != 0, std::string("a game server user is created through ") + version))
+        return;
+
+#define ASKED(Interface, Name)                                                                                   \
+    {                                                                                                            \
+        auto* server = reinterpret_cast<Interface*>(client->GetISteamGameServer(user, pipe, Name));              \
+        quiet(server != nullptr && !server->BLoggedOn(), std::string(Name) + " through " + version);             \
+    }
+    TINYSTEAM_GAMESERVER_VERSIONS(ASKED)
+#undef ASKED
+    quiet(client->GetISteamGameServer(user, pipe, "SteamGameServer017") == nullptr, std::string("no SteamGameServer017 through ") + version);
+
+    for (int number = 1; number <= 11; number++)
+    {
+        const std::string name = "SteamUtils" + threeDigits(number);
+        // Nothing is asked of the object: its vtable is the one of the version asked for, which
+        // ISteamUtils's methods would not read aright.
+        quiet(client->GetISteamUtils(pipe, name.c_str()) != nullptr, name + " through " + version);
+    }
+    quiet(client->GetISteamUtils(pipe, "SteamUtils012") == nullptr, std::string("no SteamUtils012 through ") + version);
+
+    quiet(updaterOf(client, user, pipe) != nullptr, std::string("SteamMasterServerUpdater001 through ") + version);
+    if constexpr (DeclaresUpdater<Client>::value)
+        quiet(client->GetISteamMasterServerUpdater(user, pipe, "SteamMasterServerUpdater002") == nullptr,
+              std::string("no SteamMasterServerUpdater002 through ") + version);
+
+    if constexpr (DeclaresGeneric<Client>::value)
+    {
+#define BY_NAME(Interface, Name)                                                                                 \
+        {                                                                                                        \
+            void* byName = client->GetISteamGenericInterface(user, pipe, Name);                                  \
+            quiet(byName != nullptr && byName == client->GetISteamGameServer(user, pipe, Name),                  \
+                  std::string(Name) + " by name through " + version);                                            \
+        }
+        TINYSTEAM_GAMESERVER_VERSIONS(BY_NAME)
+#undef BY_NAME
+        quiet(client->GetISteamGenericInterface(user, pipe, "SteamUtils005") == client->GetISteamUtils(pipe, "SteamUtils005"),
+              std::string("SteamUtils005 by name through ") + version);
+        quiet(client->GetISteamGenericInterface(user, pipe, STEAMUSER016_INTERFACE_VERSION) != nullptr,
+              std::string("SteamUser016 by name through ") + version);
+        quiet(client->GetISteamGenericInterface(user, pipe, "SteamFriends016") == nullptr,
+              std::string("no SteamFriends016 by name through ") + version);
+    }
+
+    if constexpr (DeclaresVac<Client>::value)
+        quiet(client->GetIVAC(user) == nullptr, std::string("no VAC through ") + version);
+    if constexpr (DeclaresUniverseName<Client>::value)
+        quiet(std::strcmp(client->GetUniverseName(k_EUniversePublic), "Public") == 0
+                  && std::strcmp(client->GetUniverseName(k_EUniverseDev), "Dev") == 0
+                  && std::strcmp(client->GetUniverseName(static_cast<EUniverse>(99)), "Unknown") == 0,
+              std::string("the universes are named through ") + version);
+    if constexpr (DeclaresBilling<Client>::value)
+        quiet(client->GetISteamBilling(user, pipe, "") == nullptr, std::string("no billing through ") + version);
+    if constexpr (DeclaresContentServer<Client>::value)
+        quiet(client->GetISteamContentServer(user, pipe, "") == nullptr, std::string("no content server through ") + version);
+    if constexpr (DeclaresServerStats<Client>::value)
+        quiet(client->GetISteamGameServerStats(user, pipe, STEAMGAMESERVERSTATS001_INTERFACE_VERSION) != nullptr,
+              std::string("SteamGameServerStats001 through ") + version);
+    if constexpr (DeclaresHttp<Client>::value)
+        quiet(client->GetISteamHTTP(user, pipe, STEAMHTTP002_INTERFACE_VERSION) != nullptr, std::string("STEAMHTTP_INTERFACE_VERSION002 through ") + version);
+    if constexpr (DeclaresApps<Client>::value)
+        quiet(client->GetISteamApps(user, pipe, STEAMAPPS005_INTERFACE_VERSION) != nullptr, std::string("STEAMAPPS_INTERFACE_VERSION005 through ") + version);
+    if constexpr (DeclaresNetworking<Client>::value)
+        quiet(client->GetISteamNetworking(user, pipe, STEAMNETWORKING005_INTERFACE_VERSION) != nullptr,
+              std::string("STEAMNETWORKING_INTERFACE_VERSION005 through ") + version);
+    quiet(client->GetISteamUser(user, pipe, STEAMUSER016_INTERFACE_VERSION) != nullptr && client->GetISteamUser(user, pipe, "SteamUser017") == nullptr,
+          std::string("SteamUser016, and no SteamUser017, through ") + version);
+    quiet(client->GetISteamFriends(user, pipe, "SteamFriends016") == nullptr && client->GetISteamMatchmaking(user, pipe, "SteamMatchmaking016") == nullptr,
+          std::string("no friends or matchmaking through ") + version);
+
+    line("%s: %d checks, %d failed", version, g_passed - passed, g_failed - failed);
+    client->ReleaseUser(pipe, user);
+    quiet(client->BReleaseSteamPipe(pipe), std::string("the pipe is released through ") + version);
+}
+
+// The run through the game server of 011 on.
+template<class Client, class GameServer>
+void runHost(Client*, Host<GameServer>& host, HSteamUser, HSteamPipe, const Options& options, const std::string&, std::false_type)
+{
+    serve(host, options);
+}
+
+// The run through the game servers before 011, with the master server updater: its datagrams of
+// the game port go through the updater, as the engine of the time sent them.
+template<class Client, class GameServer>
+void runHost(Client* client, Host<GameServer>& host, HSteamUser user, HSteamPipe pipe, const Options& options, const std::string& logPath, std::true_type)
+{
+    ISteamMasterServerUpdater* updater = updaterOf(client, user, pipe);
+    check(updater != nullptr, "SteamMasterServerUpdater001 is served");
+    if (updater == nullptr)
+        return;
+
+    host.route(
+        [updater](const void* data, int size, uint32_t address, uint16_t port) { return updater->HandleIncomingPacket(data, size, address, port) != 0; },
+        [updater](void* out, int max, uint32_t* address, uint16_t* port) { return updater->GetNextOutgoingPacket(out, max, address, port); });
+    serveOld(host, updater, options, logPath);
+}
+
+// The online check through one client version and one game server version, as an engine built
+// against the two runs: the one hands out the other through its accessor. Before 011 the engine
+// works through the master server updater as well.
+template<class Client, class GameServer, bool Before011>
+void play(Client* client, HSteamUser user, HSteamPipe pipe, const char* gameServerVersion, BGetCallbackFn getCallback,
+          FreeLastCallbackFn freeCallback, const Options& options, const std::string& logPath)
+{
+    auto* gameServer = reinterpret_cast<GameServer*>(client->GetISteamGameServer(user, pipe, gameServerVersion));
+    check(gameServer != nullptr, std::string(gameServerVersion) + " is served");
+    if (gameServer == nullptr)
+        return;
+
+    Host<GameServer> host(gameServer, pipe, getCallback, freeCallback, options);
+    std::string error;
+    if (!host.open(error))
+        check(false, "the game port's UDP socket", error);
+    else
+        runHost(client, host, user, pipe, options, logPath, std::integral_constant<bool, Before011>());
+}
+
+template<class Client>
+int runClientVersion(Library& library, const Options& options, const std::string& logPath)
+{
+    auto createInterface = reinterpret_cast<CreateInterfaceFn>(library.symbol("CreateInterface"));
+    auto getCallback = reinterpret_cast<BGetCallbackFn>(library.symbol("Steam_BGetCallback"));
+    auto freeCallback = reinterpret_cast<FreeLastCallbackFn>(library.symbol("Steam_FreeLastCallback"));
+    const char* version = g_clientVersions[options.clientNumber - 6];
+    const char* gameServerVersion = g_gameServerVersions[options.interfaceNumber - 2];
+
+    int status = -1;
+    Client* client = static_cast<Client*>(createInterface(version, &status));
+    check(client != nullptr && status == 0, std::string(version) + " is served");
+    if (client == nullptr)
+        return 2;
+    check(createInterface("SteamClient099", &status) == nullptr && status != 0, "an interface version out of range is refused");
+    check(createInterface(STEAMMASTERSERVERUPDATER_INTERFACE_VERSION, &status) != nullptr && status == 0, "SteamMasterServerUpdater001 is served by CreateInterface");
+
+    HSteamPipe pipe = client->CreateSteamPipe();
+    HSteamUser user = LocalUser<Client>::of(client, &pipe);
+    check(user != 0, "a game server user is created");
+    if (user == 0)
+        return 2;
+    line("the engine asks for %s, and %s through it", gameServerVersion, version);
+
+#define PLAY_VERSION(Interface, Name)                                                                            \
+    if (std::strcmp(gameServerVersion, Name) == 0)                                                              \
+    {                                                                                                            \
+        play<Client, Interface, IsBefore011<Interface>>(client, user, pipe, gameServerVersion, getCallback, freeCallback, options, logPath); \
+        return finish(client, pipe, user, options, logPath);                                                     \
+    }
+    TINYSTEAM_GAMESERVER_VERSIONS(PLAY_VERSION)
+#undef PLAY_VERSION
+    check(false, "a game server version the lab knows", gameServerVersion);
+    return finish(client, pipe, user, options, logPath);
+}
+
+// What the shutdown of an engine does: the user goes, and the pipe with it. The library asks for
+// its list of CMs in the background and takes its time about it; what came of that is waited for,
+// as it is part of what the run is to show.
+template<class Client>
+int finish(Client* client, HSteamPipe pipe, HSteamUser user, const Options& options, const std::string& logPath)
+{
+    if (has(logPath, "CM server list: asking the Web API"))
+    {
+        auto until = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+        while (!has(logPath, "refreshed from the Web API") && !has(logPath, "the Web API did not answer") && !has(logPath, "TINYSTEAM_CMLIST_OFFLINE")
+            && !has(logPath, "CM server list: refresh failed") && std::chrono::steady_clock::now() < until)
+            std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    }
+
+    client->ReleaseUser(pipe, user);
+    client->BReleaseSteamPipe(pipe);
+    if (!logPath.empty())
+        reportLog(logPath, options);
+    return summary();
 }
 
 int run(const Options& options)
@@ -1487,70 +2009,24 @@ int run(const Options& options)
     }
     line("loaded %s", options.library.c_str());
 
-    auto createInterface = reinterpret_cast<CreateInterfaceFn>(library.symbol("CreateInterface"));
-    auto getCallback = reinterpret_cast<BGetCallbackFn>(library.symbol("Steam_BGetCallback"));
-    auto freeCallback = reinterpret_cast<FreeLastCallbackFn>(library.symbol("Steam_FreeLastCallback"));
-    if (createInterface == nullptr || getCallback == nullptr || freeCallback == nullptr)
+    if (library.symbol("CreateInterface") == nullptr || library.symbol("Steam_BGetCallback") == nullptr
+        || library.symbol("Steam_FreeLastCallback") == nullptr)
     {
         line("the entry points an engine's shim resolves are not all there");
         return 2;
     }
 
-    int status = -1;
-    ISteamClient* client = static_cast<ISteamClient*>(createInterface("SteamClient023", &status));
-    check(client != nullptr && status == 0, "SteamClient023 is served");
-    if (client == nullptr)
-        return 2;
-    check(createInterface("SteamClient099", &status) == nullptr && status != 0, "an interface version out of range is refused");
+    // What every client version hands out, one pipe and user after the other, before the run of the
+    // version asked for.
+#define ONE(Interface, Name) sweep<Interface>(Name, reinterpret_cast<CreateInterfaceFn>(library.symbol("CreateInterface")));
+    TINYSTEAM_CLIENT_VERSIONS(ONE)
+#undef ONE
 
-    HSteamPipe pipe = 0;
-    HSteamUser user = client->CreateLocalUser(&pipe, k_EAccountTypeGameServer);
-    check(user != 0, "a game server user is created");
-    if (user == 0)
-        return 2;
-
-    std::string served = options.interfaceNumber == 16 ? STEAMGAMESERVER016_INTERFACE_VERSION : STEAMGAMESERVER_INTERFACE_VERSION;
-    check(client->GetISteamGameServer(user, pipe, served.c_str()) != nullptr, std::string("SteamGameServer") + (options.interfaceNumber == 16 ? "016" : "015") + " is served");
-    check(client->GetISteamGameServer(user, pipe, STEAMGAMESERVER016_INTERFACE_VERSION) != nullptr, "SteamGameServer016 is served");
-    check(client->GetISteamGameServer(user, pipe, STEAMGAMESERVER_INTERFACE_VERSION) != nullptr, "SteamGameServer015 is served");
-    check(client->GetISteamGameServer(user, pipe, "SteamGameServer017") == nullptr, "SteamGameServer017 is refused");
-
-    if (options.interfaceNumber == 16)
-    {
-        // SteamGameServer016 has a vtable of its own; the client hands it back through the base pointer.
-        auto* gameServer = reinterpret_cast<ISteamGameServer016*>(client->GetISteamGameServer(user, pipe, STEAMGAMESERVER016_INTERFACE_VERSION));
-        Host<ISteamGameServer016> host(gameServer, pipe, getCallback, freeCallback, options);
-        if (host.open(error))
-            serve(host, options);
-        else
-            check(false, "the game port's UDP socket", error);
-    }
-    else
-    {
-        ISteamGameServer* gameServer = client->GetISteamGameServer(user, pipe, STEAMGAMESERVER_INTERFACE_VERSION);
-        Host<ISteamGameServer> host(gameServer, pipe, getCallback, freeCallback, options);
-        if (host.open(error))
-            serve(host, options);
-        else
-            check(false, "the game port's UDP socket", error);
-    }
-
-    // What the shutdown of an engine does: the user goes, and the pipe with it. The library asks
-    // for its list of CMs in the background and takes its time about it; what came of that is
-    // waited for, as it is part of what the run is to show.
-    if (has(logPath, "CM server list: asking the Web API"))
-    {
-        auto until = std::chrono::steady_clock::now() + std::chrono::seconds(60);
-        while (!has(logPath, "refreshed from the Web API") && !has(logPath, "the Web API did not answer") && !has(logPath, "TINYSTEAM_CMLIST_OFFLINE")
-            && !has(logPath, "CM server list: refresh failed") && std::chrono::steady_clock::now() < until)
-            std::this_thread::sleep_for(std::chrono::milliseconds(500));
-    }
-
-    client->ReleaseUser(pipe, user);
-    client->BReleaseSteamPipe(pipe);
-    if (!logPath.empty())
-        reportLog(logPath, options);
-    return summary();
+    using RunFn = int (*)(Library&, const Options&, const std::string&);
+#define ENTRY(Interface, Name) runClientVersion<Interface>,
+    const RunFn byVersion[] = { TINYSTEAM_CLIENT_VERSIONS(ENTRY) };
+#undef ENTRY
+    return byVersion[options.clientNumber - 6](library, options, logPath);
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1596,13 +2072,6 @@ struct Sink : SdkCallback
     void Run(void* pvParam, bool, SteamAPICall_t) override { Run(pvParam); }
     int GetCallbackSizeBytes() override { return bytes; }
 };
-
-std::string threeDigits(int number)
-{
-    char digits[4];
-    std::snprintf(digits, sizeof digits, "%03d", number);
-    return digits;
-}
 
 // Valve's steam_api.dll or steam_api64.dll, loaded where an engine links it. Two generations are
 // told apart by their entry points:
@@ -1984,7 +2453,7 @@ int probe(const std::string& addressText, uint16_t port, const std::string& from
 void usage()
 {
     std::printf(
-        "tinysteam_lab run [--app 70] [--port 27015] [--interface 15|16] [--advertise-seconds 30]\n"
+        "tinysteam_lab run [--app 70] [--port 27015] [--interface 2..16] [--client 6..23] [--advertise-seconds 30]\n"
         "                 [--heartbeat 10] [--logon-seconds 90] [--logons 2] [--no-advertise] [--cache]\n"
         "                 [--trace] [--name text] [--dll path]\n"
         "tinysteam_lab probe <ip> <port> [--from <ip>]\n"
@@ -2034,6 +2503,8 @@ int main(int argc, char** argv)
             options.port = uint16_t(std::atoi(value().c_str()));
         else if (word == "--interface")
             options.interfaceNumber = std::atoi(value().c_str());
+        else if (word == "--client")
+            options.clientNumber = std::atoi(value().c_str());
         else if (word == "--advertise-seconds")
             options.advertiseSeconds = std::max(12, std::atoi(value().c_str()));
         else if (word == "--heartbeat")
@@ -2069,7 +2540,8 @@ int main(int argc, char** argv)
 
     if (mode == "run")
     {
-        if (options.appId == 0 || options.port == 0 || (options.interfaceNumber != 15 && options.interfaceNumber != 16))
+        if (options.appId == 0 || options.port == 0 || options.interfaceNumber < 2 || options.interfaceNumber > 16
+            || options.clientNumber < 6 || options.clientNumber > 23)
         {
             usage();
             return 2;
