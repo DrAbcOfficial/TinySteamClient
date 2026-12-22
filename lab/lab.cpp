@@ -46,6 +46,8 @@
 #include "steamworks.h"
 
 #include <algorithm>
+#include <array>
+#include <charconv>
 #include <chrono>
 #include <cstdarg>
 #include <cstdint>
@@ -60,9 +62,10 @@
 #include <string>
 #include <thread>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
-#if defined(_WIN32)
+#ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -97,6 +100,8 @@ double seconds()
     return std::chrono::duration<double>(std::chrono::steady_clock::now() - g_start).count();
 }
 
+// NOLINTBEGIN(cert-dcl50-cpp,modernize-avoid-variadic-functions,cppcoreguidelines-init-variables)
+// The one place that takes printf's arguments: every report goes through it.
 void line(const char* format, ...)
 {
     std::printf("[%6.1fs] ", seconds());
@@ -105,8 +110,9 @@ void line(const char* format, ...)
     std::vprintf(format, arguments);
     va_end(arguments);
     std::printf("\n");
-    std::fflush(stdout);
+    (void)std::fflush(stdout);
 }
+// NOLINTEND(cert-dcl50-cpp,modernize-avoid-variadic-functions,cppcoreguidelines-init-variables)
 
 void check(bool ok, const std::string& what, const std::string& detail = std::string())
 {
@@ -154,7 +160,7 @@ std::string join(const std::vector<std::string>& parts)
 std::string threeDigits(int number)
 {
     char digits[4];
-    std::snprintf(digits, sizeof digits, "%03d", number);
+    (void)std::snprintf(digits, sizeof digits, "%03d", number);
     return digits;
 }
 
@@ -168,27 +174,43 @@ int summary()
 // Addresses, as the engine hands them to Steam: a.b.c.d is (a << 24) | (b << 16) | (c << 8) | d.
 // ---------------------------------------------------------------------------------------
 
-uint32_t addressOf(uint8_t a, uint8_t b, uint8_t c, uint8_t d)
+constexpr uint32_t addressOf(uint8_t a, uint8_t b, uint8_t c, uint8_t d)
 {
-    return (uint32_t(a) << 24) | (uint32_t(b) << 16) | (uint32_t(c) << 8) | uint32_t(d);
+    return (static_cast<uint32_t>(a) << 24) | (static_cast<uint32_t>(b) << 16) | (static_cast<uint32_t>(c) << 8) | static_cast<uint32_t>(d);
 }
 
-const uint32_t kLoopback = addressOf(127, 0, 0, 1);
+constexpr uint32_t kLoopback = addressOf(127, 0, 0, 1);
 
 std::string describe(uint32_t address)
 {
     char text[16];
-    std::snprintf(text, sizeof text, "%u.%u.%u.%u", address >> 24, (address >> 16) & 0xFF, (address >> 8) & 0xFF, address & 0xFF);
+    (void)std::snprintf(text, sizeof text, "%u.%u.%u.%u", address >> 24, (address >> 16) & 0xFF, (address >> 8) & 0xFF, address & 0xFF);
     return text;
 }
 
+// An address as text, a.b.c.d: four numbers up to 255, and nothing else.
 bool parseAddress(const std::string& text, uint32_t& address)
 {
-    unsigned a = 0, b = 0, c = 0, d = 0;
-    if (std::sscanf(text.c_str(), "%u.%u.%u.%u", &a, &b, &c, &d) != 4 || a > 255 || b > 255 || c > 255 || d > 255)
-        return false;
-    address = addressOf(uint8_t(a), uint8_t(b), uint8_t(c), uint8_t(d));
-    return true;
+    const char* at = text.data();
+    const char* const end = at + text.size();
+    std::array<uint8_t, 4> parts = {};
+    for (size_t i = 0; i < parts.size(); i++)
+    {
+        unsigned value = 0;
+        const auto [last, failure] = std::from_chars(at, end, value);
+        if (failure != std::errc() || last == at || value > 255)
+            return false;
+        parts[i] = static_cast<uint8_t>(value);
+        at = last;
+        if (i + 1 < parts.size())
+        {
+            if (at == end || *at != '.')
+                return false;
+            at++;
+        }
+    }
+    address = addressOf(parts[0], parts[1], parts[2], parts[3]);
+    return at == end;
 }
 
 sockaddr_in socketAddress(uint32_t address, uint16_t port)
@@ -210,9 +232,11 @@ public:
     UdpSocket() = default;
     UdpSocket(const UdpSocket&) = delete;
     UdpSocket& operator=(const UdpSocket&) = delete;
+    UdpSocket(UdpSocket&&) = delete;
+    UdpSocket& operator=(UdpSocket&&) = delete;
     ~UdpSocket() { close(); }
 
-#if defined(_WIN32)
+#ifdef _WIN32
     using Native = SOCKET;
     static constexpr Native kInvalid = INVALID_SOCKET;
 #else
@@ -223,7 +247,7 @@ public:
     // Binds to one address (0: all of them) and a port (0: whichever is free).
     bool bind(uint32_t address, uint16_t port, std::string& error)
     {
-#if defined(_WIN32)
+#ifdef _WIN32
         if (!s_started)
         {
             WSADATA data;
@@ -253,12 +277,12 @@ public:
         return true;
     }
 
-    bool sendTo(uint32_t address, uint16_t port, const std::vector<uint8_t>& datagram) const
+    [[nodiscard]] bool sendTo(uint32_t address, uint16_t port, const std::vector<uint8_t>& datagram) const
     {
         sockaddr_in peer = socketAddress(address, port);
-        int sent = ::sendto(m_socket, reinterpret_cast<const char*>(datagram.data()), static_cast<int>(datagram.size()), 0,
+        const int sent = ::sendto(m_socket, reinterpret_cast<const char*>(datagram.data()), static_cast<int>(datagram.size()), 0,
             reinterpret_cast<sockaddr*>(&peer), sizeof peer);
-        return sent == static_cast<int>(datagram.size());
+        return sent > 0 && static_cast<size_t>(sent) == datagram.size();
     }
 
     // One datagram, if one arrives within the time: its length, or 0 when none did.
@@ -275,7 +299,7 @@ public:
 
         sockaddr_in peer = {};
         socklen_t length = sizeof peer;
-        int received = ::recvfrom(m_socket, reinterpret_cast<char*>(buffer), capacity, 0, reinterpret_cast<sockaddr*>(&peer), &length);
+        const int received = ::recvfrom(m_socket, reinterpret_cast<char*>(buffer), capacity, 0, reinterpret_cast<sockaddr*>(&peer), &length);
         if (received <= 0)
             return 0;
 
@@ -284,13 +308,13 @@ public:
         return received;
     }
 
-    Native handle() const { return m_socket; }
+    [[nodiscard]] Native handle() const { return m_socket; }
 
     void close()
     {
         if (m_socket == kInvalid)
             return;
-#if defined(_WIN32)
+#ifdef _WIN32
         ::closesocket(m_socket);
 #else
         ::close(m_socket);
@@ -299,13 +323,13 @@ public:
     }
 
 private:
-#if defined(_WIN32)
+#ifdef _WIN32
     static bool s_started;
 #endif
     Native m_socket = kInvalid;
 };
 
-#if defined(_WIN32)
+#ifdef _WIN32
 bool UdpSocket::s_started = false;
 #endif
 
@@ -343,16 +367,19 @@ public:
     Library() = default;
     Library(const Library&) = delete;
     Library& operator=(const Library&) = delete;
+    Library(Library&&) = delete;
+    Library& operator=(Library&&) = delete;
+    ~Library() = default;
 
     // The library pins itself in the process - the .NET runtime in it cannot be unloaded - so
     // there is nothing to undo at the end of a run.
     bool open(const std::string& path, std::string& error)
     {
-#if defined(_WIN32)
-        int wideLength = MultiByteToWideChar(CP_ACP, 0, path.c_str(), -1, nullptr, 0);
+#ifdef _WIN32
+        const int wideLength = MultiByteToWideChar(CP_ACP, 0, path.c_str(), -1, nullptr, 0);
         std::wstring wide(static_cast<size_t>(wideLength > 0 ? wideLength : 0), L'\0');
         if (wideLength > 0)
-            MultiByteToWideChar(CP_ACP, 0, path.c_str(), -1, &wide[0], wideLength);
+            MultiByteToWideChar(CP_ACP, 0, path.c_str(), -1, wide.data(), wideLength);
         wide.resize(wideLength > 1 ? static_cast<size_t>(wideLength - 1) : 0);
         m_module = !wide.empty() ? LoadLibraryW(wide.c_str()) : nullptr;
         if (m_module == nullptr)
@@ -367,7 +394,7 @@ public:
 
     void* symbol(const char* name) const
     {
-#if defined(_WIN32)
+#ifdef _WIN32
         // A procedure address is a function pointer; an object pointer is what is asked for.
         FARPROC procedure = GetProcAddress(m_module, name);
         return procedure != nullptr ? *reinterpret_cast<void**>(&procedure) : nullptr;
@@ -377,7 +404,7 @@ public:
     }
 
 private:
-#if defined(_WIN32)
+#ifdef _WIN32
     HMODULE m_module = nullptr;
 #else
     void* m_module = nullptr;
@@ -395,7 +422,7 @@ constexpr uint32_t kNoChallenge = 0xFFFFFFFF;
 
 std::vector<uint8_t> littleEndian(uint32_t value)
 {
-    return {uint8_t(value), uint8_t(value >> 8), uint8_t(value >> 16), uint8_t(value >> 24)};
+    return {static_cast<uint8_t>(value), static_cast<uint8_t>(value >> 8), static_cast<uint8_t>(value >> 16), static_cast<uint8_t>(value >> 24)};
 }
 
 // An A2S_INFO: the connectionless header, the type, the key with its NUL, then the tail.
@@ -461,8 +488,8 @@ struct Reader
 
     uint16_t uint16()
     {
-        uint16_t low = byte();
-        uint16_t high = byte();
+        const uint16_t low = byte();
+        const uint16_t high = byte();
         return static_cast<uint16_t>(low | (high << 8));
     }
 
@@ -470,7 +497,7 @@ struct Reader
     {
         uint32_t value = 0;
         for (int i = 0; i < 4; i++)
-            value |= uint32_t(byte()) << (8 * i);
+            value |= static_cast<uint32_t>(byte()) << (8 * i);
         return value;
     }
 
@@ -478,14 +505,14 @@ struct Reader
     {
         uint64_t value = 0;
         for (int i = 0; i < 8; i++)
-            value |= uint64_t(byte()) << (8 * i);
+            value |= static_cast<uint64_t>(byte()) << (8 * i);
         return value;
     }
 
     float single()
     {
         uint32_t bits = uint32();
-        float value = 0.0f;
+        float value = 0.0F;
         std::memcpy(&value, &bits, sizeof value);
         return value;
     }
@@ -504,7 +531,7 @@ struct Reader
 
     // Whole and nothing failing: a reply that ends in the middle of a field, or that carries bytes
     // past its last one, does not read back.
-    bool done() const
+    [[nodiscard]] bool done() const
     {
         return ok && at == length;
     }
@@ -588,8 +615,8 @@ struct Player
 bool readPlayers(const std::vector<uint8_t>& reply, std::vector<Player>& players)
 {
     Reader reader(reply, 5);
-    uint8_t count = reader.byte();
-    for (int i = 0; i < count && reader.ok; i++)
+    const uint8_t count = reader.byte();
+    for (size_t i = 0; i < count && reader.ok; i++)
     {
         Player player;
         player.index = reader.byte();
@@ -610,8 +637,8 @@ bool readRules(const std::vector<uint8_t>& reply, uint16_t& count, Rules& rules)
     count = reader.uint16();
     while (reader.at < reader.length && reader.ok)
     {
-        std::string name = reader.text();
-        std::string value = reader.text();
+        const std::string name = reader.text();
+        const std::string value = reader.text();
         if (reader.ok)
             rules.emplace_back(name, value);
     }
@@ -638,7 +665,7 @@ struct Expected
 // The game ID of an app id, as the real client makes it where 64 bits are asked for.
 uint64_t gameIdOf(uint32_t appId)
 {
-    return (uint64_t(appId & 0xFF000000) << 2) | (appId & 0xFFFFFF);
+    return (static_cast<uint64_t>(appId & 0xFF000000) << 2) | (appId & 0xFFFFFF);
 }
 
 // ---------------------------------------------------------------------------------------
@@ -650,8 +677,8 @@ using WhileWaiting = std::function<void()>;
 class Probe
 {
 public:
-    Probe(const UdpSocket& socket, uint32_t address, uint16_t port, const WhileWaiting& whileWaiting)
-        : m_socket(socket), m_address(address), m_port(port), m_whileWaiting(whileWaiting)
+    Probe(const UdpSocket& socket, uint32_t address, uint16_t port, WhileWaiting whileWaiting)
+        : m_socket(socket), m_address(address), m_port(port), m_whileWaiting(std::move(whileWaiting))
     {
     }
 
@@ -673,7 +700,7 @@ public:
             uint8_t buffer[4096];
             uint32_t fromAddress = 0;
             uint16_t fromPort = 0;
-            int received = m_socket.receive(buffer, sizeof buffer, fromAddress, fromPort, 10);
+            const int received = m_socket.receive(buffer, sizeof buffer, fromAddress, fromPort, 10);
             if (received > 0 && fromAddress == m_address && fromPort == m_port)
             {
                 m_replies.emplace_back(buffer, buffer + received);
@@ -770,38 +797,38 @@ private:
         if (replies.size() != 1 || typeOf(replies[0]) != 'A' || replies[0].size() != 9)
             return false;
         const std::vector<uint8_t>& reply = replies[0];
-        challenge = uint32_t(reply[5]) | (uint32_t(reply[6]) << 8) | (uint32_t(reply[7]) << 16) | (uint32_t(reply[8]) << 24);
+        challenge = static_cast<uint32_t>(reply[5]) | (static_cast<uint32_t>(reply[6]) << 8) | (static_cast<uint32_t>(reply[7]) << 16) | (static_cast<uint32_t>(reply[8]) << 24);
         return true;
     }
 
     static std::vector<uint8_t> replace(const std::vector<uint8_t>& datagram, const std::vector<uint8_t>& from, const std::vector<uint8_t>& to)
     {
         std::vector<uint8_t> result = datagram;
-        auto at = std::search(result.begin(), result.end(), from.begin(), from.end());
-        if (at != result.end())
-            std::copy(to.begin(), to.end(), at);
+        const auto at = std::ranges::search(result, from);
+        if (!at.empty())
+            std::ranges::copy(to, at.begin());
         return result;
     }
 
     // Holds an S2A_INFO against the protocol and, where the host said what it told the library,
     // against that; identities is whether the request left the SteamID and the game ID to be named.
-    void hold(const Info& info, bool identities, const Expected* expected, const std::string& what)
+    static void hold(const Info& info, bool identities, const Expected* expected, const std::string& what)
     {
-        line("  info: \"%s\", %s / %s / %s, protocol %u, app %u, %u of %u players, %u bots, %c, %c, password %u, secure %u, version \"%s\"",
-            info.name.c_str(), info.map.c_str(), info.folder.c_str(), info.game.c_str(), unsigned(info.protocol), unsigned(info.appId), unsigned(info.players),
-            unsigned(info.maxPlayers), unsigned(info.bots), info.serverType, info.operatingSystem, info.password ? 1u : 0u, info.secure ? 1u : 0u,
+        line(R"(  info: "%s", %s / %s / %s, protocol %u, app %u, %u of %u players, %u bots, %c, %c, password %u, secure %u, version "%s")",
+            info.name.c_str(), info.map.c_str(), info.folder.c_str(), info.game.c_str(), static_cast<unsigned>(info.protocol), static_cast<unsigned>(info.appId), static_cast<unsigned>(info.players),
+            static_cast<unsigned>(info.maxPlayers), static_cast<unsigned>(info.bots), info.serverType, info.operatingSystem, info.password ? 1U : 0U, info.secure ? 1U : 0U,
             info.version.c_str());
-        line("  extra data: flags 0x%02x, game port %u, SteamID %llu, tags \"%s\", game ID %llu", unsigned(info.flags), unsigned(info.gamePort),
+        line("  extra data: flags 0x%02x, game port %u, SteamID %llu, tags \"%s\", game ID %llu", static_cast<unsigned>(info.flags), static_cast<unsigned>(info.gamePort),
             static_cast<unsigned long long>(info.steamId), info.tags.c_str(), static_cast<unsigned long long>(info.gameId));
 
         std::vector<std::string> differences;
         auto differs = [&](bool different, const char* said)
         {
             if (different)
-                differences.push_back(said);
+                differences.emplace_back(said);
         };
 
-        differs((info.flags & ~uint8_t(0xF1)) != 0, "the extra-data flags name bits that do not exist");
+        differs((info.flags & ~static_cast<uint8_t>(0xF1)) != 0, "the extra-data flags name bits that do not exist");
         differs((info.flags & 0x20) == 0, "the keywords are not in the reply");
         differs((info.flags & 0x80) == 0 && info.gamePort != 0, "a game port is in the reply that the flags do not name");
         differs(info.serverType != 'd' && info.serverType != 'l', "the server type is neither 'd' nor 'l'");
@@ -815,12 +842,12 @@ private:
             differs(info.folder != expected->folder, "the mod directory");
             differs(info.game != expected->game, "the game description");
             differs(info.tags != expected->tags, "the keywords");
-            differs(info.appId != (expected->appId > 0xFFFF ? uint16_t(0) : uint16_t(expected->appId)), "the app id");
+            differs(info.appId != (expected->appId > 0xFFFF ? static_cast<uint16_t>(0) : static_cast<uint16_t>(expected->appId)), "the app id");
             differs(info.gameId != gameIdOf(expected->appId), "the game ID");
             differs(info.protocol != (expected->appId > 199 ? 17 : 48), "the protocol");
-            differs(info.players != expected->players, "the players");
-            differs(info.maxPlayers != expected->maxPlayers, "the maximum of players");
-            differs(info.bots != expected->bots, "the bots");
+            differs(std::cmp_not_equal(info.players, expected->players), "the players");
+            differs(std::cmp_not_equal(info.maxPlayers, expected->maxPlayers), "the maximum of players");
+            differs(std::cmp_not_equal(info.bots, expected->bots), "the bots");
             differs(info.serverType != 'd', "the server is not said to be dedicated");
             differs(info.password, "the server is said to be passworded");
             differs(info.gamePort != expected->gamePort, "the game port: a shared query port is reported as the game port");
@@ -846,10 +873,10 @@ private:
         check(true, "A2S_PLAYER with the challenge is answered with S2A_PLAYER, and it reads back");
 
         for (const Player& player : players)
-            line("  player: \"%s\", index %u, score %d, %0.0f s in", player.name.c_str(), unsigned(player.index), player.score, player.duration);
-        check(std::all_of(players.begin(), players.end(), [](const Player& player) { return player.index == 0; }), "no player is numbered");
+            line("  player: \"%s\", index %u, score %d, %0.0f s in", player.name.c_str(), static_cast<unsigned>(player.index), player.score, player.duration);
+        check(std::ranges::all_of(players, [](const Player& player) { return player.index == 0; }), "no player is numbered");
         if (expected != nullptr)
-            check(int(players.size()) == expected->players, "as many players as the engine made", std::to_string(players.size()) + " of " + std::to_string(expected->players));
+            check(std::cmp_equal(players.size(), expected->players), "as many players as the engine made", std::to_string(players.size()) + " of " + std::to_string(expected->players));
     }
 
     // A2S_RULES, the same way: one packet, with the count of all the rules up front.
@@ -875,7 +902,7 @@ private:
         const std::pair<const char*, const char*> said[3] = {{"coop", "0"}, {"deathmatch", "1"}, {"sv_cheats", "0"}};
         for (const auto& keyValue : said)
         {
-            bool there = std::any_of(rules.begin(), rules.end(), [&](const std::pair<std::string, std::string>& rule)
+            const bool there = std::ranges::any_of(rules, [&](const std::pair<std::string, std::string>& rule)
             {
                 return rule.first == keyValue.first && rule.second == keyValue.second;
             });
@@ -956,7 +983,7 @@ void hear(int callback, const uint8_t* bytes, int length, Heard& heard)
     auto integer = [&](int at)
     {
         int value = 0;
-        if (length >= at + int(sizeof value))
+        if (length >= at + static_cast<int>(sizeof value))
             std::memcpy(&value, bytes + at, sizeof value);
         return value;
     };
@@ -986,7 +1013,7 @@ void hear(int callback, const uint8_t* bytes, int length, Heard& heard)
     case 115:
         if (length >= 1)
         {
-            line("callback 115 GSPolicyResponse_t: secure %u", unsigned(bytes[0]));
+            line("callback 115 GSPolicyResponse_t: secure %u", static_cast<unsigned>(bytes[0]));
             heard.policy = true;
             heard.policySecure = bytes[0] != 0;
         }
@@ -997,7 +1024,7 @@ void hear(int callback, const uint8_t* bytes, int length, Heard& heard)
         char byte[4];
         for (int i = 0; i < length && i < 32; i++)
         {
-            std::snprintf(byte, sizeof byte, "%02x ", bytes[i]);
+            (void)std::snprintf(byte, sizeof byte, "%02x ", bytes[i]);
             dump += byte;
         }
         line("callback %d of %d bytes: %s", callback, length, dump.c_str());
@@ -1051,17 +1078,17 @@ public:
     using NextPacket = std::function<int(void*, int, uint32_t*, uint16_t*)>;
 
     Host(GameServer* gameServer, HSteamPipe pipe, BGetCallbackFn getCallback, FreeLastCallbackFn freeCallback, const Options& options)
-        : m_gameServer(gameServer), m_pipe(pipe), m_getCallback(getCallback), m_freeCallback(freeCallback), m_options(options)
+        : m_gameServer(gameServer), m_pipe(pipe), m_getCallback(getCallback), m_freeCallback(freeCallback), m_options(options),
+          m_read([this]
+          {
+              CallbackMsg_t message = {};
+              while (m_getCallback(m_pipe, &message))
+              {
+                  hear(message.m_iCallback, message.m_pubParam, message.m_cubParam, m_heard);
+                  m_freeCallback(m_pipe);
+              }
+          })
     {
-        m_read = [this]
-        {
-            CallbackMsg_t message = {};
-            while (m_getCallback(m_pipe, &message))
-            {
-                hear(message.m_iCallback, message.m_pubParam, message.m_cubParam, m_heard);
-                m_freeCallback(m_pipe);
-            }
-        };
     }
 
     // A host whose callbacks come pumped: what the SDK's shim dispatches into the objects
@@ -1110,9 +1137,9 @@ public:
     }
 
     Heard& heard() { return m_heard; }
-    GameServer* gameServer() const { return m_gameServer; }
-    int queries() const { return m_received; }
-    int answers() const { return m_sent; }
+    [[nodiscard]] GameServer* gameServer() const { return m_gameServer; }
+    [[nodiscard]] int queries() const { return m_received; }
+    [[nodiscard]] int answers() const { return m_sent; }
 
     // A user that is not on Steam, as an engine makes one for a bot.
     CSteamID bot(const char* name)
@@ -1143,7 +1170,7 @@ private:
         uint16_t fromPort = 0;
         for (;;)
         {
-            int received = m_socket.receive(buffer, sizeof buffer, fromAddress, fromPort, 0);
+            const int received = m_socket.receive(buffer, sizeof buffer, fromAddress, fromPort, 0);
             if (received <= 0)
                 break;
             m_received++;
@@ -1170,7 +1197,7 @@ private:
                 break;
             m_sent++;
             if (!m_socket.sendTo(address, port, std::vector<uint8_t>(buffer, buffer + length)))
-                line("could not send a reply of %d bytes to %s:%u", length, describe(address).c_str(), unsigned(port));
+                line("could not send a reply of %d bytes to %s:%u", length, describe(address).c_str(), static_cast<unsigned>(port));
         }
     }
 
@@ -1179,10 +1206,10 @@ private:
         m_read();
     }
 
-    GameServer* m_gameServer;
-    HSteamPipe m_pipe;
-    BGetCallbackFn m_getCallback;
-    FreeLastCallbackFn m_freeCallback;
+    GameServer* m_gameServer = nullptr;
+    HSteamPipe m_pipe = 0;
+    BGetCallbackFn m_getCallback = nullptr;
+    FreeLastCallbackFn m_freeCallback = nullptr;
     const Options& m_options;
     UdpSocket m_socket;
     Heard m_heard;
@@ -1199,13 +1226,13 @@ private:
 
 std::string directoryOf(const std::string& path)
 {
-    size_t at = path.find_last_of("/\\");
+    const size_t at = path.find_last_of("/\\");
     return at == std::string::npos ? std::string(".") : path.substr(0, at);
 }
 
 std::string readFile(const std::string& path)
 {
-    std::ifstream in(path, std::ios::binary);
+    const std::ifstream in(path, std::ios::binary);
     std::ostringstream text;
     text << in.rdbuf();
     return text.str();
@@ -1213,7 +1240,7 @@ std::string readFile(const std::string& path)
 
 void setEnvironment(const char* name, const std::string& value)
 {
-#if defined(_WIN32)
+#ifdef _WIN32
     _putenv_s(name, value.c_str());
 #else
     setenv(name, value.c_str(), 1);
@@ -1244,7 +1271,7 @@ bool has(const std::string& path, const char* text)
 // counts a run is held to.
 void reportLog(const std::string& path, const Options& options)
 {
-    std::string text = readFile(path);
+    const std::string text = readFile(path);
     check(!text.empty(), "the library wrote its log", path);
     if (text.empty())
         return;
@@ -1252,11 +1279,11 @@ void reportLog(const std::string& path, const Options& options)
     size_t at = 0;
     while (at < text.size())
     {
-        size_t end = text.find('\n', at);
+        const size_t end = text.find('\n', at);
         const std::string entry = text.substr(at, (end == std::string::npos ? text.size() : end) - at);
         for (const char* needle : g_said)
         {
-            size_t found = entry.find(needle);
+            const size_t found = entry.find(needle);
             if (found != std::string::npos)
             {
                 line("library: %s", entry.c_str() + found);
@@ -1266,7 +1293,7 @@ void reportLog(const std::string& path, const Options& options)
         at += entry.size() + 1;
     }
 
-    check(count(text, "Steam: -> GSServerType") == size_t(options.logons), "the logon status went out once per logon",
+    check(count(text, "Steam: -> GSServerType") == static_cast<size_t>(options.logons), "the logon status went out once per logon",
         std::to_string(count(text, "Steam: -> GSServerType")) + " of " + std::to_string(options.logons));
 
     // Nobody came in by a connect blob here, so there is no user for a GSPlayerList to name.
@@ -1296,7 +1323,7 @@ void reportLog(const std::string& path, const Options& options)
         const std::string marker = "Steam: -> AMGameServerUpdate: revision ";
         for (size_t found = text.find(marker); found != std::string::npos; found = text.find(marker, found + marker.size()))
         {
-            size_t start = found + marker.size();
+            const size_t start = found + marker.size();
             revisions.insert(text.substr(start, text.find_first_not_of("0123456789", start) - start));
         }
         check(revisions.size() >= 2, "a heartbeat went out, and one of a new revision after the description changed",
@@ -1722,7 +1749,7 @@ std::string prepare(const Options& options)
     if (std::getenv("TINYSTEAM_LOG") == nullptr)
     {
         logPath = directoryOf(options.program) + "/tinysteam-lab.log";
-        std::remove(logPath.c_str());
+        (void)std::remove(logPath.c_str());
         setEnvironment("TINYSTEAM_LOG", logPath);
     }
 
@@ -1731,7 +1758,7 @@ std::string prepare(const Options& options)
     {
         listPath = directoryOf(options.program) + "/tinysteam-lab-cmlist.bin";
         if (!options.cache)
-            std::remove(listPath.c_str());
+            (void)std::remove(listPath.c_str());
         setEnvironment("TINYSTEAM_CMLIST", listPath);
     }
     if (options.trace)
@@ -1816,12 +1843,12 @@ void sweep(const char* version, CreateInterfaceFn createInterface)
     const int failed = g_failed;
 
     int status = -1;
-    Client* client = static_cast<Client*>(createInterface(version, &status));
+    auto* client = static_cast<Client*>(createInterface(version, &status));
     if (!quiet(client != nullptr && status == 0, std::string(version) + " is served"))
         return;
 
     HSteamPipe pipe = client->CreateSteamPipe();
-    HSteamUser user = LocalUser<Client>::of(client, &pipe);
+    const HSteamUser user = LocalUser<Client>::of(client, &pipe);
     if (!quiet(user != 0, std::string("a game server user is created through ") + version))
         return;
 
@@ -1852,7 +1879,7 @@ void sweep(const char* version, CreateInterfaceFn createInterface)
     {
 #define BY_NAME(Interface, Name)                                                                                 \
         {                                                                                                        \
-            void* byName = client->GetISteamGenericInterface(user, pipe, Name);                                  \
+            const void* byName = client->GetISteamGenericInterface(user, pipe, Name);                          \
             quiet(byName != nullptr && byName == client->GetISteamGameServer(user, pipe, Name),                  \
                   std::string(Name) + " by name through " + version);                                            \
         }
@@ -1950,7 +1977,7 @@ int runClientVersion(Library& library, const Options& options, const std::string
     const char* gameServerVersion = g_gameServerVersions[options.interfaceNumber - 2];
 
     int status = -1;
-    Client* client = static_cast<Client*>(createInterface(version, &status));
+    auto* client = static_cast<Client*>(createInterface(version, &status));
     check(client != nullptr && status == 0, std::string(version) + " is served");
     if (client == nullptr)
         return 2;
@@ -1958,7 +1985,7 @@ int runClientVersion(Library& library, const Options& options, const std::string
     check(createInterface(STEAMMASTERSERVERUPDATER_INTERFACE_VERSION, &status) != nullptr && status == 0, "SteamMasterServerUpdater001 is served by CreateInterface");
 
     HSteamPipe pipe = client->CreateSteamPipe();
-    HSteamUser user = LocalUser<Client>::of(client, &pipe);
+    const HSteamUser user = LocalUser<Client>::of(client, &pipe);
     check(user != 0, "a game server user is created");
     if (user == 0)
         return 2;
@@ -1967,7 +1994,7 @@ int runClientVersion(Library& library, const Options& options, const std::string
 #define PLAY_VERSION(Interface, Name)                                                                            \
     if (std::strcmp(gameServerVersion, Name) == 0)                                                              \
     {                                                                                                            \
-        play<Client, Interface, IsBefore011<Interface>>(client, user, pipe, gameServerVersion, getCallback, freeCallback, options, logPath); \
+        play<Client, Interface, IsBefore011<Interface>>(client, user, pipe, gameServerVersion, getCallback, freeCallback, options, logPath);    /* NOLINT(bugprone-macro-parentheses) */ \
         return finish(client, pipe, user, options, logPath);                                                     \
     }
     TINYSTEAM_GAMESERVER_VERSIONS(PLAY_VERSION)
@@ -2047,8 +2074,8 @@ struct SdkCallback
     virtual void Run(void* pvParam) = 0;
     virtual void Run(void* pvParam, bool bIOFailure, SteamAPICall_t hSteamAPICall) = 0;
     virtual int GetCallbackSizeBytes() = 0;
-    uint8 m_nCallbackFlags;
-    int m_iCallback;
+    uint8 m_nCallbackFlags = 0;
+    int m_iCallback = 0;
 };
 
 // One registered callback, telling the Heard of the run what came.
@@ -2119,8 +2146,8 @@ public:
             auto init = reinterpret_cast<int (*)(uint32_t, uint16_t, uint16_t, int, const char*, const char*, char*, int)>(
                 m_library.symbol("SteamInternal_GameServer_Init_V2"));
             const std::string version = std::string("SteamGameServer") + threeDigits(m_gameServerNumber);
-            const int result = init(0, gamePort, queryPort, 2, version.c_str(), nullptr, &m_error[0], int(m_error.size()));
-            error = "result " + std::to_string(result) + ": " + m_error.c_str();
+            const int result = init(0, gamePort, queryPort, 2, version.c_str(), nullptr, m_error.data(), static_cast<int>(m_error.size()));
+            error = "result " + std::to_string(result) + ": " + m_error;
             return result == 0;
         }
 
@@ -2130,17 +2157,17 @@ public:
         return started;
     }
 
-    bool flatGeneration() const { return m_flat; }
-    int gameServerNumber() const { return m_gameServerNumber; }
-    int utilsNumber() const { return m_utilsNumber; }
+    [[nodiscard]] bool flatGeneration() const { return m_flat; }
+    [[nodiscard]] int gameServerNumber() const { return m_gameServerNumber; }
+    [[nodiscard]] int utilsNumber() const { return m_utilsNumber; }
 
     // What the accessors hand out, as they hand it out: an interface pointer.
-    void* gameServer() const
+    [[nodiscard]] void* gameServer() const
     {
         return accessor(m_flat ? "SteamAPI_SteamGameServer_v" + threeDigits(m_gameServerNumber) : std::string("SteamGameServer"));
     }
 
-    void* utils() const
+    [[nodiscard]] void* utils() const
     {
         return accessor(m_flat ? "SteamAPI_SteamGameServerUtils_v" + threeDigits(m_utilsNumber) : std::string("SteamGameServerUtils"));
     }
@@ -2167,14 +2194,14 @@ public:
     }
 
 private:
-    void* accessor(const std::string& name) const
+    [[nodiscard]] void* accessor(const std::string& name) const
     {
         const auto get = reinterpret_cast<void* (*)()>(m_library.symbol(name.c_str()));
         return get != nullptr ? get() : nullptr;
     }
 
     // The version number in the first accessor there is, from the newest down.
-    int accessorNumber(const std::string& prefix) const
+    [[nodiscard]] int accessorNumber(const std::string& prefix) const
     {
         for (int number = 20; number >= 1; number--)
         {
@@ -2191,7 +2218,7 @@ private:
     std::string m_error;
 };
 
-#if defined(_WIN32)
+#ifdef _WIN32
 // The path of a module the process has loaded; empty when it has not.
 std::wstring modulePath(const wchar_t* name)
 {
@@ -2209,6 +2236,11 @@ std::wstring modulePath(const wchar_t* name)
 class HiddenRegistry
 {
 public:
+    HiddenRegistry(const HiddenRegistry&) = delete;
+    HiddenRegistry& operator=(const HiddenRegistry&) = delete;
+    HiddenRegistry(HiddenRegistry&&) = delete;
+    HiddenRegistry& operator=(HiddenRegistry&&) = delete;
+
     explicit HiddenRegistry(bool hide)
     {
         if (!hide)
@@ -2355,12 +2387,12 @@ int steamapi(const Options& options)
     }
     line("loaded %s: the SDK's shim of Steamworks %s", options.sdk.c_str(), sdk.flatGeneration() ? "1.58 on" : "1.34");
 
-#if defined(_WIN32)
+#ifdef _WIN32
     // The library is loaded in the init, and that is when the registry is hidden.
     HiddenRegistry hiddenRegistry(options.steamNotRunning);
 #endif
     const bool started = sdk.init(options.port, options.queryPort, error);
-#if defined(_WIN32)
+#ifdef _WIN32
     hiddenRegistry.show();
 #endif
     if (!started)
@@ -2372,7 +2404,7 @@ int steamapi(const Options& options)
     check(true, "the SDK's game server init, with SteamGameServer" + threeDigits(sdk.gameServerNumber()) + " and SteamUtils"
         + threeDigits(sdk.utilsNumber()));
 
-#if defined(_WIN32)
+#ifdef _WIN32
     // The SDK's shim loads the library by its own search; which one it got is compared with the
     // one this program loads itself, and another is not asked anything.
     const std::wstring loaded = modulePath(sizeof(void*) == 4 ? L"steamclient.dll" : L"steamclient64.dll");
@@ -2440,7 +2472,7 @@ int probe(const std::string& addressText, uint16_t port, const std::string& from
     }
 
     const uint32_t source = from == 0 ? primaryAddress() : from;
-    line("asking %s:%u from %s", describe(address).c_str(), unsigned(port), describe(source).c_str());
+    line("asking %s:%u from %s", describe(address).c_str(), static_cast<unsigned>(port), describe(source).c_str());
     if ((source >> 24) == 127)
         line("from loopback the library asks for no challenge: the handshake is not seen from here; --from names another address");
 
@@ -2451,7 +2483,18 @@ int probe(const std::string& addressText, uint16_t port, const std::string& from
 
 // ---------------------------------------------------------------------------------------
 
-void usage()
+// A whole number as a word gives it: nothing before or behind the digits, and in range.
+template<class Number>
+bool parseNumber(const std::string& word, Number& out)
+{
+    const char* first = word.data();
+    const char* const last = first + word.size();
+    const auto [end, failure] = std::from_chars(first, last, out);
+    return failure == std::errc() && end == last;
+}
+
+// What the command line takes, and 2: the code of a run that was not understood.
+int usage()
 {
     std::printf(
         "tinysteam_lab run [--app 70] [--port 27015] [--interface 2..16] [--client 6..23] [--advertise-seconds 30]\n"
@@ -2461,25 +2504,22 @@ void usage()
         "tinysteam_lab steamapi --sdk <steam_api dll> [--app 70] [--port 27015] [--advertise-seconds 30]\n"
         "                 [--logon-seconds 90] [--no-advertise] [--cache] [--trace] [--name text]\n"
         "                 [--steam-not-running]\n");
+    return 2;
 }
 
-}    // namespace
-
-int main(int argc, char** argv)
+// What main does, in a form that may throw.
+int start(int argc, char** argv)
 {
     const std::vector<std::string> words(argv, argv + argc);
     if (words.size() < 2)
-    {
-        usage();
-        return 2;
-    }
+        return usage();
 
-    const std::string mode = words[1];
+    const std::string& mode = words[1];
     Options options;
     options.program = words[0];
     options.library = directoryOf(words[0]) + "/"
         + std::string(
-#if defined(_WIN32)
+#ifdef _WIN32
             sizeof(void*) == 4 ? "steamclient.dll" : "steamclient64.dll"
 #elif defined(__APPLE__)
             "steamclient.dylib"
@@ -2497,23 +2537,37 @@ int main(int argc, char** argv)
         {
             return at + 1 < words.size() ? words[++at] : std::string();
         };
+        // The option's number, which is the word after it.
+        auto into = [&](auto& out) -> bool
+        {
+            return parseNumber(value(), out);
+        };
+        // As into(), with the number raised to least where it is below it.
+        auto atLeast = [&](int& out, int least) -> bool
+        {
+            if (!parseNumber(value(), out))
+                return false;
+            out = std::max(least, out);
+            return true;
+        };
 
+        bool taken = true;
         if (word == "--app")
-            options.appId = uint32_t(std::atoi(value().c_str()));
+            taken = into(options.appId);
         else if (word == "--port")
-            options.port = uint16_t(std::atoi(value().c_str()));
+            taken = into(options.port);
         else if (word == "--interface")
-            options.interfaceNumber = std::atoi(value().c_str());
+            taken = into(options.interfaceNumber);
         else if (word == "--client")
-            options.clientNumber = std::atoi(value().c_str());
+            taken = into(options.clientNumber);
         else if (word == "--advertise-seconds")
-            options.advertiseSeconds = std::max(12, std::atoi(value().c_str()));
+            taken = atLeast(options.advertiseSeconds, 12);
         else if (word == "--heartbeat")
-            options.heartbeatSeconds = std::max(1, std::atoi(value().c_str()));
+            taken = atLeast(options.heartbeatSeconds, 1);
         else if (word == "--logon-seconds")
-            options.logonSeconds = std::max(1, std::atoi(value().c_str()));
+            taken = atLeast(options.logonSeconds, 1);
         else if (word == "--logons")
-            options.logons = std::max(1, std::atoi(value().c_str()));
+            taken = atLeast(options.logons, 1);
         else if (word == "--no-advertise")
             options.advertise = false;
         else if (word == "--cache")
@@ -2532,37 +2586,53 @@ int main(int argc, char** argv)
             from = value();
         else if (word == "-h" || word == "--help")
         {
-            usage();
+            (void)usage();
             return 0;
         }
         else
             positional.push_back(word);
+        if (!taken)
+            return usage();
     }
 
     if (mode == "run")
     {
         if (options.appId == 0 || options.port == 0 || options.interfaceNumber < 2 || options.interfaceNumber > 16
             || options.clientNumber < 6 || options.clientNumber > 23)
-        {
-            usage();
-            return 2;
-        }
+            return usage();
         return run(options);
     }
 
     if (mode == "steamapi")
     {
         if (options.sdk.empty() || options.appId == 0 || options.port == 0)
-        {
-            usage();
-            return 2;
-        }
+            return usage();
         return steamapi(options);
     }
 
     if (mode == "probe" && positional.size() == 2)
-        return probe(positional[0], uint16_t(std::atoi(positional[1].c_str())), from);
+    {
+        uint16_t port = 0;
+        if (!parseNumber(positional[1], port))
+            return usage();
+        return probe(positional[0], port, from);
+    }
 
-    usage();
-    return 2;
+    return usage();
+}
+
+}    // namespace
+
+int main(int argc, char** argv)
+{
+    // An exception that came this far has nothing to say its way out with: name it.
+    try
+    {
+        return start(argc, argv);
+    }
+    catch (const std::exception& e)
+    {
+        (void)std::fprintf(stderr, "tinysteam_lab: %s\n", e.what());
+        return 1;
+    }
 }
