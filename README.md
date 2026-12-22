@@ -36,8 +36,14 @@ cmake -S . -B build-x86 -A Win32 -DTINYSTEAM_RID=win-x86 && cmake --build build-
 - `dotnet run --project Core.Tests -c Release` runs the core's offline checks: the layouts that cross the C
   ABI, certificate signatures, connect blobs, server browser replies, the heartbeats and what the engine
   hears of the connection. It needs nothing but the .NET SDK.
-- `cmake -S native -B <build> -DTINYSTEAM_SDK_DIR=<Steamworks SDK>` adds a check that holds
-  `native/include/steamworks.h` against the SDK's headers: `ctest --test-dir <build> -R steamworks`.
+- Every build holds the interface classes of `native/include/steamworks.h` against their vtable
+  layouts, slot by slot: `ctest --test-dir build -C Release --output-on-failure` runs `layout_check`,
+  which reads each class's method pointers as the compiler laid them out and wants every method in the
+  slot the real client has it (`native/tests/layouts.h` names them: 34 classes,
+  1014 slots). The build workflow runs it on Linux and on Windows, 32- and 64-bit.
+- `cmake -S native -B <build> -DTINYSTEAM_SDK_DIR=<Steamworks SDK>` adds `steamworks_check`, which holds
+  `native/include/steamworks.h` against the SDK's headers - signatures at compile time, slots at run time:
+  `ctest --test-dir <build> -C Release -R steamworks`.
 - [The online check](#online-check) runs the published library against the real Steam.
 
 ## Online check
@@ -60,9 +66,13 @@ the heartbeats and the removal from the list, and the logoff. Unless `--no-adver
 server on Steam's list for about half a minute, under the app id it is given (`--app`, 70 by default) and
 a name that says it is a check and not a game server. It starts without a cached CM list, so that the
 library has to find the CMs as on a machine it has never run on; `--cache` keeps the list of the run
-before, `--interface 16` goes through `SteamGameServer016`, and `--help` names the rest. The exit code is
-0 when nothing failed. `probe` sends the same queries from another process or machine to a server that
-advertises itself.
+before. `--interface` names the game server version the engine was built against (2 to 16) and `--client`
+the `SteamClient` version it asks for first (6 to 23); before 011 the run goes through the calls of that
+time - `BSetServerType`, `UpdateServerStatus` and `ISteamMasterServerUpdater001` for the listing, the
+heartbeats and the datagrams of the game port - and `--help` names the rest. Every run first asks each
+`SteamClient` version, on a pipe and user of its own, for every game server and utils version, the updater
+and the other interfaces served, and prints the count per version. The exit code is 0 when nothing failed.
+`probe` sends the same queries from another process or machine to a server that advertises itself.
 
 With a single-configuration generator the program stands in `build/lab/` without the `Release`.
 
@@ -97,10 +107,29 @@ real client serves it by, so the calls of an engine land where it expects them:
 
 | Interface | Versions served | |
 | --- | --- | --- |
-| `SteamClient` | 012–023 | one object; 006–011 are refused, their head is laid out differently |
-| `SteamGameServer` | 011–016 | an object per layout: 011 and 012, 013, 014, 015, 016; 002–010 are refused |
+| `SteamClient` | 006–023 | an object per layout: 006, 007, 008, 009, 010, 011, 012, 013, 014, 015, 016, 017, 018, 019, 020, 021, 022, 023. What sets them apart: 006 has `CreateGlobalUser`, `GetIVAC`, `GetUniverseName` and no generic accessor; 007 and 008 create the local user without an account type; 009 adds the game server stats, 010 `BShutdownIfAllPipesClosed` and HTTP; 011 has the master server updater where 012 has the matchmaking servers; 012 to 017 and 022 the unified messages, 018 to 021 the game search interface before `RunFrame`; 021 has neither the unified messages nor the app list; 022 has the music remote that 023 dropped. In 006 to 022 `SetLocalIPBinding` takes the address as a number. |
+| `SteamGameServer` | 002–016 | an object per layout: 002, 003, 004, 005 and 006 (one vtable), 007, 008, 009, 010, 011 and 012, 013, 014, 015, 016 - each with the method names of its SDK, `GSUpdateStatus` and `BSetServerType` before 011, `SetGameType` before 010 |
+| `SteamMasterServerUpdater001` | one | what listed the servers of `SteamGameServer002` to `010`: the advertise switch (`SetActive`, `NotifyShutdown`), the heartbeat interval and `ForceHeartbeat`, the datagrams of the game port, the key/values and `SetBasicServerData`; the four about master server addresses answer false and 0 |
 | `SteamUtils` | 001–011 | 001–010 through the vtable that still has `GetCSERIPPort`, so `GetAppID` is where these expect it |
 | `SteamUser016`, `STEAMAPPS_INTERFACE_VERSION005`, `STEAMHTTP_INTERFACE_VERSION002`, `SteamNetworking005`, `SteamGameServerStats001` | one each | what `steam_api.dll` of SDK 1.34 asks for beside the game server; answered, with nothing behind it |
+
+What an engine brings, by the SDK it was built with; every one of these pairs is served:
+
+| Steamworks SDK | asks first for | game server |
+| --- | --- | --- |
+| 0.99u to 0.99x | `SteamClient006` | `SteamGameServer002` |
+| 0.99y | `SteamClient006` | `SteamGameServer003` |
+| 1.00 | `SteamClient007` | `SteamGameServer004` |
+| 1.01 to 1.03 | `SteamClient007` | `SteamGameServer005`, `008` |
+| 1.04 to 1.07 | `SteamClient008` | `SteamGameServer008`, `009` |
+| 1.08 to 1.15 | `SteamClient009`, `010`, `011` | `SteamGameServer010` |
+| 1.116 to 1.128 | `SteamClient012` | `SteamGameServer011` |
+| 1.128x to 1.146 | `SteamClient013` to `019` | `SteamGameServer012` |
+| 1.147 to 1.162 | `SteamClient020`, `021` | `SteamGameServer013`, `014`, `015` |
+| 1.163 to 1.165 | `SteamClient023` | `SteamGameServer015` |
+
+No public SDK names `SteamGameServer006`, `007` or `016`; the real client serves them all the same, and
+so does this one.
 
 The exports an engine's shim resolves are there as well: `CreateInterface`, `Steam_BGetCallback`,
 `Steam_FreeLastCallback`, `Steam_GetAPICallResult`, `Steam_ReleaseThreadLocalMemory`,
@@ -116,6 +145,20 @@ The exports an engine's shim resolves are there as well: `CreateInterface`, `Ste
   `steam_api.dll` of that SDK asks for before it lets a game server start. They answer, and return
   nothing an engine could use: no call results, no HTTP request, no P2P. `ISteamFriends` and the rest
   are refused.
+- **An engine of an SDK older than 1.34 gets its game server, and nothing else.** The game server of
+  every version from 002 on and `SteamMasterServerUpdater001` are served, so the logon, the listing, the
+  heartbeats and the datagrams of the game port work through them; but the `steam_api.dll` of such an SDK
+  asks beside them for versions of `SteamUser`, `SteamFriends`, `SteamApps` and the rest that this shim
+  does not have, and nothing answers there.
+- `SteamGameServer002` and `003` carry the Steam2 authentication of 2003 and 2004. Its connects
+  (`GSSendSteam2UserConnect`, `GSSendSteam3UserConnect`, `GSSendUserConnect`) are refused - Steam checked
+  their keys and cookies, and nothing here can - and `GSRemoveUserConnect` and `GSSendUserStatusResponse`
+  answer false, as the real client does. `GSGetSteam2GetEncryptionKeyToSendToNewClient` hands out the
+  27 bytes the real client does.
+- `BSetServerType` of `SteamGameServer005` to `010` names no app id, as those SDKs had none: the library
+  takes it from `steam_appid.txt` or the environment as `InitGameServer` does. A LAN server
+  (`bLANMode`) loses the secure flag and gets the private one, as in the real client; any other loses the
+  private one.
 - **A running Steam wins on the 1.34 generation.** `steam_api.dll` of Steamworks SDK 1.34 - the one in
   Half-Life's folder, which `hlds.exe` goes through - loads the client that
   `HKCU\Software\Valve\Steam\ActiveProcess\SteamClientDll` names while Steam runs, before it looks
@@ -184,10 +227,12 @@ description, tags, game data, product, region, player count and the players by S
 reach the server by the address that was typed in, the Internet tab only by what the heartbeats
 told Steam.
 
-- A heartbeat goes out only for a server the engine advertises (`SetAdvertiseServerActive(true)`)
-  and that has a name, and only while logged on. The first follows at once, then one every 300
+- A heartbeat goes out only for a server the engine advertises (`SetAdvertiseServerActive(true)`;
+  `EnableHeartbeats` in `SteamGameServer011` to `013`, `SetActive` of the master server updater before
+  011) and that has a name, and only while logged on. The first follows at once, then one every 300
   seconds (`SetMasterServerHeartbeatInterval` sets another - `SetHeartbeatInterval` in
-  `SteamGameServer011` to `013`, and nothing in `016`; a negative one is the 300 again), and one ten
+  `SteamGameServer011` to `013` and in the master server updater, and nothing in `016`; a negative one
+  is the 300 again), and one ten
   seconds after the description first changed: a burst of changes is reported once.
 - `SetAdvertiseServerActive(false)` takes the server off the list at once (`AMGameServerRemove`),
   once a heartbeat has put it there, and stops the heartbeats. `ForceMasterServerHeartbeat` makes
@@ -303,10 +348,11 @@ buffer the engine offers to `GetNextOutgoingPacket` is dropped rather than cut, 
 - Valve "System" public key (RSA-1024, exponent 17, SHA-1 / PKCS#1 v1.5), used to verify App Ownership
   Certificate signatures. Taken from the public [node-steam-crypto](https://github.com/DoctorMcKay/node-steam-crypto)
   (MIT).
-- Steamworks SDK: the declarations in `native/include/steamworks.h` are written after Valve's Steamworks SDK
-  1.65 headers; copyright Valve Corporation. `SteamGameServer016` is the exception, which no public SDK
-  declares yet: its 39 slots are the ones `steamclient64.dll` serves. So are the interfaces of SDK 1.34
-  that later SDKs no longer declare (`ISteamUtils010`, `ISteamGameServer011`, `013` and `014`,
-  `ISteamUser016`, `ISteamApps005`, `ISteamHTTP002`, `ISteamNetworking005`,
-  `ISteamGameServerStats001`): they are written after the headers of that SDK, and their slots the ones
-  `steamclient64.dll` serves.
+- Steamworks SDK: the declarations in `native/include/steamworks.h` are written after Valve's Steamworks
+  SDK headers; copyright Valve Corporation. `ISteamClient`, `ISteamGameServer` (015) and `ISteamUtils`
+  after the 1.65 headers, the older versions after the headers of the SDKs that name them, 0.99u to
+  1.65, laid out as the real client serves them: `ISteamClient006` to `022`,
+  `ISteamGameServer002` to `014` and `016`, `ISteamMasterServerUpdater`, `ISteamUtils010`, and the
+  interfaces of SDK 1.34 that later SDKs no longer declare (`ISteamUser016`, `ISteamApps005`,
+  `ISteamHTTP002`, `ISteamNetworking005`, `ISteamGameServerStats001`), written after that SDK's headers.
+  `native/tests/layouts.h` is the list of every slot of every one of them.
