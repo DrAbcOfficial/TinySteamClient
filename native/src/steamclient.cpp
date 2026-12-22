@@ -15,6 +15,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <type_traits>
 
 #include "steamworks.h"
 
@@ -466,12 +467,44 @@ bool SetServerStatus(int, int, int cBotPlayers, const char* pchServerName, const
     return true;
 }
 
+// The class itself, with SendUserConnectAndAuthenticate and BSetServerType as SteamGameServer005
+// to 010 declare them, the one form of each those classes have. 004 declares others under the same
+// names, and 002 and 003 none: so the two stand where the class declares just these.
+template<class Interface, class = void>
+struct CSteamGameServerConnectAndType : Interface
+{
+};
+
+template<class Interface>
+struct CSteamGameServerConnectAndType<Interface, std::void_t<
+    decltype(static_cast<bool (Interface::*)(uint32, const void*, uint32, CSteamID*)>(&Interface::SendUserConnectAndAuthenticate)),
+    decltype(static_cast<bool (Interface::*)(uint32, uint32, uint16, uint16, uint16, const char*, const char*, bool)>(&Interface::BSetServerType))>>
+    : Interface
+{
+    bool SendUserConnectAndAuthenticate(uint32 unIPClient, const void* pvAuthBlob, uint32 cubAuthBlobSize, CSteamID* pSteamIDUser) override
+    {
+        uint64_t steamID = 0;
+        const bool accepted = TinySteam_GS_SendUserConnectAndAuthenticate(
+            unIPClient, pvAuthBlob, cubAuthBlobSize, pSteamIDUser ? &steamID : nullptr) != 0;
+        if (pSteamIDUser)
+            *pSteamIDUser = SteamIDFrom(accepted ? steamID : 0);
+        return accepted;
+    }
+    // Without the app id: the real client hands 0 to InitGameServer here, and so leaves it to
+    // steam_appid.txt.
+    bool BSetServerType(uint32 unServerFlags, uint32 unGameIP, uint16 unGamePort, uint16 unSpectatorPort,
+        uint16 usQueryPort, const char* pchGameDir, const char* pchVersion, bool bLANMode) override
+    {
+        return SetServerType(0, unServerFlags, unGameIP, unGamePort, unSpectatorPort, usQueryPort, pchGameDir, pchVersion, bLANMode);
+    }
+};
+
 // What SteamGameServer004 to 010 declare alike, written once: as with 011 to 016, one set of
 // implementations serves each class, and a class that does not declare one of them never reaches
-// it through its vtable. 004's own forms of SendUserConnectAndAuthenticate and BSetServerType, and
-// the Steam2 and GS names of 002 and 003, are left to those.
+// it through its vtable. The two of 005 on come from CSteamGameServerConnectAndType; 004's own
+// forms of them, and the Steam2 and GS names of 002 and 003, are left to those.
 template<class Interface>
-class CSteamGameServerBefore011 : public Interface
+class CSteamGameServerBefore011 : public CSteamGameServerConnectAndType<Interface>
 {
 public:
     void LogOn() { TinySteam_GS_LogOnAnonymous(); }    // the logon of no credentials
@@ -514,26 +547,10 @@ public:
     bool BGetUserAchievementStatus(CSteamID, const char*) { return false; }
     bool GSGetUserAchievementStatus(CSteamID, const char*) { return false; }
 
-    bool SendUserConnectAndAuthenticate(uint32 unIPClient, const void* pvAuthBlob, uint32 cubAuthBlobSize, CSteamID* pSteamIDUser)
-    {
-        uint64_t steamID = 0;
-        const bool accepted = TinySteam_GS_SendUserConnectAndAuthenticate(
-            unIPClient, pvAuthBlob, cubAuthBlobSize, pSteamIDUser ? &steamID : nullptr) != 0;
-        if (pSteamIDUser)
-            *pSteamIDUser = SteamIDFrom(accepted ? steamID : 0);
-        return accepted;
-    }
     void UpdateServerStatus(int cPlayers, int cPlayersMax, int cBotPlayers, const char* pchServerName,
         const char* pSpectatorServerName, const char* pchMapName)
     {
         SetServerStatus(cPlayers, cPlayersMax, cBotPlayers, pchServerName, pSpectatorServerName, pchMapName);
-    }
-    // Without the app id: the real client hands 0 to InitGameServer here, and so leaves it to
-    // steam_appid.txt.
-    bool BSetServerType(uint32 unServerFlags, uint32 unGameIP, uint16 unGamePort, uint16 unSpectatorPort,
-        uint16 usQueryPort, const char* pchGameDir, const char* pchVersion, bool bLANMode)
-    {
-        return SetServerType(0, unServerFlags, unGameIP, unGamePort, unSpectatorPort, usQueryPort, pchGameDir, pchVersion, bLANMode);
     }
 };
 
@@ -1112,6 +1129,11 @@ template<class Interface>
 class CSteamClientMethods : public Interface
 {
 public:
+    // The versions declare these two differently: the form of the class stays in view beside the
+    // one here, so that neither hides the other.
+    using Interface::CreateLocalUser;
+    using Interface::SetLocalIPBinding;
+
     HSteamPipe CreateSteamPipe() { return 0; }    // no IPC pipe to a Steam client exists here
     bool BReleaseSteamPipe(HSteamPipe hSteamPipe) { return ReleasePipe(hSteamPipe); }
     HSteamUser ConnectToGlobalUser(HSteamPipe) { return 0; }    // needs a running Steam client

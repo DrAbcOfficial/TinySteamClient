@@ -901,6 +901,7 @@ private:
 
         std::vector<uint8_t> noTerminator = {0xFF, 0xFF, 0xFF, 0xFF, kInfo};
         const char key[] = "Source Engine Query";
+        noTerminator.reserve(5 + sizeof key);
         noTerminator.insert(noTerminator.end(), key, key + sizeof key - 1);
         noTerminator.push_back('x');
         const std::vector<std::vector<uint8_t>>& unterminated = send(noTerminator);
