@@ -22,7 +22,7 @@ endif()
 get_filename_component(TINYSTEAM_ROOT_DIR "${CMAKE_CURRENT_SOURCE_DIR}/.." ABSOLUTE)
 
 add_executable(tinysteam_lab lab.cpp)
-target_compile_features(tinysteam_lab PRIVATE cxx_std_17)
+target_compile_features(tinysteam_lab PRIVATE cxx_std_20)
 # native/include has the Steamworks declarations an engine's shim asks by, native/tests the lists
 # that name every vtable slot of every interface, which the lab goes through version by version.
 target_include_directories(tinysteam_lab SYSTEM PRIVATE "${TINYSTEAM_ROOT_DIR}/native/include" "${TINYSTEAM_ROOT_DIR}/native/tests")

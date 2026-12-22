@@ -47,7 +47,7 @@ endif()
 # declarations the wrapper implements are written out in include/steamworks.h.
 target_include_directories(tinysteam_client SYSTEM PRIVATE "${TINYSTEAM_ROOT_DIR}/include")
 target_include_directories(tinysteam_client PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
-target_compile_features(tinysteam_client PRIVATE cxx_std_17)
+target_compile_features(tinysteam_client PRIVATE cxx_std_20)
 # The core is linked into the same library as the wrapper: its functions are neither imported
 # nor exported.
 target_compile_definitions(tinysteam_client PRIVATE TINYSTEAM_STATIC)
@@ -72,7 +72,7 @@ endif()
 # nothing but a C++ compiler.
 #   ctest --test-dir <build> -C Release -R layout --output-on-failure
 add_executable(tinysteam_layout_check tests/layout_check.cpp)
-target_compile_features(tinysteam_layout_check PRIVATE cxx_std_17)
+target_compile_features(tinysteam_layout_check PRIVATE cxx_std_20)
 target_include_directories(tinysteam_layout_check PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
 enable_testing()
 add_test(NAME layout_check COMMAND tinysteam_layout_check)
@@ -80,7 +80,7 @@ add_test(NAME layout_check COMMAND tinysteam_layout_check)
 # Given the real SDK, prove that include/steamworks.h states the SDK's declarations.
 if(TINYSTEAM_SDK_DIR)
   add_executable(tinysteam_steamworks_check tests/steamworks_check.cpp)
-  target_compile_features(tinysteam_steamworks_check PRIVATE cxx_std_17)
+  target_compile_features(tinysteam_steamworks_check PRIVATE cxx_std_20)
   target_include_directories(tinysteam_steamworks_check SYSTEM PRIVATE "${TINYSTEAM_SDK_DIR}")
   target_include_directories(tinysteam_steamworks_check PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
   # ctest --test-dir <build> -C Release -R steamworks, with the SDK's directory configured in.
