@@ -1,0 +1,53 @@
+# The C++ the two C++ parts of this repository are held to, as clang-tidy states it: every check
+# that finds a defect, and of the Core Guidelines what a shim that sits on Valve's vtables keeps.
+#
+#   cmake -S native -B <build> -G Ninja -DCMAKE_EXPORT_COMPILE_COMMANDS=ON   (in the compiler's environment)
+#   clang-tidy -p <build> --warnings-as-errors='.*' src/steamclient.cpp tests/layout_check.cpp
+#
+# The same from lab/ for lab.cpp. include/steamworks.h is Valve's declarations written out by
+# hand and is left alone: its enums, its macros and its C arrays are the SDK's ABI.
+---
+Checks:
+  - clang-analyzer-*
+  - bugprone-*
+  - cert-*
+  - concurrency-*
+  - cppcoreguidelines-*
+  - misc-*
+  - modernize-*
+  - performance-*
+  - portability-*
+  - readability-*
+  # The code sits on Valve's vtables and structs, and the signatures are theirs.
+  - -bugprone-easily-swappable-parameters
+  - -cppcoreguidelines-avoid-c-arrays
+  - -cppcoreguidelines-macro-usage
+  - -cppcoreguidelines-pro-bounds-array-to-pointer-decay
+  - -cppcoreguidelines-pro-bounds-constant-array-index
+  - -cppcoreguidelines-pro-bounds-pointer-arithmetic
+  - -cppcoreguidelines-pro-type-reinterpret-cast
+  - -cppcoreguidelines-pro-type-union-access
+  - -cppcoreguidelines-pro-type-vararg
+  - -cppcoreguidelines-virtual-class-destructor
+  - -performance-no-int-to-ptr
+  # A matter of taste, where the house style is the other one.
+  - -cppcoreguidelines-avoid-const-or-ref-data-members
+  - -cppcoreguidelines-avoid-magic-numbers
+  - -cppcoreguidelines-avoid-non-const-global-variables
+  - -cppcoreguidelines-pro-bounds-avoid-unchecked-container-access
+  - -misc-include-cleaner
+  - -misc-non-private-member-variables-in-classes
+  - -modernize-avoid-c-arrays
+  - -modernize-use-trailing-return-type
+  - -readability-braces-around-statements
+  - -readability-function-cognitive-complexity
+  - -readability-identifier-length
+  - -readability-implicit-bool-conversion
+  - -readability-inconsistent-ifelse-braces
+  - -readability-magic-numbers
+  - -readability-named-parameter
+  # The lab is a program of one main thread that reads the environment and the clock.
+  - -concurrency-mt-unsafe
+HeaderFilterRegex: 'TinySteamClient[\\/]+(native|lab|include)[\\/]'
+ExcludeHeaderFilterRegex: 'steamworks\.h$'
+...
