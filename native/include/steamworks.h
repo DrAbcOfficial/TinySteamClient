@@ -348,6 +348,12 @@ class ISteamParentalSettings;
 class ISteamInput;
 class ISteamParties;
 class ISteamRemotePlay;
+class ISteamContentServer;
+class ISteamMasterServerUpdater;
+class ISteamGameSearch;
+class ISteamUnifiedMessages;
+class ISteamAppList;
+class ISteamMusicRemote;
 struct SteamNetworkingIdentity;
 
 // User independent utility functions.
@@ -507,6 +513,9 @@ public:
 };
 
 #define STEAMGAMESERVER011_INTERFACE_VERSION "SteamGameServer011"
+
+// SteamGameServer012 is served by the same vtable: the two differ in the logon of a token alone.
+#define STEAMGAMESERVER012_INTERFACE_VERSION "SteamGameServer012"
 
 // SteamGameServer013: the vtable of 011 with GetPublicIP widened to an IPv4 or IPv6 address.
 class ISteamGameServer013
@@ -716,6 +725,280 @@ public:
 #define STEAMGAMESERVER016_INTERFACE_VERSION "SteamGameServer016"
 
 // ---------------------------------------------------------------------------------------
+// SteamGameServer002 to 010: the interfaces of Steamworks SDK 0.99u to 1.16
+// ---------------------------------------------------------------------------------------
+//
+// Before SteamGameServer011 a server had neither the heartbeat controls nor the socket sharing of
+// 011: it told Steam what it was with BSetServerType and UpdateServerStatus, and was listed by the
+// heartbeats ISteamMasterServerUpdater001 sent while it was active. Each version here has the
+// vtable the real client serves it by, with 21, 17, 14, 15, 15, 16, 17, 19 and 23 slots, and the
+// order of the public header of its time. Where a header is shorter than the vtable, it is a leading
+// part of it: SDK 1.01, 1.01x and 1.02 declare 14 methods for 005, whose vtable has GetGameplayStats
+// as a 15th, and SDK 1.08 to 1.11 declare 19 for 010, whose vtable carries GetAuthSessionTicket,
+// BeginAuthSession, EndAuthSession and CancelAuthTicket behind them. No public SDK carries 006,
+// which has 005's vtable, or 007.
+//
+// The names are the ones the SDK of each version used: GSSetUserData became BUpdateUserData,
+// GSUpdateSpectatorPort SetSpectatorPort, GSSetGameType SetGameType and then SetGameTags.
+// ---------------------------------------------------------------------------------------
+
+// Steamworks SDK 0.99u to 0.99x. The Steam2 authentication of this version is a dead letter:
+// what the real client answers is kept to, where it answers anything at all.
+// 21 slots.
+class ISteamGameServer002
+{
+public:
+    virtual void LogOn() = 0;
+    virtual void LogOff() = 0;
+    virtual bool BLoggedOn() = 0;
+    virtual void GSSetSpawnCount(uint32 ucSpawn) = 0;
+    virtual bool GSGetSteam2GetEncryptionKeyToSendToNewClient(void* pvEncryptionKey, uint32* pcbEncryptionKey, uint32 cbMaxEncryptionKey) = 0;
+    virtual bool GSSendSteam2UserConnect(uint32 unUserID, const void* pvRawKey, uint32 unKeyLen, uint32 unIPPublic, uint16 usPort, const void* pvCookie, uint32 cubCookie) = 0;
+    virtual bool GSSendSteam3UserConnect(CSteamID steamID, uint32 unIPPublic, const void* pvCookie, uint32 cubCookie) = 0;
+    virtual bool GSRemoveUserConnect(uint32 unUserID) = 0;
+    virtual bool GSSendUserDisconnect(CSteamID steamID, uint32 unUserID) = 0;
+    virtual bool GSSendUserStatusResponse(CSteamID steamID, int nSecondsConnected, int nSecondsSinceLast) = 0;
+    virtual bool Obsolete_GSSetStatus(int32 nAppIdServed, uint32 unServerFlags, int cPlayers, int cPlayersMax, int cBotPlayers, int unGamePort, const char* pchServerName, const char* pchGameDir, const char* pchMapName, const char* pchVersion) = 0;
+    virtual bool GSUpdateStatus(int cPlayers, int cPlayersMax, int cBotPlayers, const char* pchServerName, const char* pchMapName) = 0;
+    virtual bool BSecure() = 0;
+    virtual CSteamID GetSteamID() = 0;
+    virtual bool GSSetServerType(int32 nAppIdServed, uint32 unServerFlags, uint32 unGameIP, uint32 unGamePort, const char* pchGameDir, const char* pchVersion) = 0;
+    virtual bool GSSetServerType2(int32 nAppIdServed, uint32 unServerFlags, uint32 unGameIP, uint16 unGamePort, uint16 unSpectatorPort, uint16 usQueryPort, const char* pchGameDir, const char* pchVersion, bool bLANMode) = 0;
+    virtual bool GSUpdateStatus2(int cPlayers, int cPlayersMax, int cBotPlayers, const char* pchServerName, const char* pSpectatorServerName, const char* pchMapName) = 0;
+    virtual bool GSCreateUnauthenticatedUser(CSteamID* pSteamID) = 0;
+    virtual bool GSSetUserData(CSteamID steamID, const char* pPlayerName, uint32 nFrags) = 0;
+    virtual void GSUpdateSpectatorPort(uint16 unSpectatorPort) = 0;
+    virtual void GSSetGameType(const char* pchType) = 0;
+};
+
+#define STEAMGAMESERVER002_INTERFACE_VERSION "SteamGameServer002"
+
+// Steamworks SDK 0.99y.
+// 17 slots.
+class ISteamGameServer003
+{
+public:
+    virtual void LogOn() = 0;
+    virtual void LogOff() = 0;
+    virtual bool BLoggedOn() = 0;
+    virtual bool BSecure() = 0;
+    virtual CSteamID GetSteamID() = 0;
+    virtual bool GSGetSteam2GetEncryptionKeyToSendToNewClient(void* pvEncryptionKey, uint32* pcbEncryptionKey, uint32 cbMaxEncryptionKey) = 0;
+    virtual bool GSSendUserConnect(uint32 unUserID, uint32 unIPPublic, uint16 usPort, const void* pvCookie, uint32 cubCookie) = 0;
+    virtual bool GSRemoveUserConnect(uint32 unUserID) = 0;
+    virtual bool GSSendUserDisconnect(CSteamID steamID, uint32 unUserID) = 0;
+    virtual void GSSetSpawnCount(uint32 ucSpawn) = 0;
+    virtual bool GSSetServerType(int32 nAppIdServed, uint32 unServerFlags, uint32 unGameIP, uint16 unGamePort, uint16 unSpectatorPort, uint16 usQueryPort, const char* pchGameDir, const char* pchVersion, bool bLANMode) = 0;
+    virtual bool GSUpdateStatus(int cPlayers, int cPlayersMax, int cBotPlayers, const char* pchServerName, const char* pSpectatorServerName, const char* pchMapName) = 0;
+    virtual bool GSCreateUnauthenticatedUser(CSteamID* pSteamID) = 0;
+    virtual bool GSSetUserData(CSteamID steamID, const char* pPlayerName, uint32 nFrags) = 0;
+    virtual void GSUpdateSpectatorPort(uint16 unSpectatorPort) = 0;
+    virtual void GSSetGameType(const char* pchType) = 0;
+    virtual bool GSGetUserAchievementStatus(CSteamID steamID, const char* pchAchievementName) = 0;
+};
+
+#define STEAMGAMESERVER003_INTERFACE_VERSION "SteamGameServer003"
+
+// Steamworks SDK 1.00. SendUserConnectAndAuthenticate still took the SteamID first and
+// returned nothing, and BSetServerType named the app id.
+// 14 slots.
+class ISteamGameServer004
+{
+public:
+    virtual void LogOn() = 0;
+    virtual void LogOff() = 0;
+    virtual bool BLoggedOn() = 0;
+    virtual bool BSecure() = 0;
+    virtual CSteamID GetSteamID() = 0;
+    virtual void SendUserConnectAndAuthenticate(CSteamID steamIDUser, uint32 unIPClient, void* pvAuthBlob, uint32 cubAuthBlobSize) = 0;
+    virtual CSteamID CreateUnauthenticatedUserConnection() = 0;
+    virtual void SendUserDisconnect(CSteamID steamIDUser) = 0;
+    virtual bool BUpdateUserData(CSteamID steamIDUser, const char* pchPlayerName, uint32 uScore) = 0;
+    virtual bool BSetServerType(int32 nGameAppId, uint32 unServerFlags, uint32 unGameIP, uint16 unGamePort, uint16 unSpectatorPort, uint16 usQueryPort, const char* pchGameDir, const char* pchVersion, bool bLANMode) = 0;
+    virtual void UpdateServerStatus(int cPlayers, int cPlayersMax, int cBotPlayers, const char* pchServerName, const char* pSpectatorServerName, const char* pchMapName) = 0;
+    virtual void UpdateSpectatorPort(uint16 unSpectatorPort) = 0;
+    virtual void SetGameType(const char* pchGameType) = 0;
+    virtual bool BGetUserAchievementStatus(CSteamID steamID, const char* pchAchievementName) = 0;
+};
+
+#define STEAMGAMESERVER004_INTERFACE_VERSION "SteamGameServer004"
+
+// Steamworks SDK 1.01, 1.01x and 1.02; SteamGameServer006 has the same vtable.
+// 15 slots.
+class ISteamGameServer005
+{
+public:
+    virtual void LogOn() = 0;
+    virtual void LogOff() = 0;
+    virtual bool BLoggedOn() = 0;
+    virtual bool BSecure() = 0;
+    virtual CSteamID GetSteamID() = 0;
+    virtual bool SendUserConnectAndAuthenticate(uint32 unIPClient, const void* pvAuthBlob, uint32 cubAuthBlobSize, CSteamID* pSteamIDUser) = 0;
+    virtual CSteamID CreateUnauthenticatedUserConnection() = 0;
+    virtual void SendUserDisconnect(CSteamID steamIDUser) = 0;
+    virtual bool BUpdateUserData(CSteamID steamIDUser, const char* pchPlayerName, uint32 uScore) = 0;
+    virtual bool BSetServerType(uint32 unServerFlags, uint32 unGameIP, uint16 unGamePort, uint16 unSpectatorPort, uint16 usQueryPort, const char* pchGameDir, const char* pchVersion, bool bLANMode) = 0;
+    virtual void UpdateServerStatus(int cPlayers, int cPlayersMax, int cBotPlayers, const char* pchServerName, const char* pSpectatorServerName, const char* pchMapName) = 0;
+    virtual void UpdateSpectatorPort(uint16 unSpectatorPort) = 0;
+    virtual void SetGameType(const char* pchGameType) = 0;
+    virtual bool BGetUserAchievementStatus(CSteamID steamID, const char* pchAchievementName) = 0;
+    virtual void GetGameplayStats() = 0;
+};
+
+#define STEAMGAMESERVER005_INTERFACE_VERSION "SteamGameServer005"
+
+// No public SDK carries it; it has the vtable of 005, slot for slot.
+using ISteamGameServer006 = ISteamGameServer005;
+
+#define STEAMGAMESERVER006_INTERFACE_VERSION "SteamGameServer006"
+
+// No public SDK names it; SteamGameServer006 with RequestUserGroupStatus.
+// 16 slots.
+class ISteamGameServer007
+{
+public:
+    virtual void LogOn() = 0;
+    virtual void LogOff() = 0;
+    virtual bool BLoggedOn() = 0;
+    virtual bool BSecure() = 0;
+    virtual CSteamID GetSteamID() = 0;
+    virtual bool SendUserConnectAndAuthenticate(uint32 unIPClient, const void* pvAuthBlob, uint32 cubAuthBlobSize, CSteamID* pSteamIDUser) = 0;
+    virtual CSteamID CreateUnauthenticatedUserConnection() = 0;
+    virtual void SendUserDisconnect(CSteamID steamIDUser) = 0;
+    virtual bool BUpdateUserData(CSteamID steamIDUser, const char* pchPlayerName, uint32 uScore) = 0;
+    virtual bool BSetServerType(uint32 unServerFlags, uint32 unGameIP, uint16 unGamePort, uint16 unSpectatorPort, uint16 usQueryPort, const char* pchGameDir, const char* pchVersion, bool bLANMode) = 0;
+    virtual void UpdateServerStatus(int cPlayers, int cPlayersMax, int cBotPlayers, const char* pchServerName, const char* pSpectatorServerName, const char* pchMapName) = 0;
+    virtual void UpdateSpectatorPort(uint16 unSpectatorPort) = 0;
+    virtual void SetGameType(const char* pchGameType) = 0;
+    virtual bool BGetUserAchievementStatus(CSteamID steamID, const char* pchAchievementName) = 0;
+    virtual void GetGameplayStats() = 0;
+    virtual bool RequestUserGroupStatus(CSteamID steamIDUser, CSteamID steamIDGroup) = 0;
+};
+
+#define STEAMGAMESERVER007_INTERFACE_VERSION "SteamGameServer007"
+
+// Steamworks SDK 1.02x, 1.03 and 1.04.
+// 17 slots.
+class ISteamGameServer008
+{
+public:
+    virtual void LogOn() = 0;
+    virtual void LogOff() = 0;
+    virtual bool BLoggedOn() = 0;
+    virtual bool BSecure() = 0;
+    virtual CSteamID GetSteamID() = 0;
+    virtual bool SendUserConnectAndAuthenticate(uint32 unIPClient, const void* pvAuthBlob, uint32 cubAuthBlobSize, CSteamID* pSteamIDUser) = 0;
+    virtual CSteamID CreateUnauthenticatedUserConnection() = 0;
+    virtual void SendUserDisconnect(CSteamID steamIDUser) = 0;
+    virtual bool BUpdateUserData(CSteamID steamIDUser, const char* pchPlayerName, uint32 uScore) = 0;
+    virtual bool BSetServerType(uint32 unServerFlags, uint32 unGameIP, uint16 unGamePort, uint16 unSpectatorPort, uint16 usQueryPort, const char* pchGameDir, const char* pchVersion, bool bLANMode) = 0;
+    virtual void UpdateServerStatus(int cPlayers, int cPlayersMax, int cBotPlayers, const char* pchServerName, const char* pSpectatorServerName, const char* pchMapName) = 0;
+    virtual void UpdateSpectatorPort(uint16 unSpectatorPort) = 0;
+    virtual void SetGameType(const char* pchGameType) = 0;
+    virtual bool BGetUserAchievementStatus(CSteamID steamID, const char* pchAchievementName) = 0;
+    virtual void GetGameplayStats() = 0;
+    virtual bool RequestUserGroupStatus(CSteamID steamIDUser, CSteamID steamIDGroup) = 0;
+    virtual uint32 GetPublicIP() = 0;
+};
+
+#define STEAMGAMESERVER008_INTERFACE_VERSION "SteamGameServer008"
+
+// Steamworks SDK 1.05 to 1.07.
+// 19 slots.
+class ISteamGameServer009
+{
+public:
+    virtual void LogOn() = 0;
+    virtual void LogOff() = 0;
+    virtual bool BLoggedOn() = 0;
+    virtual bool BSecure() = 0;
+    virtual CSteamID GetSteamID() = 0;
+    virtual bool SendUserConnectAndAuthenticate(uint32 unIPClient, const void* pvAuthBlob, uint32 cubAuthBlobSize, CSteamID* pSteamIDUser) = 0;
+    virtual CSteamID CreateUnauthenticatedUserConnection() = 0;
+    virtual void SendUserDisconnect(CSteamID steamIDUser) = 0;
+    virtual bool BUpdateUserData(CSteamID steamIDUser, const char* pchPlayerName, uint32 uScore) = 0;
+    virtual bool BSetServerType(uint32 unServerFlags, uint32 unGameIP, uint16 unGamePort, uint16 unSpectatorPort, uint16 usQueryPort, const char* pchGameDir, const char* pchVersion, bool bLANMode) = 0;
+    virtual void UpdateServerStatus(int cPlayers, int cPlayersMax, int cBotPlayers, const char* pchServerName, const char* pSpectatorServerName, const char* pchMapName) = 0;
+    virtual void UpdateSpectatorPort(uint16 unSpectatorPort) = 0;
+    virtual void SetGameType(const char* pchGameType) = 0;
+    virtual bool BGetUserAchievementStatus(CSteamID steamID, const char* pchAchievementName) = 0;
+    virtual void GetGameplayStats() = 0;
+    virtual bool RequestUserGroupStatus(CSteamID steamIDUser, CSteamID steamIDGroup) = 0;
+    virtual uint32 GetPublicIP() = 0;
+    virtual void SetGameData(const char* pchGameData) = 0;
+    virtual EUserHasLicenseForAppResult UserHasLicenseForApp(CSteamID steamID, AppId_t appID) = 0;
+};
+
+#define STEAMGAMESERVER009_INTERFACE_VERSION "SteamGameServer009"
+
+// Steamworks SDK 1.11x to 1.16; the earlier headers of that version stop at 19 methods.
+// 23 slots.
+class ISteamGameServer010
+{
+public:
+    virtual void LogOn() = 0;
+    virtual void LogOff() = 0;
+    virtual bool BLoggedOn() = 0;
+    virtual bool BSecure() = 0;
+    virtual CSteamID GetSteamID() = 0;
+    virtual bool SendUserConnectAndAuthenticate(uint32 unIPClient, const void* pvAuthBlob, uint32 cubAuthBlobSize, CSteamID* pSteamIDUser) = 0;
+    virtual CSteamID CreateUnauthenticatedUserConnection() = 0;
+    virtual void SendUserDisconnect(CSteamID steamIDUser) = 0;
+    virtual bool BUpdateUserData(CSteamID steamIDUser, const char* pchPlayerName, uint32 uScore) = 0;
+    virtual bool BSetServerType(uint32 unServerFlags, uint32 unGameIP, uint16 unGamePort, uint16 unSpectatorPort, uint16 usQueryPort, const char* pchGameDir, const char* pchVersion, bool bLANMode) = 0;
+    virtual void UpdateServerStatus(int cPlayers, int cPlayersMax, int cBotPlayers, const char* pchServerName, const char* pSpectatorServerName, const char* pchMapName) = 0;
+    virtual void UpdateSpectatorPort(uint16 unSpectatorPort) = 0;
+    virtual void SetGameTags(const char* pchGameTags) = 0;
+    virtual void GetGameplayStats() = 0;
+    virtual SteamAPICall_t GetServerReputation() = 0;
+    virtual bool RequestUserGroupStatus(CSteamID steamIDUser, CSteamID steamIDGroup) = 0;
+    virtual uint32 GetPublicIP() = 0;
+    virtual void SetGameData(const char* pchGameData) = 0;
+    virtual EUserHasLicenseForAppResult UserHasLicenseForApp(CSteamID steamID, AppId_t appID) = 0;
+    virtual HAuthTicket GetAuthSessionTicket(void* pTicket, int cbMaxTicket, uint32* pcbTicket) = 0;
+    virtual EBeginAuthSessionResult BeginAuthSession(const void* pAuthTicket, int cbAuthTicket, CSteamID steamID) = 0;
+    virtual void EndAuthSession(CSteamID steamID) = 0;
+    virtual void CancelAuthTicket(HAuthTicket hAuthTicket) = 0;
+};
+
+#define STEAMGAMESERVER010_INTERFACE_VERSION "SteamGameServer010"
+
+// ---------------------------------------------------------------------------------------
+// SteamMasterServerUpdater001: the heartbeats of the game servers before 011
+// ---------------------------------------------------------------------------------------
+//
+// 14 slots, as the public header declares them (the last Steamworks SDK to carry it was 1.3x).
+// Every method does what the game server of a later version reaches by another name: SetActive is
+// SetAdvertiseServerActive(true) and NotifyShutdown SetAdvertiseServerActive(false);
+// SetHeartbeatInterval and ForceHeartbeat are the heartbeat controls; HandleIncomingPacket and
+// GetNextOutgoingPacket the socket sharing; ClearAllKeyValues, SetKeyValue and WasRestartRequested
+// those; and SetBasicServerData sets the dedicated and passworded flags, the region, the product,
+// the game description, the maximum player count and the mod directory. The four about master
+// server addresses answer false and 0.
+// ---------------------------------------------------------------------------------------
+
+class ISteamMasterServerUpdater
+{
+public:
+    virtual void SetActive(bool bActive) = 0;
+    virtual void SetHeartbeatInterval(int iHeartbeatInterval) = 0;
+    virtual bool HandleIncomingPacket(const void* pData, int cbData, uint32 srcIP, uint16 srcPort) = 0;
+    virtual int GetNextOutgoingPacket(void* pOut, int cbMaxOut, uint32* pNetAdr, uint16* pPort) = 0;
+    virtual void SetBasicServerData(unsigned short nProtocolVersion, bool bDedicatedServer, const char* pRegionName, const char* pProductName, const char* pGameDescription, unsigned short nMaxReportedClients, bool bPasswordProtected, const char* pGameDir) = 0;
+    virtual void ClearAllKeyValues() = 0;
+    virtual void SetKeyValue(const char* pKey, const char* pValue) = 0;
+    virtual void NotifyShutdown() = 0;
+    virtual bool WasRestartRequested() = 0;
+    virtual void ForceHeartbeat() = 0;
+    virtual bool AddMasterServer(const char* pServerAddress) = 0;
+    virtual bool RemoveMasterServer(const char* pServerAddress) = 0;
+    virtual int GetNumMasterServers() = 0;
+    virtual int GetMasterServerAddress(int iServer, char* pOut, int outBufferSize) = 0;
+};
+
+#define STEAMMASTERSERVERUPDATER_INTERFACE_VERSION "SteamMasterServerUpdater001"
+
+// ---------------------------------------------------------------------------------------
 // Steamworks SDK 1.34: what Valve's steam_api.dll of the time asks for beside SteamGameServer011
 // and SteamUtils005 before it lets a game server start - SteamGameServer_Init of that DLL returns
 // false unless SteamClient012 hands out all four - and what the engine of Half-Life calls on them.
@@ -856,13 +1139,695 @@ public:
 
 #define STEAMGAMESERVERSTATS001_INTERFACE_VERSION "SteamGameServerStats001"
 
-// The interface the shim opens first; it hands out the other two.
+// ---------------------------------------------------------------------------------------
+// SteamClient006 to 022: the earlier layouts of the interface the shim opens first
+// ---------------------------------------------------------------------------------------
 //
-// One object serves SteamClient012 to 023. The vtables the real client serves differ from 023's only
-// behind the accessors that hand out interfaces this module does not have, where every version's
-// accessor lands on one of those, or on the client's own housekeeping: in 012 to 017 and 022 the
-// first 24 slots are 023's, and in 018 to 021 RunFrame and the four methods after it sit one slot
-// on, past a GetISteamGameSearch that is not here.
+// One class per layout, each with the vtable the real client serves that number by. Where a public
+// header is shorter than the vtable, it is a leading part of it: 21 of 007's 22 slots in SDK 1.00
+// to 1.02, 23 of 010's 24 in 1.11x to 1.114, 24 and 25 of 012's 27 in 1.116x to 1.125, and 36 of
+// 017's 37 in every SDK that names it. No public SDK names 022. What sets the layouts apart:
+//   006 has CreateGlobalUser, GetIVAC, GetUniverseName and the billing interface, and no generic
+//      accessor; CreateLocalUser names no account type.
+//   007 drops those five and adds the generic accessor; 008 drops the content server and
+//      CreateLocalUser takes the account type.
+//   009 inserts the game server stats at 15, so RunFrame moves to 19; 010 adds
+//      BShutdownIfAllPipesClosed and the HTTP interface.
+//   011 has the master server updater at 11, where 012 has the matchmaking servers, and
+//      screenshots at 19.
+//   012 to 017 and 022 have the unified messages interface behind HTTP; 013 has inventory and
+//      video, 014 drops both for the app list and music, 015 adds the music remote, 016 the HTML
+//      surface and the two hooks, 017 inventory, video and parental settings.
+//   018 to 021 have the game search interface at 19, so RunFrame moves to 20; 021 has neither the
+//      unified messages nor the app list.
+//   022 is 023 with the music remote at 27; 023 is the class below.
+// In 006 to 022 SetLocalIPBinding takes the address as a number, in 023 as SteamIPAddress_t.
+// ---------------------------------------------------------------------------------------
+
+// 21 slots.
+class ISteamClient006
+{
+public:
+    virtual HSteamPipe CreateSteamPipe() = 0;
+    virtual bool BReleaseSteamPipe(HSteamPipe hSteamPipe) = 0;
+    virtual HSteamUser CreateGlobalUser(HSteamPipe* phSteamPipe) = 0;
+    virtual HSteamUser ConnectToGlobalUser(HSteamPipe hSteamPipe) = 0;
+    virtual HSteamUser CreateLocalUser(HSteamPipe* phSteamPipe) = 0;
+    virtual void ReleaseUser(HSteamPipe hSteamPipe, HSteamUser hUser) = 0;
+    virtual ISteamUser* GetISteamUser(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual void* GetIVAC(HSteamUser hSteamUser) = 0;
+    virtual ISteamGameServer* GetISteamGameServer(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual void SetLocalIPBinding(uint32 unIP, uint16 usPort) = 0;
+    virtual const char* GetUniverseName(EUniverse eUniverse) = 0;
+    virtual ISteamFriends* GetISteamFriends(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamUtils* GetISteamUtils(HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual void* GetISteamBilling(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamMatchmaking* GetISteamMatchmaking(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamApps* GetISteamApps(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamContentServer* GetISteamContentServer(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamMasterServerUpdater* GetISteamMasterServerUpdater(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamMatchmakingServers* GetISteamMatchmakingServers(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual void RunFrame() = 0;
+    virtual uint32 GetIPCCallCount() = 0;
+};
+
+#define STEAMCLIENT006_INTERFACE_VERSION "SteamClient006"
+
+// 22 slots.
+class ISteamClient007
+{
+public:
+    virtual HSteamPipe CreateSteamPipe() = 0;
+    virtual bool BReleaseSteamPipe(HSteamPipe hSteamPipe) = 0;
+    virtual HSteamUser ConnectToGlobalUser(HSteamPipe hSteamPipe) = 0;
+    virtual HSteamUser CreateLocalUser(HSteamPipe* phSteamPipe) = 0;
+    virtual void ReleaseUser(HSteamPipe hSteamPipe, HSteamUser hUser) = 0;
+    virtual ISteamUser* GetISteamUser(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamGameServer* GetISteamGameServer(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual void SetLocalIPBinding(uint32 unIP, uint16 usPort) = 0;
+    virtual ISteamFriends* GetISteamFriends(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamUtils* GetISteamUtils(HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamMatchmaking* GetISteamMatchmaking(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamContentServer* GetISteamContentServer(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamMasterServerUpdater* GetISteamMasterServerUpdater(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamMatchmakingServers* GetISteamMatchmakingServers(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual void* GetISteamGenericInterface(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual void RunFrame() = 0;
+    virtual uint32 GetIPCCallCount() = 0;
+    virtual ISteamUserStats* GetISteamUserStats(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamApps* GetISteamApps(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamNetworking* GetISteamNetworking(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual void SetWarningMessageHook(SteamAPIWarningMessageHook_t pFunction) = 0;
+    virtual ISteamRemoteStorage* GetISteamRemoteStorage(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+};
+
+#define STEAMCLIENT007_INTERFACE_VERSION "SteamClient007"
+
+// 21 slots.
+class ISteamClient008
+{
+public:
+    virtual HSteamPipe CreateSteamPipe() = 0;
+    virtual bool BReleaseSteamPipe(HSteamPipe hSteamPipe) = 0;
+    virtual HSteamUser ConnectToGlobalUser(HSteamPipe hSteamPipe) = 0;
+    virtual HSteamUser CreateLocalUser(HSteamPipe* phSteamPipe, EAccountType eAccountType) = 0;
+    virtual void ReleaseUser(HSteamPipe hSteamPipe, HSteamUser hUser) = 0;
+    virtual ISteamUser* GetISteamUser(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamGameServer* GetISteamGameServer(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual void SetLocalIPBinding(uint32 unIP, uint16 usPort) = 0;
+    virtual ISteamFriends* GetISteamFriends(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamUtils* GetISteamUtils(HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamMatchmaking* GetISteamMatchmaking(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamMasterServerUpdater* GetISteamMasterServerUpdater(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamMatchmakingServers* GetISteamMatchmakingServers(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual void* GetISteamGenericInterface(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamUserStats* GetISteamUserStats(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamApps* GetISteamApps(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamNetworking* GetISteamNetworking(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamRemoteStorage* GetISteamRemoteStorage(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual void RunFrame() = 0;
+    virtual uint32 GetIPCCallCount() = 0;
+    virtual void SetWarningMessageHook(SteamAPIWarningMessageHook_t pFunction) = 0;
+};
+
+#define STEAMCLIENT008_INTERFACE_VERSION "SteamClient008"
+
+// 22 slots.
+class ISteamClient009
+{
+public:
+    virtual HSteamPipe CreateSteamPipe() = 0;
+    virtual bool BReleaseSteamPipe(HSteamPipe hSteamPipe) = 0;
+    virtual HSteamUser ConnectToGlobalUser(HSteamPipe hSteamPipe) = 0;
+    virtual HSteamUser CreateLocalUser(HSteamPipe* phSteamPipe, EAccountType eAccountType) = 0;
+    virtual void ReleaseUser(HSteamPipe hSteamPipe, HSteamUser hUser) = 0;
+    virtual ISteamUser* GetISteamUser(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamGameServer* GetISteamGameServer(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual void SetLocalIPBinding(uint32 unIP, uint16 usPort) = 0;
+    virtual ISteamFriends* GetISteamFriends(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamUtils* GetISteamUtils(HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamMatchmaking* GetISteamMatchmaking(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamMasterServerUpdater* GetISteamMasterServerUpdater(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamMatchmakingServers* GetISteamMatchmakingServers(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual void* GetISteamGenericInterface(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamUserStats* GetISteamUserStats(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamGameServerStats* GetISteamGameServerStats(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamApps* GetISteamApps(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamNetworking* GetISteamNetworking(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamRemoteStorage* GetISteamRemoteStorage(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual void RunFrame() = 0;
+    virtual uint32 GetIPCCallCount() = 0;
+    virtual void SetWarningMessageHook(SteamAPIWarningMessageHook_t pFunction) = 0;
+};
+
+#define STEAMCLIENT009_INTERFACE_VERSION "SteamClient009"
+
+// 24 slots.
+class ISteamClient010
+{
+public:
+    virtual HSteamPipe CreateSteamPipe() = 0;
+    virtual bool BReleaseSteamPipe(HSteamPipe hSteamPipe) = 0;
+    virtual HSteamUser ConnectToGlobalUser(HSteamPipe hSteamPipe) = 0;
+    virtual HSteamUser CreateLocalUser(HSteamPipe* phSteamPipe, EAccountType eAccountType) = 0;
+    virtual void ReleaseUser(HSteamPipe hSteamPipe, HSteamUser hUser) = 0;
+    virtual ISteamUser* GetISteamUser(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamGameServer* GetISteamGameServer(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual void SetLocalIPBinding(uint32 unIP, uint16 usPort) = 0;
+    virtual ISteamFriends* GetISteamFriends(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamUtils* GetISteamUtils(HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamMatchmaking* GetISteamMatchmaking(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamMasterServerUpdater* GetISteamMasterServerUpdater(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamMatchmakingServers* GetISteamMatchmakingServers(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual void* GetISteamGenericInterface(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamUserStats* GetISteamUserStats(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamGameServerStats* GetISteamGameServerStats(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamApps* GetISteamApps(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamNetworking* GetISteamNetworking(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamRemoteStorage* GetISteamRemoteStorage(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual void RunFrame() = 0;
+    virtual uint32 GetIPCCallCount() = 0;
+    virtual void SetWarningMessageHook(SteamAPIWarningMessageHook_t pFunction) = 0;
+    virtual bool BShutdownIfAllPipesClosed() = 0;
+    virtual ISteamHTTP* GetISteamHTTP(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+};
+
+#define STEAMCLIENT010_INTERFACE_VERSION "SteamClient010"
+
+// 25 slots.
+class ISteamClient011
+{
+public:
+    virtual HSteamPipe CreateSteamPipe() = 0;
+    virtual bool BReleaseSteamPipe(HSteamPipe hSteamPipe) = 0;
+    virtual HSteamUser ConnectToGlobalUser(HSteamPipe hSteamPipe) = 0;
+    virtual HSteamUser CreateLocalUser(HSteamPipe* phSteamPipe, EAccountType eAccountType) = 0;
+    virtual void ReleaseUser(HSteamPipe hSteamPipe, HSteamUser hUser) = 0;
+    virtual ISteamUser* GetISteamUser(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamGameServer* GetISteamGameServer(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual void SetLocalIPBinding(uint32 unIP, uint16 usPort) = 0;
+    virtual ISteamFriends* GetISteamFriends(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamUtils* GetISteamUtils(HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamMatchmaking* GetISteamMatchmaking(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamMasterServerUpdater* GetISteamMasterServerUpdater(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamMatchmakingServers* GetISteamMatchmakingServers(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual void* GetISteamGenericInterface(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamUserStats* GetISteamUserStats(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamGameServerStats* GetISteamGameServerStats(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamApps* GetISteamApps(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamNetworking* GetISteamNetworking(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamRemoteStorage* GetISteamRemoteStorage(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamScreenshots* GetISteamScreenshots(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual void RunFrame() = 0;
+    virtual uint32 GetIPCCallCount() = 0;
+    virtual void SetWarningMessageHook(SteamAPIWarningMessageHook_t pFunction) = 0;
+    virtual bool BShutdownIfAllPipesClosed() = 0;
+    virtual ISteamHTTP* GetISteamHTTP(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+};
+
+#define STEAMCLIENT011_INTERFACE_VERSION "SteamClient011"
+
+// 27 slots.
+class ISteamClient012
+{
+public:
+    virtual HSteamPipe CreateSteamPipe() = 0;
+    virtual bool BReleaseSteamPipe(HSteamPipe hSteamPipe) = 0;
+    virtual HSteamUser ConnectToGlobalUser(HSteamPipe hSteamPipe) = 0;
+    virtual HSteamUser CreateLocalUser(HSteamPipe* phSteamPipe, EAccountType eAccountType) = 0;
+    virtual void ReleaseUser(HSteamPipe hSteamPipe, HSteamUser hUser) = 0;
+    virtual ISteamUser* GetISteamUser(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamGameServer* GetISteamGameServer(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual void SetLocalIPBinding(uint32 unIP, uint16 usPort) = 0;
+    virtual ISteamFriends* GetISteamFriends(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamUtils* GetISteamUtils(HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamMatchmaking* GetISteamMatchmaking(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamMatchmakingServers* GetISteamMatchmakingServers(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual void* GetISteamGenericInterface(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamUserStats* GetISteamUserStats(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamGameServerStats* GetISteamGameServerStats(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamApps* GetISteamApps(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamNetworking* GetISteamNetworking(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamRemoteStorage* GetISteamRemoteStorage(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamScreenshots* GetISteamScreenshots(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual void RunFrame() = 0;
+    virtual uint32 GetIPCCallCount() = 0;
+    virtual void SetWarningMessageHook(SteamAPIWarningMessageHook_t pFunction) = 0;
+    virtual bool BShutdownIfAllPipesClosed() = 0;
+    virtual ISteamHTTP* GetISteamHTTP(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamUnifiedMessages* GetISteamUnifiedMessages(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamController* GetISteamController(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamUGC* GetISteamUGC(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+};
+
+#define STEAMCLIENT012_INTERFACE_VERSION "SteamClient012"
+
+// 30 slots.
+class ISteamClient013
+{
+public:
+    virtual HSteamPipe CreateSteamPipe() = 0;
+    virtual bool BReleaseSteamPipe(HSteamPipe hSteamPipe) = 0;
+    virtual HSteamUser ConnectToGlobalUser(HSteamPipe hSteamPipe) = 0;
+    virtual HSteamUser CreateLocalUser(HSteamPipe* phSteamPipe, EAccountType eAccountType) = 0;
+    virtual void ReleaseUser(HSteamPipe hSteamPipe, HSteamUser hUser) = 0;
+    virtual ISteamUser* GetISteamUser(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamGameServer* GetISteamGameServer(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual void SetLocalIPBinding(uint32 unIP, uint16 usPort) = 0;
+    virtual ISteamFriends* GetISteamFriends(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamUtils* GetISteamUtils(HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamMatchmaking* GetISteamMatchmaking(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamMatchmakingServers* GetISteamMatchmakingServers(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual void* GetISteamGenericInterface(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamUserStats* GetISteamUserStats(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamGameServerStats* GetISteamGameServerStats(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamApps* GetISteamApps(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamNetworking* GetISteamNetworking(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamRemoteStorage* GetISteamRemoteStorage(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamScreenshots* GetISteamScreenshots(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual void RunFrame() = 0;
+    virtual uint32 GetIPCCallCount() = 0;
+    virtual void SetWarningMessageHook(SteamAPIWarningMessageHook_t pFunction) = 0;
+    virtual bool BShutdownIfAllPipesClosed() = 0;
+    virtual ISteamHTTP* GetISteamHTTP(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamUnifiedMessages* GetISteamUnifiedMessages(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamController* GetISteamController(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamUGC* GetISteamUGC(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamInventory* GetISteamInventory(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamVideo* GetISteamVideo(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamAppList* GetISteamAppList(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+};
+
+#define STEAMCLIENT013_INTERFACE_VERSION "SteamClient013"
+
+// 29 slots.
+class ISteamClient014
+{
+public:
+    virtual HSteamPipe CreateSteamPipe() = 0;
+    virtual bool BReleaseSteamPipe(HSteamPipe hSteamPipe) = 0;
+    virtual HSteamUser ConnectToGlobalUser(HSteamPipe hSteamPipe) = 0;
+    virtual HSteamUser CreateLocalUser(HSteamPipe* phSteamPipe, EAccountType eAccountType) = 0;
+    virtual void ReleaseUser(HSteamPipe hSteamPipe, HSteamUser hUser) = 0;
+    virtual ISteamUser* GetISteamUser(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamGameServer* GetISteamGameServer(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual void SetLocalIPBinding(uint32 unIP, uint16 usPort) = 0;
+    virtual ISteamFriends* GetISteamFriends(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamUtils* GetISteamUtils(HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamMatchmaking* GetISteamMatchmaking(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamMatchmakingServers* GetISteamMatchmakingServers(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual void* GetISteamGenericInterface(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamUserStats* GetISteamUserStats(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamGameServerStats* GetISteamGameServerStats(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamApps* GetISteamApps(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamNetworking* GetISteamNetworking(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamRemoteStorage* GetISteamRemoteStorage(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamScreenshots* GetISteamScreenshots(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual void RunFrame() = 0;
+    virtual uint32 GetIPCCallCount() = 0;
+    virtual void SetWarningMessageHook(SteamAPIWarningMessageHook_t pFunction) = 0;
+    virtual bool BShutdownIfAllPipesClosed() = 0;
+    virtual ISteamHTTP* GetISteamHTTP(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamUnifiedMessages* GetISteamUnifiedMessages(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamController* GetISteamController(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamUGC* GetISteamUGC(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamAppList* GetISteamAppList(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamMusic* GetISteamMusic(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+};
+
+#define STEAMCLIENT014_INTERFACE_VERSION "SteamClient014"
+
+// 30 slots.
+class ISteamClient015
+{
+public:
+    virtual HSteamPipe CreateSteamPipe() = 0;
+    virtual bool BReleaseSteamPipe(HSteamPipe hSteamPipe) = 0;
+    virtual HSteamUser ConnectToGlobalUser(HSteamPipe hSteamPipe) = 0;
+    virtual HSteamUser CreateLocalUser(HSteamPipe* phSteamPipe, EAccountType eAccountType) = 0;
+    virtual void ReleaseUser(HSteamPipe hSteamPipe, HSteamUser hUser) = 0;
+    virtual ISteamUser* GetISteamUser(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamGameServer* GetISteamGameServer(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual void SetLocalIPBinding(uint32 unIP, uint16 usPort) = 0;
+    virtual ISteamFriends* GetISteamFriends(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamUtils* GetISteamUtils(HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamMatchmaking* GetISteamMatchmaking(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamMatchmakingServers* GetISteamMatchmakingServers(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual void* GetISteamGenericInterface(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamUserStats* GetISteamUserStats(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamGameServerStats* GetISteamGameServerStats(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamApps* GetISteamApps(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamNetworking* GetISteamNetworking(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamRemoteStorage* GetISteamRemoteStorage(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamScreenshots* GetISteamScreenshots(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual void RunFrame() = 0;
+    virtual uint32 GetIPCCallCount() = 0;
+    virtual void SetWarningMessageHook(SteamAPIWarningMessageHook_t pFunction) = 0;
+    virtual bool BShutdownIfAllPipesClosed() = 0;
+    virtual ISteamHTTP* GetISteamHTTP(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamUnifiedMessages* GetISteamUnifiedMessages(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamController* GetISteamController(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamUGC* GetISteamUGC(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamAppList* GetISteamAppList(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamMusic* GetISteamMusic(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamMusicRemote* GetISteamMusicRemote(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+};
+
+#define STEAMCLIENT015_INTERFACE_VERSION "SteamClient015"
+
+// 34 slots.
+class ISteamClient016
+{
+public:
+    virtual HSteamPipe CreateSteamPipe() = 0;
+    virtual bool BReleaseSteamPipe(HSteamPipe hSteamPipe) = 0;
+    virtual HSteamUser ConnectToGlobalUser(HSteamPipe hSteamPipe) = 0;
+    virtual HSteamUser CreateLocalUser(HSteamPipe* phSteamPipe, EAccountType eAccountType) = 0;
+    virtual void ReleaseUser(HSteamPipe hSteamPipe, HSteamUser hUser) = 0;
+    virtual ISteamUser* GetISteamUser(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamGameServer* GetISteamGameServer(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual void SetLocalIPBinding(uint32 unIP, uint16 usPort) = 0;
+    virtual ISteamFriends* GetISteamFriends(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamUtils* GetISteamUtils(HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamMatchmaking* GetISteamMatchmaking(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamMatchmakingServers* GetISteamMatchmakingServers(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual void* GetISteamGenericInterface(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamUserStats* GetISteamUserStats(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamGameServerStats* GetISteamGameServerStats(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamApps* GetISteamApps(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamNetworking* GetISteamNetworking(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamRemoteStorage* GetISteamRemoteStorage(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamScreenshots* GetISteamScreenshots(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual void RunFrame() = 0;
+    virtual uint32 GetIPCCallCount() = 0;
+    virtual void SetWarningMessageHook(SteamAPIWarningMessageHook_t pFunction) = 0;
+    virtual bool BShutdownIfAllPipesClosed() = 0;
+    virtual ISteamHTTP* GetISteamHTTP(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamUnifiedMessages* GetISteamUnifiedMessages(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamController* GetISteamController(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamUGC* GetISteamUGC(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamAppList* GetISteamAppList(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamMusic* GetISteamMusic(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamMusicRemote* GetISteamMusicRemote(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamHTMLSurface* GetISteamHTMLSurface(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual void DEPRECATED_Set_SteamAPI_CPostAPIResultInProcess(void (*)()) = 0;
+    virtual void DEPRECATED_Remove_SteamAPI_CPostAPIResultInProcess(void (*)()) = 0;
+    virtual void Set_SteamAPI_CCheckCallbackRegisteredInProcess(SteamAPI_CheckCallbackRegistered_t func) = 0;
+};
+
+#define STEAMCLIENT016_INTERFACE_VERSION "SteamClient016"
+
+// 37 slots.
+class ISteamClient017
+{
+public:
+    virtual HSteamPipe CreateSteamPipe() = 0;
+    virtual bool BReleaseSteamPipe(HSteamPipe hSteamPipe) = 0;
+    virtual HSteamUser ConnectToGlobalUser(HSteamPipe hSteamPipe) = 0;
+    virtual HSteamUser CreateLocalUser(HSteamPipe* phSteamPipe, EAccountType eAccountType) = 0;
+    virtual void ReleaseUser(HSteamPipe hSteamPipe, HSteamUser hUser) = 0;
+    virtual ISteamUser* GetISteamUser(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamGameServer* GetISteamGameServer(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual void SetLocalIPBinding(uint32 unIP, uint16 usPort) = 0;
+    virtual ISteamFriends* GetISteamFriends(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamUtils* GetISteamUtils(HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamMatchmaking* GetISteamMatchmaking(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamMatchmakingServers* GetISteamMatchmakingServers(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual void* GetISteamGenericInterface(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamUserStats* GetISteamUserStats(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamGameServerStats* GetISteamGameServerStats(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamApps* GetISteamApps(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamNetworking* GetISteamNetworking(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamRemoteStorage* GetISteamRemoteStorage(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamScreenshots* GetISteamScreenshots(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual void RunFrame() = 0;
+    virtual uint32 GetIPCCallCount() = 0;
+    virtual void SetWarningMessageHook(SteamAPIWarningMessageHook_t pFunction) = 0;
+    virtual bool BShutdownIfAllPipesClosed() = 0;
+    virtual ISteamHTTP* GetISteamHTTP(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamUnifiedMessages* GetISteamUnifiedMessages(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamController* GetISteamController(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamUGC* GetISteamUGC(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamAppList* GetISteamAppList(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamMusic* GetISteamMusic(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamMusicRemote* GetISteamMusicRemote(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamHTMLSurface* GetISteamHTMLSurface(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual void DEPRECATED_Set_SteamAPI_CPostAPIResultInProcess(void (*)()) = 0;
+    virtual void DEPRECATED_Remove_SteamAPI_CPostAPIResultInProcess(void (*)()) = 0;
+    virtual void Set_SteamAPI_CCheckCallbackRegisteredInProcess(SteamAPI_CheckCallbackRegistered_t func) = 0;
+    virtual ISteamInventory* GetISteamInventory(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamVideo* GetISteamVideo(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamParentalSettings* GetISteamParentalSettings(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+};
+
+#define STEAMCLIENT017_INTERFACE_VERSION "SteamClient017"
+
+// 40 slots.
+class ISteamClient018
+{
+public:
+    virtual HSteamPipe CreateSteamPipe() = 0;
+    virtual bool BReleaseSteamPipe(HSteamPipe hSteamPipe) = 0;
+    virtual HSteamUser ConnectToGlobalUser(HSteamPipe hSteamPipe) = 0;
+    virtual HSteamUser CreateLocalUser(HSteamPipe* phSteamPipe, EAccountType eAccountType) = 0;
+    virtual void ReleaseUser(HSteamPipe hSteamPipe, HSteamUser hUser) = 0;
+    virtual ISteamUser* GetISteamUser(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamGameServer* GetISteamGameServer(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual void SetLocalIPBinding(uint32 unIP, uint16 usPort) = 0;
+    virtual ISteamFriends* GetISteamFriends(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamUtils* GetISteamUtils(HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamMatchmaking* GetISteamMatchmaking(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamMatchmakingServers* GetISteamMatchmakingServers(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual void* GetISteamGenericInterface(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamUserStats* GetISteamUserStats(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamGameServerStats* GetISteamGameServerStats(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamApps* GetISteamApps(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamNetworking* GetISteamNetworking(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamRemoteStorage* GetISteamRemoteStorage(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamScreenshots* GetISteamScreenshots(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamGameSearch* GetISteamGameSearch(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual void RunFrame() = 0;
+    virtual uint32 GetIPCCallCount() = 0;
+    virtual void SetWarningMessageHook(SteamAPIWarningMessageHook_t pFunction) = 0;
+    virtual bool BShutdownIfAllPipesClosed() = 0;
+    virtual ISteamHTTP* GetISteamHTTP(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamUnifiedMessages* GetISteamUnifiedMessages(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamController* GetISteamController(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamUGC* GetISteamUGC(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamAppList* GetISteamAppList(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamMusic* GetISteamMusic(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamMusicRemote* GetISteamMusicRemote(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamHTMLSurface* GetISteamHTMLSurface(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual void DEPRECATED_Set_SteamAPI_CPostAPIResultInProcess(void (*)()) = 0;
+    virtual void DEPRECATED_Remove_SteamAPI_CPostAPIResultInProcess(void (*)()) = 0;
+    virtual void Set_SteamAPI_CCheckCallbackRegisteredInProcess(SteamAPI_CheckCallbackRegistered_t func) = 0;
+    virtual ISteamInventory* GetISteamInventory(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamVideo* GetISteamVideo(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamParentalSettings* GetISteamParentalSettings(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamInput* GetISteamInput(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamParties* GetISteamParties(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+};
+
+#define STEAMCLIENT018_INTERFACE_VERSION "SteamClient018"
+
+// 41 slots.
+class ISteamClient019
+{
+public:
+    virtual HSteamPipe CreateSteamPipe() = 0;
+    virtual bool BReleaseSteamPipe(HSteamPipe hSteamPipe) = 0;
+    virtual HSteamUser ConnectToGlobalUser(HSteamPipe hSteamPipe) = 0;
+    virtual HSteamUser CreateLocalUser(HSteamPipe* phSteamPipe, EAccountType eAccountType) = 0;
+    virtual void ReleaseUser(HSteamPipe hSteamPipe, HSteamUser hUser) = 0;
+    virtual ISteamUser* GetISteamUser(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamGameServer* GetISteamGameServer(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual void SetLocalIPBinding(uint32 unIP, uint16 usPort) = 0;
+    virtual ISteamFriends* GetISteamFriends(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamUtils* GetISteamUtils(HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamMatchmaking* GetISteamMatchmaking(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamMatchmakingServers* GetISteamMatchmakingServers(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual void* GetISteamGenericInterface(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamUserStats* GetISteamUserStats(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamGameServerStats* GetISteamGameServerStats(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamApps* GetISteamApps(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamNetworking* GetISteamNetworking(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamRemoteStorage* GetISteamRemoteStorage(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamScreenshots* GetISteamScreenshots(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamGameSearch* GetISteamGameSearch(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual void RunFrame() = 0;
+    virtual uint32 GetIPCCallCount() = 0;
+    virtual void SetWarningMessageHook(SteamAPIWarningMessageHook_t pFunction) = 0;
+    virtual bool BShutdownIfAllPipesClosed() = 0;
+    virtual ISteamHTTP* GetISteamHTTP(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamUnifiedMessages* GetISteamUnifiedMessages(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamController* GetISteamController(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamUGC* GetISteamUGC(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamAppList* GetISteamAppList(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamMusic* GetISteamMusic(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamMusicRemote* GetISteamMusicRemote(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamHTMLSurface* GetISteamHTMLSurface(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual void DEPRECATED_Set_SteamAPI_CPostAPIResultInProcess(void (*)()) = 0;
+    virtual void DEPRECATED_Remove_SteamAPI_CPostAPIResultInProcess(void (*)()) = 0;
+    virtual void Set_SteamAPI_CCheckCallbackRegisteredInProcess(SteamAPI_CheckCallbackRegistered_t func) = 0;
+    virtual ISteamInventory* GetISteamInventory(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamVideo* GetISteamVideo(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamParentalSettings* GetISteamParentalSettings(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamInput* GetISteamInput(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamParties* GetISteamParties(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamRemotePlay* GetISteamRemotePlay(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+};
+
+#define STEAMCLIENT019_INTERFACE_VERSION "SteamClient019"
+
+// 42 slots.
+class ISteamClient020
+{
+public:
+    virtual HSteamPipe CreateSteamPipe() = 0;
+    virtual bool BReleaseSteamPipe(HSteamPipe hSteamPipe) = 0;
+    virtual HSteamUser ConnectToGlobalUser(HSteamPipe hSteamPipe) = 0;
+    virtual HSteamUser CreateLocalUser(HSteamPipe* phSteamPipe, EAccountType eAccountType) = 0;
+    virtual void ReleaseUser(HSteamPipe hSteamPipe, HSteamUser hUser) = 0;
+    virtual ISteamUser* GetISteamUser(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamGameServer* GetISteamGameServer(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual void SetLocalIPBinding(uint32 unIP, uint16 usPort) = 0;
+    virtual ISteamFriends* GetISteamFriends(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamUtils* GetISteamUtils(HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamMatchmaking* GetISteamMatchmaking(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamMatchmakingServers* GetISteamMatchmakingServers(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual void* GetISteamGenericInterface(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamUserStats* GetISteamUserStats(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamGameServerStats* GetISteamGameServerStats(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamApps* GetISteamApps(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamNetworking* GetISteamNetworking(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamRemoteStorage* GetISteamRemoteStorage(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamScreenshots* GetISteamScreenshots(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamGameSearch* GetISteamGameSearch(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual void RunFrame() = 0;
+    virtual uint32 GetIPCCallCount() = 0;
+    virtual void SetWarningMessageHook(SteamAPIWarningMessageHook_t pFunction) = 0;
+    virtual bool BShutdownIfAllPipesClosed() = 0;
+    virtual ISteamHTTP* GetISteamHTTP(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamUnifiedMessages* GetISteamUnifiedMessages(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamController* GetISteamController(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamUGC* GetISteamUGC(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamAppList* GetISteamAppList(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamMusic* GetISteamMusic(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamMusicRemote* GetISteamMusicRemote(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamHTMLSurface* GetISteamHTMLSurface(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual void DEPRECATED_Set_SteamAPI_CPostAPIResultInProcess(void (*)()) = 0;
+    virtual void DEPRECATED_Remove_SteamAPI_CPostAPIResultInProcess(void (*)()) = 0;
+    virtual void Set_SteamAPI_CCheckCallbackRegisteredInProcess(SteamAPI_CheckCallbackRegistered_t func) = 0;
+    virtual ISteamInventory* GetISteamInventory(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamVideo* GetISteamVideo(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamParentalSettings* GetISteamParentalSettings(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamInput* GetISteamInput(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamParties* GetISteamParties(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamRemotePlay* GetISteamRemotePlay(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual void DestroyAllInterfaces() = 0;
+};
+
+#define STEAMCLIENT020_INTERFACE_VERSION "SteamClient020"
+
+// 40 slots.
+class ISteamClient021
+{
+public:
+    virtual HSteamPipe CreateSteamPipe() = 0;
+    virtual bool BReleaseSteamPipe(HSteamPipe hSteamPipe) = 0;
+    virtual HSteamUser ConnectToGlobalUser(HSteamPipe hSteamPipe) = 0;
+    virtual HSteamUser CreateLocalUser(HSteamPipe* phSteamPipe, EAccountType eAccountType) = 0;
+    virtual void ReleaseUser(HSteamPipe hSteamPipe, HSteamUser hUser) = 0;
+    virtual ISteamUser* GetISteamUser(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamGameServer* GetISteamGameServer(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual void SetLocalIPBinding(uint32 unIP, uint16 usPort) = 0;
+    virtual ISteamFriends* GetISteamFriends(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamUtils* GetISteamUtils(HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamMatchmaking* GetISteamMatchmaking(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamMatchmakingServers* GetISteamMatchmakingServers(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual void* GetISteamGenericInterface(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamUserStats* GetISteamUserStats(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamGameServerStats* GetISteamGameServerStats(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamApps* GetISteamApps(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamNetworking* GetISteamNetworking(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamRemoteStorage* GetISteamRemoteStorage(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamScreenshots* GetISteamScreenshots(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamGameSearch* GetISteamGameSearch(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual void RunFrame() = 0;
+    virtual uint32 GetIPCCallCount() = 0;
+    virtual void SetWarningMessageHook(SteamAPIWarningMessageHook_t pFunction) = 0;
+    virtual bool BShutdownIfAllPipesClosed() = 0;
+    virtual ISteamHTTP* GetISteamHTTP(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamController* GetISteamController(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamUGC* GetISteamUGC(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamMusic* GetISteamMusic(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamMusicRemote* GetISteamMusicRemote(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamHTMLSurface* GetISteamHTMLSurface(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual void DEPRECATED_Set_SteamAPI_CPostAPIResultInProcess(void (*)()) = 0;
+    virtual void DEPRECATED_Remove_SteamAPI_CPostAPIResultInProcess(void (*)()) = 0;
+    virtual void Set_SteamAPI_CCheckCallbackRegisteredInProcess(SteamAPI_CheckCallbackRegistered_t func) = 0;
+    virtual ISteamInventory* GetISteamInventory(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamVideo* GetISteamVideo(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamParentalSettings* GetISteamParentalSettings(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamInput* GetISteamInput(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamParties* GetISteamParties(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamRemotePlay* GetISteamRemotePlay(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual void DestroyAllInterfaces() = 0;
+};
+
+#define STEAMCLIENT021_INTERFACE_VERSION "SteamClient021"
+
+// 39 slots.
+class ISteamClient022
+{
+public:
+    virtual HSteamPipe CreateSteamPipe() = 0;
+    virtual bool BReleaseSteamPipe(HSteamPipe hSteamPipe) = 0;
+    virtual HSteamUser ConnectToGlobalUser(HSteamPipe hSteamPipe) = 0;
+    virtual HSteamUser CreateLocalUser(HSteamPipe* phSteamPipe, EAccountType eAccountType) = 0;
+    virtual void ReleaseUser(HSteamPipe hSteamPipe, HSteamUser hUser) = 0;
+    virtual ISteamUser* GetISteamUser(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamGameServer* GetISteamGameServer(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual void SetLocalIPBinding(uint32 unIP, uint16 usPort) = 0;
+    virtual ISteamFriends* GetISteamFriends(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamUtils* GetISteamUtils(HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamMatchmaking* GetISteamMatchmaking(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamMatchmakingServers* GetISteamMatchmakingServers(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual void* GetISteamGenericInterface(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamUserStats* GetISteamUserStats(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamGameServerStats* GetISteamGameServerStats(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamApps* GetISteamApps(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamNetworking* GetISteamNetworking(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamRemoteStorage* GetISteamRemoteStorage(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamScreenshots* GetISteamScreenshots(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual void RunFrame() = 0;
+    virtual uint32 GetIPCCallCount() = 0;
+    virtual void SetWarningMessageHook(SteamAPIWarningMessageHook_t pFunction) = 0;
+    virtual bool BShutdownIfAllPipesClosed() = 0;
+    virtual ISteamHTTP* GetISteamHTTP(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamController* GetISteamController(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamUGC* GetISteamUGC(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamMusic* GetISteamMusic(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamMusicRemote* GetISteamMusicRemote(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamHTMLSurface* GetISteamHTMLSurface(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual void DEPRECATED_Set_SteamAPI_CPostAPIResultInProcess(void (*)()) = 0;
+    virtual void DEPRECATED_Remove_SteamAPI_CPostAPIResultInProcess(void (*)()) = 0;
+    virtual void Set_SteamAPI_CCheckCallbackRegisteredInProcess(SteamAPI_CheckCallbackRegistered_t func) = 0;
+    virtual ISteamInventory* GetISteamInventory(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamVideo* GetISteamVideo(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamParentalSettings* GetISteamParentalSettings(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamInput* GetISteamInput(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamParties* GetISteamParties(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual ISteamRemotePlay* GetISteamRemotePlay(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) = 0;
+    virtual void DestroyAllInterfaces() = 0;
+};
+
+#define STEAMCLIENT022_INTERFACE_VERSION "SteamClient022"
+
+// The interface the shim opens first; it hands out the others. This is the layout of SteamClient023,
+// the newest: 38 slots, each a method named here in its slot. It is the one
+// layout where SetLocalIPBinding takes a SteamIPAddress_t, and the only one of 021 to 023 with
+// neither the music remote nor the game search interface.
 class ISteamClient
 {
 public:

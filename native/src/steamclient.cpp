@@ -61,8 +61,9 @@ static_assert(offsetof(TinySteamCallbackMsg, user) == offsetof(CallbackMsg_t, m_
 // versions of a range differ only in how far their vtable reaches, a caller built against an older
 // header reaches the same methods through the leading slots, and one object serves the range. Where
 // a version reorders or changes methods, it gets an object with its own vtable (steamworks.h says
-// which each has). The ranges
-// below are what this module declares. Anything else is refused, and the request is logged.
+// which each has). The ranges below are what this module declares, and
+// SteamMasterServerUpdater001 with them, which listed the servers of the versions before 011.
+// Anything else is refused, and the request is logged.
 
 // The number in a version string such as "SteamGameServer015", or -1 for anything else.
 int InterfaceNumber(const char* version, const char* name)
@@ -94,12 +95,13 @@ bool IsVersion(const char* version, const char* name)
     return version != nullptr && strcmp(version, name) == 0;
 }
 
-// SteamClient006 to 011 order their accessors differently from 012 on (GetISteamUtils at 8, the
-// generic interface at 13), and the vtables of SteamGameServer002 to 010 are no leading part of
-// 011's: neither is served.
-bool IsSteamClientVersion(const char* version) { return IsInterfaceVersion(version, "SteamClient", 12, 23); }
-bool IsGameServerVersion(const char* version) { return IsInterfaceVersion(version, "SteamGameServer", 11, 16); }
+bool IsSteamClientVersion(const char* version) { return IsInterfaceVersion(version, "SteamClient", 6, 23); }
+bool IsGameServerVersion(const char* version) { return IsInterfaceVersion(version, "SteamGameServer", 2, 16); }
 bool IsUtilsVersion(const char* version) { return IsInterfaceVersion(version, "SteamUtils", 1, 11); }
+bool IsMasterServerUpdaterVersion(const char* version)
+{
+    return IsVersion(version, STEAMMASTERSERVERUPDATER_INTERFACE_VERSION);
+}
 
 // What the shim asked for, and whether it was served.
 void LogInterfaceRequest(const char* version, bool served)
@@ -431,6 +433,280 @@ public:
 };
 
 // ---------------------------------------------------------------------------------------
+// SteamGameServer002 to 010 and SteamMasterServerUpdater001
+// ---------------------------------------------------------------------------------------
+
+// BSetServerType, GSSetServerType and GSSetServerType2 all end in the one function of the real
+// client: the app id, where the version names one - 0 otherwise, which leaves it to steam_appid.txt -
+// the flags, the address and the ports go to InitGameServer, and on success the mod directory and
+// the spectator port follow. A LAN server gets the private flag and loses the secure one; any
+// other loses the private one.
+bool SetServerType(AppId_t nGameAppId, uint32 unServerFlags, uint32 unGameIP, uint16 unGamePort,
+    uint16 unSpectatorPort, uint16 usQueryPort, const char* pchGameDir, const char* pchVersion, bool bLANMode)
+{
+    const uint32_t flags = bLANMode ? ((unServerFlags & ~0x02u) | 0x20u) : (unServerFlags & ~0x20u);
+    if (TinySteam_GS_InitGameServer(unGameIP, unGamePort, usQueryPort, flags, nGameAppId, pchVersion) == 0)
+        return false;
+
+    TinySteam_GS_SetModDir(pchGameDir);
+    TinySteam_GS_SetSpectatorPort(unSpectatorPort);
+    return true;
+}
+
+// UpdateServerStatus, GSUpdateStatus and GSUpdateStatus2: the real client keeps the bot count and
+// the names of this call - an empty server name leaves the old one standing, a missing spectator
+// or map name empties it - takes the player counts from who is connected, and answers true.
+bool SetServerStatus(int, int, int cBotPlayers, const char* pchServerName, const char* pSpectatorServerName,
+    const char* pchMapName)
+{
+    TinySteam_GS_SetBotPlayerCount(cBotPlayers);
+    TinySteam_GS_SetServerName(pchServerName);
+    TinySteam_GS_SetSpectatorServerName(pSpectatorServerName);
+    TinySteam_GS_SetMapName(pchMapName);
+    return true;
+}
+
+// What SteamGameServer004 to 010 declare alike, written once: as with 011 to 016, one set of
+// implementations serves each class, and a class that does not declare one of them never reaches
+// it through its vtable. 004's own forms of SendUserConnectAndAuthenticate and BSetServerType, and
+// the Steam2 and GS names of 002 and 003, are left to those.
+template<class Interface>
+class CSteamGameServerBefore011 : public Interface
+{
+public:
+    void LogOn() { TinySteam_GS_LogOnAnonymous(); }    // the logon of no credentials
+    void LogOff() { TinySteam_GS_LogOff(); }
+    bool BLoggedOn() { return TinySteam_GS_BLoggedOn() != 0; }
+    bool BSecure() { return TinySteam_GS_BSecure() != 0; }
+    CSteamID GetSteamID() { return SteamIDFrom(TinySteam_GS_GetSteamID()); }
+    CSteamID CreateUnauthenticatedUserConnection() { return SteamIDFrom(TinySteam_GS_CreateUnauthenticatedUserConnection()); }
+    void SendUserDisconnect(CSteamID steamIDUser) { TinySteam_GS_SendUserDisconnect(steamIDUser.ConvertToUint64()); }
+    bool BUpdateUserData(CSteamID steamIDUser, const char* pchPlayerName, uint32 uScore)
+    {
+        return TinySteam_GS_BUpdateUserData(steamIDUser.ConvertToUint64(), pchPlayerName, uScore) != 0;
+    }
+    void UpdateSpectatorPort(uint16 unSpectatorPort) { TinySteam_GS_SetSpectatorPort(unSpectatorPort); }
+    void SetGameType(const char* pchGameType) { TinySteam_GS_SetGameTags(pchGameType); }
+    void SetGameTags(const char* pchGameTags) { TinySteam_GS_SetGameTags(pchGameTags); }
+    void GetGameplayStats() {}
+    bool RequestUserGroupStatus(CSteamID steamIDUser, CSteamID steamIDGroup)
+    {
+        return TinySteam_GS_RequestUserGroupStatus(steamIDUser.ConvertToUint64(), steamIDGroup.ConvertToUint64()) != 0;
+    }
+    // An IPv4 address, or 0 when the public address is IPv6.
+    uint32 GetPublicIP()
+    {
+        const SteamIPAddress_t address = PublicIP();
+        return address.m_eType == k_ESteamIPTypeIPv4 ? address.m_unIPv4 : 0;
+    }
+    void SetGameData(const char* pchGameData) { TinySteam_GS_SetGameData(pchGameData); }
+    EUserHasLicenseForAppResult UserHasLicenseForApp(CSteamID, AppId_t) { return k_EUserHasLicenseResultHasLicense; }
+    HAuthTicket GetAuthSessionTicket(void*, int, uint32* pcbTicket) { return NoAuthSessionTicket(pcbTicket); }
+    EBeginAuthSessionResult BeginAuthSession(const void* pAuthTicket, int cbAuthTicket, CSteamID steamID)
+    {
+        return static_cast<EBeginAuthSessionResult>(TinySteam_GS_BeginAuthSession(pAuthTicket, cbAuthTicket, steamID.ConvertToUint64()));
+    }
+    void EndAuthSession(CSteamID steamID) { TinySteam_GS_EndAuthSession(steamID.ConvertToUint64()); }
+    void CancelAuthTicket(HAuthTicket) {}
+    SteamAPICall_t GetServerReputation() { return k_uAPICallInvalid; }
+
+    // Achievements are the user's: a game server here has no way to know.
+    bool BGetUserAchievementStatus(CSteamID, const char*) { return false; }
+    bool GSGetUserAchievementStatus(CSteamID, const char*) { return false; }
+
+    bool SendUserConnectAndAuthenticate(uint32 unIPClient, const void* pvAuthBlob, uint32 cubAuthBlobSize, CSteamID* pSteamIDUser)
+    {
+        uint64_t steamID = 0;
+        const bool accepted = TinySteam_GS_SendUserConnectAndAuthenticate(
+            unIPClient, pvAuthBlob, cubAuthBlobSize, pSteamIDUser ? &steamID : nullptr) != 0;
+        if (pSteamIDUser)
+            *pSteamIDUser = SteamIDFrom(accepted ? steamID : 0);
+        return accepted;
+    }
+    void UpdateServerStatus(int cPlayers, int cPlayersMax, int cBotPlayers, const char* pchServerName,
+        const char* pSpectatorServerName, const char* pchMapName)
+    {
+        SetServerStatus(cPlayers, cPlayersMax, cBotPlayers, pchServerName, pSpectatorServerName, pchMapName);
+    }
+    // Without the app id: the real client hands 0 to InitGameServer here, and so leaves it to
+    // steam_appid.txt.
+    bool BSetServerType(uint32 unServerFlags, uint32 unGameIP, uint16 unGamePort, uint16 unSpectatorPort,
+        uint16 usQueryPort, const char* pchGameDir, const char* pchVersion, bool bLANMode)
+    {
+        return SetServerType(0, unServerFlags, unGameIP, unGamePort, unSpectatorPort, usQueryPort, pchGameDir, pchVersion, bLANMode);
+    }
+};
+
+// What SteamGameServer002 and 003 share: the Steam2 authentication of 0.99, and the GS names.
+template<class Interface>
+class CSteamGameServerSteam2 : public CSteamGameServerBefore011<Interface>
+{
+public:
+    void GSSetSpawnCount(uint32) {}
+
+    // The key the Steam2 wrapper of the time encrypted with: 27 bytes with the terminator. The
+    // real client zeroes the room, names the length, and answers false without room for the key.
+    bool GSGetSteam2GetEncryptionKeyToSendToNewClient(void* pvEncryptionKey, uint32* pcbEncryptionKey, uint32 cbMaxEncryptionKey)
+    {
+        static const char key[] = "Steam2WrapperEncryptionKey";
+        if (pvEncryptionKey != nullptr)
+            memset(pvEncryptionKey, 0, cbMaxEncryptionKey);
+        if (pcbEncryptionKey != nullptr)
+            *pcbEncryptionKey = sizeof key;
+        if (pvEncryptionKey == nullptr || cbMaxEncryptionKey < sizeof key)
+            return false;
+
+        memcpy(pvEncryptionKey, key, sizeof key);
+        return true;
+    }
+
+    bool GSRemoveUserConnect(uint32) { return false; }    // as the real client answers
+
+    // The real client looks the user up by the SteamID alone; the number beside it is not used.
+    bool GSSendUserDisconnect(CSteamID steamID, uint32)
+    {
+        TinySteam_GS_SendUserDisconnect(steamID.ConvertToUint64());
+        return true;
+    }
+    bool GSCreateUnauthenticatedUser(CSteamID* pSteamID)
+    {
+        if (pSteamID == nullptr)
+            return false;
+        *pSteamID = SteamIDFrom(TinySteam_GS_CreateUnauthenticatedUserConnection());
+        return true;
+    }
+    bool GSSetUserData(CSteamID steamIDUser, const char* pchPlayerName, uint32 nFrags)
+    {
+        return TinySteam_GS_BUpdateUserData(steamIDUser.ConvertToUint64(), pchPlayerName, nFrags) != 0;
+    }
+    void GSUpdateSpectatorPort(uint16 unSpectatorPort) { TinySteam_GS_SetSpectatorPort(unSpectatorPort); }
+    void GSSetGameType(const char* pchType) { TinySteam_GS_SetGameTags(pchType); }
+};
+
+// SteamGameServer002, 21 slots. The Steam2 and Steam3 connects are refused: Steam checked their
+// keys and cookies, and nothing here can.
+class CSteamGameServer002 final : public CSteamGameServerSteam2<ISteamGameServer002>
+{
+public:
+    bool GSSendSteam2UserConnect(uint32, const void*, uint32, uint32, uint16, const void*, uint32) { return false; }
+    bool GSSendSteam3UserConnect(CSteamID, uint32, const void*, uint32) { return false; }
+    bool GSSendUserStatusResponse(CSteamID, int, int) { return false; }    // as the real client answers
+
+    // Obsolete in 0.99 already: the type and the status in one call, without an address, the port
+    // named standing for the game, spectator and query port alike.
+    bool Obsolete_GSSetStatus(int32 nAppIdServed, uint32 unServerFlags, int cPlayers, int cPlayersMax, int cBotPlayers,
+        int unGamePort, const char* pchServerName, const char* pchGameDir, const char* pchMapName, const char* pchVersion)
+    {
+        const auto port = static_cast<uint16>(unGamePort);
+        return SetServerType(nAppIdServed, unServerFlags, 0, port, port, port, pchGameDir, pchVersion, false)
+            && SetServerStatus(cPlayers, cPlayersMax, cBotPlayers, pchServerName, nullptr, pchMapName);
+    }
+    bool GSUpdateStatus(int cPlayers, int cPlayersMax, int cBotPlayers, const char* pchServerName, const char* pchMapName)
+    {
+        return SetServerStatus(cPlayers, cPlayersMax, cBotPlayers, pchServerName, nullptr, pchMapName);
+    }
+    // Without the spectator and query ports: the real client passes zeroes for both.
+    bool GSSetServerType(int32 nAppIdServed, uint32 unServerFlags, uint32 unGameIP, uint32 unGamePort,
+        const char* pchGameDir, const char* pchVersion)
+    {
+        return SetServerType(nAppIdServed, unServerFlags, unGameIP, static_cast<uint16>(unGamePort), 0, 0,
+            pchGameDir, pchVersion, false);
+    }
+    bool GSSetServerType2(int32 nAppIdServed, uint32 unServerFlags, uint32 unGameIP, uint16 unGamePort,
+        uint16 unSpectatorPort, uint16 usQueryPort, const char* pchGameDir, const char* pchVersion, bool bLANMode)
+    {
+        return SetServerType(nAppIdServed, unServerFlags, unGameIP, unGamePort, unSpectatorPort, usQueryPort,
+            pchGameDir, pchVersion, bLANMode);
+    }
+    bool GSUpdateStatus2(int cPlayers, int cPlayersMax, int cBotPlayers, const char* pchServerName,
+        const char* pSpectatorServerName, const char* pchMapName)
+    {
+        return SetServerStatus(cPlayers, cPlayersMax, cBotPlayers, pchServerName, pSpectatorServerName, pchMapName);
+    }
+};
+
+// SteamGameServer003, 17 slots: Steam2's user connect is still in the interface, and refused.
+class CSteamGameServer003 final : public CSteamGameServerSteam2<ISteamGameServer003>
+{
+public:
+    bool GSSendUserConnect(uint32, uint32, uint16, const void*, uint32) { return false; }
+    bool GSSetServerType(int32 nAppIdServed, uint32 unServerFlags, uint32 unGameIP, uint16 unGamePort,
+        uint16 unSpectatorPort, uint16 usQueryPort, const char* pchGameDir, const char* pchVersion, bool bLANMode)
+    {
+        return SetServerType(nAppIdServed, unServerFlags, unGameIP, unGamePort, unSpectatorPort, usQueryPort,
+            pchGameDir, pchVersion, bLANMode);
+    }
+    bool GSUpdateStatus(int cPlayers, int cPlayersMax, int cBotPlayers, const char* pchServerName,
+        const char* pSpectatorServerName, const char* pchMapName)
+    {
+        return SetServerStatus(cPlayers, cPlayersMax, cBotPlayers, pchServerName, pSpectatorServerName, pchMapName);
+    }
+};
+
+// SteamGameServer004, 14 slots: SendUserConnectAndAuthenticate took the SteamID first and returned
+// nothing, and BSetServerType named the app id.
+class CSteamGameServer004 final : public CSteamGameServerBefore011<ISteamGameServer004>
+{
+public:
+    // The real client leaves the core no place for a SteamID: the engine learns it from
+    // the callbacks alone.
+    void SendUserConnectAndAuthenticate(CSteamID, uint32 unIPClient, void* pvAuthBlob, uint32 cubAuthBlobSize)
+    {
+        TinySteam_GS_SendUserConnectAndAuthenticate(unIPClient, pvAuthBlob, cubAuthBlobSize, nullptr);
+    }
+    bool BSetServerType(int32 nGameAppId, uint32 unServerFlags, uint32 unGameIP, uint16 unGamePort,
+        uint16 unSpectatorPort, uint16 usQueryPort, const char* pchGameDir, const char* pchVersion, bool bLANMode)
+    {
+        return SetServerType(nGameAppId, unServerFlags, unGameIP, unGamePort, unSpectatorPort, usQueryPort,
+            pchGameDir, pchVersion, bLANMode);
+    }
+};
+
+// SteamGameServer005 (and 006, which has the same vtable), 007, 008, 009 and 010 are the methods
+// of the template above and nothing else, each in the vtable of its own.
+
+// ISteamMasterServerUpdater001, 14 slots: what listed the servers before 011. Every slot goes
+// where the game server of the day reaches by another name - the advertise switch, the heartbeat
+// controls, the socket sharing and the setters of the server's data; the four about master server
+// addresses answer false and 0, as the real client does.
+class CSteamMasterServerUpdater final : public ISteamMasterServerUpdater
+{
+public:
+    void SetActive(bool bActive) override { TinySteam_GS_SetAdvertiseServerActive(bActive ? 1 : 0); }
+    void SetHeartbeatInterval(int iHeartbeatInterval) override { TinySteam_GS_SetMasterServerHeartbeatInterval(iHeartbeatInterval); }
+    bool HandleIncomingPacket(const void* pData, int cbData, uint32 srcIP, uint16 srcPort) override
+    {
+        return TinySteam_GS_HandleIncomingPacket(pData, cbData, srcIP, srcPort) != 0;
+    }
+    int GetNextOutgoingPacket(void* pOut, int cbMaxOut, uint32* pNetAdr, uint16* pPort) override
+    {
+        return TinySteam_GS_GetNextOutgoingPacket(pOut, cbMaxOut, pNetAdr, pPort);
+    }
+    // The protocol version is not kept by the real client either.
+    void SetBasicServerData(unsigned short, bool bDedicatedServer, const char* pRegionName, const char* pProductName,
+        const char* pGameDescription, unsigned short nMaxReportedClients, bool bPasswordProtected, const char* pGameDir) override
+    {
+        TinySteam_GS_SetDedicatedServer(bDedicatedServer ? 1 : 0);
+        TinySteam_GS_SetMaxPlayerCount(nMaxReportedClients);
+        TinySteam_GS_SetPasswordProtected(bPasswordProtected ? 1 : 0);
+        TinySteam_GS_SetRegion(pRegionName);
+        TinySteam_GS_SetProduct(pProductName);
+        TinySteam_GS_SetGameDescription(pGameDescription);
+        TinySteam_GS_SetModDir(pGameDir);
+    }
+    void ClearAllKeyValues() override { TinySteam_GS_ClearAllKeyValues(); }
+    void SetKeyValue(const char* pKey, const char* pValue) override { TinySteam_GS_SetKeyValue(pKey, pValue); }
+    // The real client answers this with the advertise switch off: the server leaves the list.
+    void NotifyShutdown() override { TinySteam_GS_SetAdvertiseServerActive(0); }
+    bool WasRestartRequested() override { return TinySteam_GS_WasRestartRequested() != 0; }
+    void ForceHeartbeat() override { TinySteam_GS_ForceMasterServerHeartbeat(); }
+    bool AddMasterServer(const char*) override { return false; }
+    bool RemoveMasterServer(const char*) override { return false; }
+    int GetNumMasterServers() override { return 0; }
+    int GetMasterServerAddress(int, char*, int) override { return 0; }
+};
+
+// ---------------------------------------------------------------------------------------
 // The interfaces of Steamworks SDK 1.34 beside GameServer and Utils
 // ---------------------------------------------------------------------------------------
 
@@ -707,188 +983,337 @@ CSteamGameServer011 g_gameServer011;
 CSteamGameServer013 g_gameServer013;
 CSteamGameServer014 g_gameServer014;
 CSteamGameServer016 g_gameServer016;
+CSteamGameServer002 g_gameServer002;
+CSteamGameServer003 g_gameServer003;
+CSteamGameServer004 g_gameServer004;
+CSteamGameServerBefore011<ISteamGameServer005> g_gameServer005;    // 005 and 006
+CSteamGameServerBefore011<ISteamGameServer007> g_gameServer007;
+CSteamGameServerBefore011<ISteamGameServer008> g_gameServer008;
+CSteamGameServerBefore011<ISteamGameServer009> g_gameServer009;
+CSteamGameServerBefore011<ISteamGameServer010> g_gameServer010;
 CSteamUser016 g_user016;
 CSteamApps005 g_apps005;
 CSteamHTTP002 g_http002;
 CSteamNetworking005 g_networking005;
 CSteamGameServerStats001 g_gameServerStats001;
+CSteamMasterServerUpdater g_masterServerUpdater;
 
-class CSteamClient final : public ISteamClient
+// The lookups themselves, shared by every client object; the accessors log what was asked for.
+ISteamGameServer* GameServerFor(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion)
+{
+    if (!OwnsSession(hSteamUser, hSteamPipe))
+        return nullptr;
+
+    void* object = nullptr;
+    switch (InterfaceNumber(pchVersion, "SteamGameServer"))
+    {
+    case 2: object = &g_gameServer002; break;
+    case 3: object = &g_gameServer003; break;
+    case 4: object = &g_gameServer004; break;
+    case 5:    // 005 and 006 share one vtable
+    case 6: object = &g_gameServer005; break;
+    case 7: object = &g_gameServer007; break;
+    case 8: object = &g_gameServer008; break;
+    case 9: object = &g_gameServer009; break;
+    case 10: object = &g_gameServer010; break;
+    case 11:    // 011 and 012 differ in LogOn alone
+    case 12: object = &g_gameServer011; break;
+    case 13: object = &g_gameServer013; break;
+    case 14: object = &g_gameServer014; break;
+    case 15: object = &g_gameServer; break;
+    case 16: object = &g_gameServer016; break;
+    default: break;
+    }
+    return reinterpret_cast<ISteamGameServer*>(object);
+}
+
+ISteamUtils* UtilsFor(HSteamPipe hSteamPipe, const char* pchVersion)
+{
+    // Pipe 0 is never a pipe, and is what the session leaves behind when it is released.
+    if (hSteamPipe == 0 || hSteamPipe != g_pipe.load())
+        return nullptr;
+
+    const int number = InterfaceNumber(pchVersion, "SteamUtils");
+    if (number < 1 || number > 11)
+        return nullptr;
+    return number <= 10 ? reinterpret_cast<ISteamUtils*>(&g_utils010) : &g_utils;
+}
+
+// An interface that exists in one version here: for the session's pipe and user, else nothing.
+void* FixedInterface(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion, const char* expected, void* object)
+{
+    return OwnsSession(hSteamUser, hSteamPipe) && IsVersion(pchVersion, expected) ? object : nullptr;
+}
+
+// The same by the name asked for, among the interfaces of SDK 1.34 and the master server updater.
+void* FixedInterface(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion)
+{
+    void* result = FixedInterface(hSteamUser, hSteamPipe, pchVersion, STEAMMASTERSERVERUPDATER_INTERFACE_VERSION, &g_masterServerUpdater);
+    if (result == nullptr)
+        result = FixedInterface(hSteamUser, hSteamPipe, pchVersion, STEAMUSER016_INTERFACE_VERSION, &g_user016);
+    if (result == nullptr)
+        result = FixedInterface(hSteamUser, hSteamPipe, pchVersion, STEAMGAMESERVERSTATS001_INTERFACE_VERSION, &g_gameServerStats001);
+    if (result == nullptr)
+        result = FixedInterface(hSteamUser, hSteamPipe, pchVersion, STEAMAPPS005_INTERFACE_VERSION, &g_apps005);
+    if (result == nullptr)
+        result = FixedInterface(hSteamUser, hSteamPipe, pchVersion, STEAMNETWORKING005_INTERFACE_VERSION, &g_networking005);
+    if (result == nullptr)
+        result = FixedInterface(hSteamUser, hSteamPipe, pchVersion, STEAMHTTP002_INTERFACE_VERSION, &g_http002);
+    return result;
+}
+
+// The pipe and the user of the session: what the methods of those names do in every client object.
+bool ReleasePipe(HSteamPipe hSteamPipe)
+{
+    if (hSteamPipe == 0 || hSteamPipe != g_pipe.load())
+        return false;
+
+    // The pipe is the session. A shim that lets go of the pipe without releasing its user
+    // still gets the session ended, or the next CreateLocalUser would find it taken.
+    const int32_t user = g_user.exchange(0);
+    if (user != 0)
+        TinySteam_ReleaseUser(hSteamPipe, user);
+
+    g_pipe.store(0);
+    return true;
+}
+
+HSteamUser CreateSessionUser(HSteamPipe* phSteamPipe, EAccountType eAccountType)
+{
+    if (phSteamPipe == nullptr)
+        return 0;
+    *phSteamPipe = 0;
+    if (eAccountType != k_EAccountTypeGameServer && eAccountType != k_EAccountTypeAnonGameServer)
+        return 0;
+
+    int32_t pipe = 0;
+    const int32_t user = TinySteam_CreateLocalUser(&pipe, static_cast<int32_t>(eAccountType));
+    if (user == 0)
+        return 0;
+
+    g_pipe.store(pipe);
+    g_user.store(user);
+    *phSteamPipe = pipe;
+    return user;
+}
+
+void ReleaseSessionUser(HSteamPipe hSteamPipe, HSteamUser hUser)
+{
+    if (!OwnsSession(hUser, hSteamPipe))
+        return;
+    TinySteam_ReleaseUser(hSteamPipe, hUser);
+    g_user.store(0);
+}
+
+// What SteamClient008 to 023 declare alike, written once for each of their classes: the pipe and
+// the user, and the accessors with the signature every version gives them. As with the game
+// servers, a class that does not declare one of these never reaches it through its vtable.
+template<class Interface>
+class CSteamClientMethods : public Interface
 {
 public:
-    HSteamPipe CreateSteamPipe() override { return 0; }        // no IPC pipe to a Steam client exists here
-
-    bool BReleaseSteamPipe(HSteamPipe hSteamPipe)override
+    HSteamPipe CreateSteamPipe() { return 0; }    // no IPC pipe to a Steam client exists here
+    bool BReleaseSteamPipe(HSteamPipe hSteamPipe) { return ReleasePipe(hSteamPipe); }
+    HSteamUser ConnectToGlobalUser(HSteamPipe) { return 0; }    // needs a running Steam client
+    HSteamUser CreateLocalUser(HSteamPipe* phSteamPipe, EAccountType eAccountType)
     {
-        if (hSteamPipe == 0 || hSteamPipe != g_pipe.load())
-            return false;
-
-        // The pipe is the session. A shim that lets go of the pipe without releasing its user
-        // still gets the session ended, or the next CreateLocalUser would find it taken.
-        const int32_t user = g_user.exchange(0);
-        if (user != 0)
-            TinySteam_ReleaseUser(hSteamPipe, user);
-
-        g_pipe.store(0);
-        return true;
+        return CreateSessionUser(phSteamPipe, eAccountType);
     }
-
-    HSteamUser ConnectToGlobalUser(HSteamPipe)override { return 0; }    // needs a running Steam client
-
-    HSteamUser CreateLocalUser(HSteamPipe* phSteamPipe, EAccountType eAccountType) override
-    {
-        if (phSteamPipe == nullptr)
-            return 0;
-        *phSteamPipe = 0;
-        if (eAccountType != k_EAccountTypeGameServer && eAccountType != k_EAccountTypeAnonGameServer)
-            return 0;
-
-        int32_t pipe = 0;
-        const int32_t user = TinySteam_CreateLocalUser(&pipe, static_cast<int32_t>(eAccountType));
-        if (user == 0)
-            return 0;
-
-        g_pipe.store(pipe);
-        g_user.store(user);
-        *phSteamPipe = pipe;
-        return user;
-    }
-
-    void ReleaseUser(HSteamPipe hSteamPipe, HSteamUser hUser) override
-    {
-        if (!OwnsSession(hUser, hSteamPipe))
-            return;
-        TinySteam_ReleaseUser(hSteamPipe, hUser);
-        g_user.store(0);
-    }
+    void ReleaseUser(HSteamPipe hSteamPipe, HSteamUser hUser) { ReleaseSessionUser(hSteamPipe, hUser); }
 
     // The SDK declares every lookup as handing out its interface whatever version was asked for,
     // and the caller reads the pointer through the header it was built against - the version it
     // named. So each lookup hands out the object with that version's vtable, and nothing when the
     // version is not among those declared here.
-    ISteamGameServer* GetISteamGameServer(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) override
+    ISteamGameServer* GetISteamGameServer(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion)
     {
         ISteamGameServer* result = GameServerFor(hSteamUser, hSteamPipe, pchVersion);
         LogInterfaceRequest(pchVersion, result != nullptr);
         return result;
     }
-
-    ISteamUser* GetISteamUser(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) override
+    ISteamUser* GetISteamUser(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion)
     {
-        return reinterpret_cast<ISteamUser*>(FixedInterface(hSteamUser, hSteamPipe, pchVersion,
-            STEAMUSER016_INTERFACE_VERSION, &g_user016));
+        void* result = FixedInterface(hSteamUser, hSteamPipe, pchVersion, STEAMUSER016_INTERFACE_VERSION, &g_user016);
+        LogInterfaceRequest(pchVersion, result != nullptr);
+        return static_cast<ISteamUser*>(result);
     }
-
-    ISteamUtils* GetISteamUtils(HSteamPipe hSteamPipe, const char* pchVersion) override
+    ISteamUtils* GetISteamUtils(HSteamPipe hSteamPipe, const char* pchVersion)
     {
         ISteamUtils* result = UtilsFor(hSteamPipe, pchVersion);
         LogInterfaceRequest(pchVersion, result != nullptr);
         return result;
     }
-
-    void* GetISteamGenericInterface(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion) override
+    ISteamMasterServerUpdater* GetISteamMasterServerUpdater(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion)
     {
-        // The SDK shim fetches the game server itself, and SteamUtils, through this one.
+        void* result = FixedInterface(hSteamUser, hSteamPipe, pchVersion, STEAMMASTERSERVERUPDATER_INTERFACE_VERSION, &g_masterServerUpdater);
+        LogInterfaceRequest(pchVersion, result != nullptr);
+        return static_cast<ISteamMasterServerUpdater*>(result);
+    }
+    void* GetISteamGenericInterface(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion)
+    {
+        // By the name asked for, as the real client's generic accessor answers: the SDK shim
+        // fetches the game server itself, and SteamUtils, through this one.
         void* result = nullptr;
         if (IsGameServerVersion(pchVersion))
             result = GameServerFor(hSteamUser, hSteamPipe, pchVersion);
         else if (IsUtilsVersion(pchVersion))
             result = UtilsFor(hSteamPipe, pchVersion);
+        else
+            result = FixedInterface(hSteamUser, hSteamPipe, pchVersion);
 
         LogInterfaceRequest(pchVersion, result != nullptr);
         return result;
     }
-
-    ISteamGameServerStats* GetISteamGameServerStats(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion)override
+    ISteamGameServerStats* GetISteamGameServerStats(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion)
     {
-        return reinterpret_cast<ISteamGameServerStats*>(FixedInterface(hSteamUser, hSteamPipe, pchVersion,
-            STEAMGAMESERVERSTATS001_INTERFACE_VERSION, &g_gameServerStats001));
-    }
-    ISteamApps* GetISteamApps(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion)override
-    {
-        return reinterpret_cast<ISteamApps*>(FixedInterface(hSteamUser, hSteamPipe, pchVersion,
-            STEAMAPPS005_INTERFACE_VERSION, &g_apps005));
-    }
-    ISteamNetworking* GetISteamNetworking(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion)override
-    {
-        return reinterpret_cast<ISteamNetworking*>(FixedInterface(hSteamUser, hSteamPipe, pchVersion,
-            STEAMNETWORKING005_INTERFACE_VERSION, &g_networking005));
-    }
-    ISteamHTTP* GetISteamHTTP(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion)override
-    {
-        return reinterpret_cast<ISteamHTTP*>(FixedInterface(hSteamUser, hSteamPipe, pchVersion,
-            STEAMHTTP002_INTERFACE_VERSION, &g_http002));
-    }
-
-    void SetLocalIPBinding(const SteamIPAddress_t&, uint16)override {}
-    ISteamFriends* GetISteamFriends(HSteamUser, HSteamPipe, const char*)override { return nullptr; }
-    ISteamMatchmaking* GetISteamMatchmaking(HSteamUser, HSteamPipe, const char*)override { return nullptr; }
-    ISteamMatchmakingServers* GetISteamMatchmakingServers(HSteamUser, HSteamPipe, const char*)override { return nullptr; }
-    ISteamUserStats* GetISteamUserStats(HSteamUser, HSteamPipe, const char*)override { return nullptr; }
-    ISteamRemoteStorage* GetISteamRemoteStorage(HSteamUser, HSteamPipe, const char*)override { return nullptr; }
-    ISteamScreenshots* GetISteamScreenshots(HSteamUser, HSteamPipe, const char*)override { return nullptr; }
-    void RunFrame() override {}
-    uint32 GetIPCCallCount() override { return 0; }
-    void SetWarningMessageHook(SteamAPIWarningMessageHook_t)override {}
-    bool BShutdownIfAllPipesClosed() override { return true; }
-    ISteamController* GetISteamController(HSteamUser, HSteamPipe, const char*)override { return nullptr; }
-    ISteamUGC* GetISteamUGC(HSteamUser, HSteamPipe, const char*)override { return nullptr; }
-    ISteamMusic* GetISteamMusic(HSteamUser, HSteamPipe, const char*)override { return nullptr; }
-    ISteamHTMLSurface* GetISteamHTMLSurface(HSteamUser, HSteamPipe, const char*)override { return nullptr; }
-    void DEPRECATED_Set_SteamAPI_CPostAPIResultInProcess(void (*)())override {}
-    void DEPRECATED_Remove_SteamAPI_CPostAPIResultInProcess(void (*)())override {}
-    void Set_SteamAPI_CCheckCallbackRegisteredInProcess(SteamAPI_CheckCallbackRegistered_t)override {}
-    ISteamInventory* GetISteamInventory(HSteamUser, HSteamPipe, const char*)override { return nullptr; }
-    ISteamVideo* GetISteamVideo(HSteamUser, HSteamPipe, const char*)override { return nullptr; }
-    ISteamParentalSettings* GetISteamParentalSettings(HSteamUser, HSteamPipe, const char*)override { return nullptr; }
-    ISteamInput* GetISteamInput(HSteamUser, HSteamPipe, const char*)override { return nullptr; }
-    ISteamParties* GetISteamParties(HSteamUser, HSteamPipe, const char*)override { return nullptr; }
-    ISteamRemotePlay* GetISteamRemotePlay(HSteamUser, HSteamPipe, const char*)override { return nullptr; }
-    void DestroyAllInterfaces() override {}
-
-private:
-    // The lookups themselves; the public methods log what was asked for.
-    static ISteamGameServer* GameServerFor(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion)
-    {
-        if (!OwnsSession(hSteamUser, hSteamPipe))
-            return nullptr;
-
-        void* object = nullptr;
-        switch (InterfaceNumber(pchVersion, "SteamGameServer"))
-        {
-        case 11:    // 011 and 012 differ in LogOn alone
-        case 12: object = &g_gameServer011; break;
-        case 13: object = &g_gameServer013; break;
-        case 14: object = &g_gameServer014; break;
-        case 15: object = &g_gameServer; break;
-        case 16: object = &g_gameServer016; break;
-        default: break;    // 002 to 010 are not declared
-        }
-        return reinterpret_cast<ISteamGameServer*>(object);
-    }
-
-    static ISteamUtils* UtilsFor(HSteamPipe hSteamPipe, const char* pchVersion)
-    {
-        // Pipe 0 is never a pipe, and is what the session leaves behind when it is released.
-        if (hSteamPipe == 0 || hSteamPipe != g_pipe.load())
-            return nullptr;
-
-        const int number = InterfaceNumber(pchVersion, "SteamUtils");
-        if (number < 1 || number > 11)
-            return nullptr;
-        return number <= 10 ? reinterpret_cast<ISteamUtils*>(&g_utils010) : &g_utils;
-    }
-
-    // An interface that exists in one version here: for the session's pipe and user, else nothing.
-    static void* FixedInterface(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion, const char* expected, void* object)
-    {
-        void* result = OwnsSession(hSteamUser, hSteamPipe) && IsVersion(pchVersion, expected) ? object : nullptr;
+        void* result = FixedInterface(hSteamUser, hSteamPipe, pchVersion, STEAMGAMESERVERSTATS001_INTERFACE_VERSION, &g_gameServerStats001);
         LogInterfaceRequest(pchVersion, result != nullptr);
-        return result;
+        return static_cast<ISteamGameServerStats*>(result);
     }
+    ISteamApps* GetISteamApps(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion)
+    {
+        void* result = FixedInterface(hSteamUser, hSteamPipe, pchVersion, STEAMAPPS005_INTERFACE_VERSION, &g_apps005);
+        LogInterfaceRequest(pchVersion, result != nullptr);
+        return static_cast<ISteamApps*>(result);
+    }
+    ISteamNetworking* GetISteamNetworking(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion)
+    {
+        void* result = FixedInterface(hSteamUser, hSteamPipe, pchVersion, STEAMNETWORKING005_INTERFACE_VERSION, &g_networking005);
+        LogInterfaceRequest(pchVersion, result != nullptr);
+        return static_cast<ISteamNetworking*>(result);
+    }
+    ISteamHTTP* GetISteamHTTP(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion)
+    {
+        void* result = FixedInterface(hSteamUser, hSteamPipe, pchVersion, STEAMHTTP002_INTERFACE_VERSION, &g_http002);
+        LogInterfaceRequest(pchVersion, result != nullptr);
+        return static_cast<ISteamHTTP*>(result);
+    }
+
+    void SetLocalIPBinding(uint32, uint16) {}
+    ISteamFriends* GetISteamFriends(HSteamUser, HSteamPipe, const char*) { return nullptr; }
+    ISteamMatchmaking* GetISteamMatchmaking(HSteamUser, HSteamPipe, const char*) { return nullptr; }
+    ISteamMatchmakingServers* GetISteamMatchmakingServers(HSteamUser, HSteamPipe, const char*) { return nullptr; }
+    ISteamUserStats* GetISteamUserStats(HSteamUser, HSteamPipe, const char*) { return nullptr; }
+    ISteamRemoteStorage* GetISteamRemoteStorage(HSteamUser, HSteamPipe, const char*) { return nullptr; }
+    ISteamScreenshots* GetISteamScreenshots(HSteamUser, HSteamPipe, const char*) { return nullptr; }
+    ISteamGameSearch* GetISteamGameSearch(HSteamUser, HSteamPipe, const char*) { return nullptr; }
+    ISteamUnifiedMessages* GetISteamUnifiedMessages(HSteamUser, HSteamPipe, const char*) { return nullptr; }
+    ISteamController* GetISteamController(HSteamUser, HSteamPipe, const char*) { return nullptr; }
+    ISteamUGC* GetISteamUGC(HSteamUser, HSteamPipe, const char*) { return nullptr; }
+    ISteamAppList* GetISteamAppList(HSteamUser, HSteamPipe, const char*) { return nullptr; }
+    ISteamMusic* GetISteamMusic(HSteamUser, HSteamPipe, const char*) { return nullptr; }
+    ISteamMusicRemote* GetISteamMusicRemote(HSteamUser, HSteamPipe, const char*) { return nullptr; }
+    ISteamHTMLSurface* GetISteamHTMLSurface(HSteamUser, HSteamPipe, const char*) { return nullptr; }
+    ISteamInventory* GetISteamInventory(HSteamUser, HSteamPipe, const char*) { return nullptr; }
+    ISteamVideo* GetISteamVideo(HSteamUser, HSteamPipe, const char*) { return nullptr; }
+    ISteamParentalSettings* GetISteamParentalSettings(HSteamUser, HSteamPipe, const char*) { return nullptr; }
+    ISteamInput* GetISteamInput(HSteamUser, HSteamPipe, const char*) { return nullptr; }
+    ISteamParties* GetISteamParties(HSteamUser, HSteamPipe, const char*) { return nullptr; }
+    ISteamRemotePlay* GetISteamRemotePlay(HSteamUser, HSteamPipe, const char*) { return nullptr; }
+    void RunFrame() {}
+    uint32 GetIPCCallCount() { return 0; }
+    void SetWarningMessageHook(SteamAPIWarningMessageHook_t) {}
+    bool BShutdownIfAllPipesClosed() { return true; }
+    void DEPRECATED_Set_SteamAPI_CPostAPIResultInProcess(void (*)()) {}
+    void DEPRECATED_Remove_SteamAPI_CPostAPIResultInProcess(void (*)()) {}
+    void Set_SteamAPI_CCheckCallbackRegisteredInProcess(SteamAPI_CheckCallbackRegistered_t) {}
+    void DestroyAllInterfaces() {}
 };
 
-CSteamClient g_client;
+// SteamClient006, 21 slots: the user of a running Steam client, the VAC and billing interfaces
+// of the time, and CreateLocalUser without an account type - which the real client gives the
+// game server's, as it does in 007.
+class CSteamClient006 final : public CSteamClientMethods<ISteamClient006>
+{
+public:
+    HSteamUser CreateGlobalUser(HSteamPipe* phSteamPipe) override
+    {
+        // The user of the Steam client that runs beside the game; none runs here.
+        return CreateSessionUser(phSteamPipe, k_EAccountTypeIndividual);
+    }
+    HSteamUser CreateLocalUser(HSteamPipe* phSteamPipe) override { return CreateSessionUser(phSteamPipe, k_EAccountTypeGameServer); }
+    void* GetIVAC(HSteamUser) override { return nullptr; }    // as the real client answers
+    const char* GetUniverseName(EUniverse eUniverse) override
+    {
+        switch (eUniverse)
+        {
+        case k_EUniverseInvalid: return "Invalid";
+        case k_EUniversePublic: return "Public";
+        case k_EUniverseBeta: return "Beta";
+        case k_EUniverseInternal: return "Internal";
+        case k_EUniverseDev: return "Dev";
+        default: return "Unknown";
+        }
+    }
+    void* GetISteamBilling(HSteamUser, HSteamPipe, const char*) override { return nullptr; }
+    ISteamContentServer* GetISteamContentServer(HSteamUser, HSteamPipe, const char*) override { return nullptr; }
+};
+
+// SteamClient007, 22 slots: the first with the generic accessor; CreateLocalUser still names no
+// account type.
+class CSteamClient007 final : public CSteamClientMethods<ISteamClient007>
+{
+public:
+    HSteamUser CreateLocalUser(HSteamPipe* phSteamPipe) override { return CreateSessionUser(phSteamPipe, k_EAccountTypeGameServer); }
+    ISteamContentServer* GetISteamContentServer(HSteamUser, HSteamPipe, const char*) override { return nullptr; }
+};
+
+// SteamClient023, the layout of ISteamClient: the one where SetLocalIPBinding takes an address.
+class CSteamClient final : public CSteamClientMethods<ISteamClient>
+{
+public:
+    void SetLocalIPBinding(const SteamIPAddress_t&, uint16) override {}
+};
+
+// Plain objects with nothing to construct. 008 to 022 are the template alone, each instantiated
+// for its own class: 009 has the game server stats where 008 has the apps, 011 the master server
+// updater where 012 has the matchmaking servers, 018 to 021 the game search before RunFrame, 021
+// neither the unified messages nor the app list, and 022 the music remote that 023 dropped.
+CSteamClient006 g_client006;
+CSteamClient007 g_client007;
+CSteamClientMethods<ISteamClient008> g_client008;
+CSteamClientMethods<ISteamClient009> g_client009;
+CSteamClientMethods<ISteamClient010> g_client010;
+CSteamClientMethods<ISteamClient011> g_client011;
+CSteamClientMethods<ISteamClient012> g_client012;
+CSteamClientMethods<ISteamClient013> g_client013;
+CSteamClientMethods<ISteamClient014> g_client014;
+CSteamClientMethods<ISteamClient015> g_client015;
+CSteamClientMethods<ISteamClient016> g_client016;
+CSteamClientMethods<ISteamClient017> g_client017;
+CSteamClientMethods<ISteamClient018> g_client018;
+CSteamClientMethods<ISteamClient019> g_client019;
+CSteamClientMethods<ISteamClient020> g_client020;
+CSteamClientMethods<ISteamClient021> g_client021;
+CSteamClientMethods<ISteamClient022> g_client022;
+CSteamClient g_client;    // 023
+
+// The client object with the vtable of the version asked for.
+void* ClientFor(const char* pchVersion)
+{
+    switch (InterfaceNumber(pchVersion, "SteamClient"))
+    {
+    case 6: return &g_client006;
+    case 7: return &g_client007;
+    case 8: return &g_client008;
+    case 9: return &g_client009;
+    case 10: return &g_client010;
+    case 11: return &g_client011;
+    case 12: return &g_client012;
+    case 13: return &g_client013;
+    case 14: return &g_client014;
+    case 15: return &g_client015;
+    case 16: return &g_client016;
+    case 17: return &g_client017;
+    case 18: return &g_client018;
+    case 19: return &g_client019;
+    case 20: return &g_client020;
+    case 21: return &g_client021;
+    case 22: return &g_client022;
+    case 23: return &g_client;
+    default: return nullptr;
+    }
+}
 
 } // namespace
 
@@ -905,8 +1330,13 @@ CSteamClient g_client;
 TINYSTEAM_EXPORT void* CreateInterface(const char* pchVersion, int* pReturnCode)
 {
     void* result = nullptr;
-    if (TinySteam_AbiVersion() == TINYSTEAM_ABI_VERSION && IsSteamClientVersion(pchVersion))
-        result = &g_client;
+    if (TinySteam_AbiVersion() == TINYSTEAM_ABI_VERSION)
+    {
+        if (IsSteamClientVersion(pchVersion))
+            result = ClientFor(pchVersion);
+        else if (IsMasterServerUpdaterVersion(pchVersion))
+            result = &g_masterServerUpdater;
+    }
 
     LogInterfaceRequest(pchVersion, result != nullptr);
 
@@ -960,7 +1390,7 @@ TINYSTEAM_EXPORT void Steam_NotifyMissingInterface(HSteamPipe hSteamPipe, const 
 // Whether CreateInterface above knows the name.
 TINYSTEAM_EXPORT int Steam_IsKnownInterface(const char* pchVersion)
 {
-    return IsSteamClientVersion(pchVersion) ? 1 : 0;
+    return IsSteamClientVersion(pchVersion) || IsMasterServerUpdaterVersion(pchVersion) ? 1 : 0;
 }
 
 namespace
