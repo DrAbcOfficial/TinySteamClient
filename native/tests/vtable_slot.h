@@ -1,0 +1,63 @@
+// vtable_slot.h - the vtable slot a pointer to a virtual member function names, on the compilers
+// the library and its checks are built with.
+//
+// Shared by tests/layout_check.cpp and tests/steamworks_check.cpp.
+
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+
+// A pointer to a virtual member function, as bytes.
+struct Encoding
+{
+    uintptr_t word[2];
+};
+
+template<class R, class C, class... A>
+Encoding encode(R (C::*method)(A...))
+{
+    static_assert(sizeof(method) <= sizeof(Encoding), "a pointer to a member function is larger than expected");
+    Encoding encoding = {{0, 0}};
+    std::memcpy(&encoding, &method, sizeof(method));
+    return encoding;
+}
+
+// The vtable slot that a pointer to a virtual member function names, or noSlot. The Itanium C++
+// ABI (GCC, Clang) keeps the byte offset into the vtable in the pointer, plus one. MSVC keeps the
+// address of a thunk instead, and its jump tells the slot: "mov rax,[rcx]; jmp [rax+slot*8]" on x64
+// (48 8B 01 FF ..) and "mov eax,[ecx]; jmp [eax+slot*4]" on x86 (8B 01 FF ..), where the pointer
+// is the four bytes of that address and nothing else.
+const size_t noSlot = static_cast<size_t>(-1);
+
+inline size_t slot(const Encoding& encoding)
+{
+#if defined(_MSC_VER)
+    if (encoding.word[0] == 0)
+        return noSlot;
+
+    const auto* code = reinterpret_cast<const unsigned char*>(encoding.word[0]);
+    int jump = 0;
+    if (code[0] == 0x48 && code[1] == 0x8B && code[2] == 0x01 && code[3] == 0xFF)
+        jump = 4;    // x64: mov rax,[rcx]; jmp ...
+    else if (code[0] == 0x8B && code[1] == 0x01 && code[2] == 0xFF)
+        jump = 3;    // x86: mov eax,[ecx]; jmp ...
+    else
+        return noSlot;
+
+    if (code[jump] == 0x20)  // jmp [rax]
+        return 0;
+    if (code[jump] == 0x60)  // jmp [rax+disp8]
+        return static_cast<signed char>(code[jump + 1]) / sizeof(void*);
+    if (code[jump] == 0xA0)  // jmp [rax+disp32]
+        return static_cast<int32_t>(code[jump + 1] | code[jump + 2] << 8 | code[jump + 3] << 16 | code[jump + 4] << 24) / sizeof(void*);
+    return noSlot;
+#elif defined(__GNUG__) || defined(__clang__)
+    if (encoding.word[0] % sizeof(void*) != 1)
+        return noSlot;
+    return (encoding.word[0] - 1) / sizeof(void*);
+#else
+    return noSlot;
+#endif
+}

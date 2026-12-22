@@ -7,7 +7,7 @@ cmake_minimum_required(VERSION 3.21)
 #
 # A subproject of the root CMakeLists.txt, whose tinysteam_core target runs the publish and hands it
 # this target's object file. Configured on its own (cmake -S native), it builds just the wrapper
-# object and, given the SDK, the check below:
+# object, the check of the vtable layouts, and, given the SDK, the check against its headers:
 #
 #   TINYSTEAM_SDK_DIR    optional: the real Steamworks SDK, the directory that holds steam/. It adds
 #                        the tinysteam_steamworks_check target, which holds include/steamworks.h
@@ -67,13 +67,22 @@ else()
   target_compile_options(tinysteam_client PRIVATE -Wall -Wextra -fno-rtti)
 endif()
 
+# Prove that every interface class of include/steamworks.h has each method in the vtable slot
+# the real client has it: tests/layouts.h names them. With every build and on every platform; needs
+# nothing but a C++ compiler.
+#   ctest --test-dir <build> -C Release -R layout --output-on-failure
+add_executable(tinysteam_layout_check tests/layout_check.cpp)
+target_compile_features(tinysteam_layout_check PRIVATE cxx_std_17)
+target_include_directories(tinysteam_layout_check PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+enable_testing()
+add_test(NAME layout_check COMMAND tinysteam_layout_check)
+
 # Given the real SDK, prove that include/steamworks.h states the SDK's declarations.
 if(TINYSTEAM_SDK_DIR)
   add_executable(tinysteam_steamworks_check tests/steamworks_check.cpp)
   target_compile_features(tinysteam_steamworks_check PRIVATE cxx_std_17)
   target_include_directories(tinysteam_steamworks_check SYSTEM PRIVATE "${TINYSTEAM_SDK_DIR}")
   target_include_directories(tinysteam_steamworks_check PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
-  # ctest --test-dir <build> -R steamworks, with the SDK's directory configured in.
-  enable_testing()
+  # ctest --test-dir <build> -C Release -R steamworks, with the SDK's directory configured in.
   add_test(NAME steamworks_check COMMAND tinysteam_steamworks_check)
 endif()

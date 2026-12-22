@@ -187,11 +187,10 @@ else()
   set(TINYSTEAM_CLIENT_BINARY "steamclient.so")
 endif()
 
-# With the real SDK configured in, native/ adds the check that holds include/steamworks.h against it.
-if(TINYSTEAM_SDK_DIR)
-  enable_testing()
-endif()
-
+# native/ adds the check that holds the interface classes of include/steamworks.h against their vtable
+# layouts, and, with the real SDK configured in, the one that holds the header against the SDK's
+# headers: ctest --test-dir build -C Release --output-on-failure
+enable_testing()
 add_subdirectory(native)
 
 # The wrapper's object file goes to the publish, which links it into the library together with the

@@ -6,12 +6,18 @@
 // time. The layout of the value types, every enumerator and the interface version names are
 // compared as well. The program lists what differs and fails if anything does; printing one line
 // means the two agree.
+//
+// The method lists and the reader of vtable slots are shared with layout_check.cpp, which needs no
+// SDK: the lists are the vtables of the real client, and here the SDK is held against them.
 
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <type_traits>
+
+#include "layouts.h"
+#include "vtable_slot.h"
 
 // STEAM_API_NODLL leaves out dllimport and opens the methods the SDK keeps protected, so that
 // pointers to them can be taken.
@@ -85,54 +91,12 @@ auto shape(R (C::*method)(A...)) -> List<typename Shape<R>::type, typename Shape
     static_assert(std::is_same_v<decltype(shape(&::Interface::Method)), decltype(shape(&hand::Interface::Method))>, \
                   #Interface "::" #Method " is not declared as in the SDK");
 
-// Every method of an interface, in the order the SDK declares it.
-#define ISTEAMUTILS_METHODS(X) \
-    X(GetSecondsSinceAppActive) X(GetSecondsSinceComputerActive) X(GetConnectedUniverse) X(GetServerRealTime) \
-    X(GetIPCountry) X(GetImageSize) X(GetImageRGBA) X(GetCurrentBatteryPower) X(GetAppID) \
-    X(SetOverlayNotificationPosition) X(IsAPICallCompleted) X(GetAPICallFailureReason) X(GetAPICallResult) \
-    X(RunFrame) X(GetIPCCallCount) X(SetWarningMessageHook) X(IsOverlayEnabled) X(BOverlayNeedsPresent) \
-    X(CheckFileSignature) X(ShowGamepadTextInput) X(GetEnteredGamepadTextLength) X(GetEnteredGamepadTextInput) \
-    X(GetSteamUILanguage) X(IsSteamRunningInVR) X(SetOverlayNotificationInset) X(IsSteamInBigPictureMode) \
-    X(StartVRDashboard) X(IsVRHeadsetStreamingEnabled) X(SetVRHeadsetStreamingEnabled) X(IsSteamChinaLauncher) \
-    X(InitFilterText) X(FilterText) X(GetIPv6ConnectivityState) X(ShowFloatingGamepadTextInput) \
-    X(SetGameLauncherMode) X(DismissFloatingGamepadTextInput) X(DismissGamepadTextInput) \
-    X(IsRunningOnSteamHardware) X(GetSteamHardwareDefaultConfig) X(IsRunningUnderProton)
-
-#define ISTEAMGAMESERVER_METHODS(X) \
-    X(InitGameServer) X(SetProduct) X(SetGameDescription) X(SetModDir) X(SetDedicatedServer) \
-    X(LogOn) X(LogOnAnonymous) X(LogOff) X(BLoggedOn) X(BSecure) X(GetSteamID) X(WasRestartRequested) \
-    X(SetMaxPlayerCount) X(SetBotPlayerCount) X(SetServerName) X(SetMapName) X(SetPasswordProtected) \
-    X(SetSpectatorPort) X(SetSpectatorServerName) X(ClearAllKeyValues) X(SetKeyValue) X(SetGameTags) \
-    X(SetGameData) X(SetRegion) X(SetAdvertiseServerActive) X(GetAuthSessionTicket) X(BeginAuthSession) \
-    X(EndAuthSession) X(CancelAuthTicket) X(UserHasLicenseForApp) X(RequestUserGroupStatus) \
-    X(GetGameplayStats) X(GetServerReputation) X(GetPublicIP) X(HandleIncomingPacket) X(GetNextOutgoingPacket) \
-    X(AssociateWithClan) X(ComputeNewPlayerCompatibility) X(SendUserConnectAndAuthenticate_DEPRECATED) \
-    X(CreateUnauthenticatedUserConnection) X(SendUserDisconnect_DEPRECATED) X(BUpdateUserData) \
-    X(SetMasterServerHeartbeatInterval_DEPRECATED) X(ForceMasterServerHeartbeat_DEPRECATED)
-
-// SteamGameServer016, in the order steamclient64.dll serves it: the first 36 of SteamGameServer015,
-// then three of its own. No public SDK declares it, so the list is its own reference below.
-#define ISTEAMGAMESERVER016_METHODS(X) \
-    X(InitGameServer) X(SetProduct) X(SetGameDescription) X(SetModDir) X(SetDedicatedServer) \
-    X(LogOn) X(LogOnAnonymous) X(LogOff) X(BLoggedOn) X(BSecure) X(GetSteamID) X(WasRestartRequested) \
-    X(SetMaxPlayerCount) X(SetBotPlayerCount) X(SetServerName) X(SetMapName) X(SetPasswordProtected) \
-    X(SetSpectatorPort) X(SetSpectatorServerName) X(ClearAllKeyValues) X(SetKeyValue) X(SetGameTags) \
-    X(SetGameData) X(SetRegion) X(SetAdvertiseServerActive) X(GetAuthSessionTicket) X(BeginAuthSession) \
-    X(EndAuthSession) X(CancelAuthTicket) X(UserHasLicenseForApp) X(RequestUserGroupStatus) \
-    X(GetGameplayStats) X(GetServerReputation) X(GetPublicIP) X(HandleIncomingPacket) X(GetNextOutgoingPacket) \
-    X(RestrictPlayersToSteamClan) X(CreateUnauthenticatedUserConnection) X(BUpdateUserData)
-
-#define ISTEAMCLIENT_METHODS(X) \
-    X(CreateSteamPipe) X(BReleaseSteamPipe) X(ConnectToGlobalUser) X(CreateLocalUser) X(ReleaseUser) \
-    X(GetISteamUser) X(GetISteamGameServer) X(SetLocalIPBinding) X(GetISteamFriends) X(GetISteamUtils) \
-    X(GetISteamMatchmaking) X(GetISteamMatchmakingServers) X(GetISteamGenericInterface) X(GetISteamUserStats) \
-    X(GetISteamGameServerStats) X(GetISteamApps) X(GetISteamNetworking) X(GetISteamRemoteStorage) \
-    X(GetISteamScreenshots) X(RunFrame) X(GetIPCCallCount) X(SetWarningMessageHook) X(BShutdownIfAllPipesClosed) \
-    X(GetISteamHTTP) X(GetISteamController) X(GetISteamUGC) X(GetISteamMusic) X(GetISteamHTMLSurface) \
-    X(DEPRECATED_Set_SteamAPI_CPostAPIResultInProcess) X(DEPRECATED_Remove_SteamAPI_CPostAPIResultInProcess) \
-    X(Set_SteamAPI_CCheckCallbackRegisteredInProcess) X(GetISteamInventory) X(GetISteamVideo) \
-    X(GetISteamParentalSettings) X(GetISteamInput) X(GetISteamParties) X(GetISteamRemotePlay) \
-    X(DestroyAllInterfaces)
+// The method lists of layouts.h are the order the SDK declares these three in - which the check
+// below shows for every slot - and the order of 016, which no SDK declares.
+#define ISTEAMUTILS_METHODS TINYSTEAM_ISTEAMUTILS_METHODS
+#define ISTEAMGAMESERVER_METHODS TINYSTEAM_ISTEAMGAMESERVER_METHODS
+#define ISTEAMGAMESERVER016_METHODS TINYSTEAM_ISTEAMGAMESERVER016_METHODS
+#define ISTEAMCLIENT_METHODS TINYSTEAM_ISTEAMCLIENT_METHODS
 
 #define UTILS(Method) AGREE(ISteamUtils, Method)
 #define GAME_SERVER(Method) AGREE(ISteamGameServer, Method)
@@ -140,21 +104,6 @@ auto shape(R (C::*method)(A...)) -> List<typename Shape<R>::type, typename Shape
 ISTEAMUTILS_METHODS(UTILS)
 ISTEAMGAMESERVER_METHODS(GAME_SERVER)
 ISTEAMCLIENT_METHODS(CLIENT)
-
-// A pointer to a virtual member function, as bytes.
-struct Encoding
-{
-    uintptr_t word[2];
-};
-
-template<class R, class C, class... A>
-Encoding encode(R (C::*method)(A...))
-{
-    static_assert(sizeof(method) <= sizeof(Encoding), "a pointer to a member function is larger than expected");
-    Encoding encoding = {{0, 0}};
-    std::memcpy(&encoding, &method, sizeof(method));
-    return encoding;
-}
 
 // One method more than the interface has: its slot is the number of the interface's own methods.
 struct UtilsEndSdk : ::ISteamUtils { virtual void end() = 0; };
@@ -189,44 +138,6 @@ const char* const gameServer016Names[] = { ISTEAMGAMESERVER016_METHODS(NAME) };
 const Encoding clientSdk[] = { ISTEAMCLIENT_METHODS(CLIENT_SDK) };
 const Encoding clientHand[] = { ISTEAMCLIENT_METHODS(CLIENT_HAND) };
 const char* const clientNames[] = { ISTEAMCLIENT_METHODS(NAME) };
-
-// The vtable slot that a pointer to a virtual member function names, or noSlot. The Itanium C++
-// ABI (GCC, Clang) keeps the byte offset into the vtable in the pointer, plus one. MSVC keeps the
-// address of a thunk instead, and its jump tells the slot: "mov rax,[rcx]; jmp [rax+slot*8]" on x64
-// (48 8B 01 FF ..) and "mov eax,[ecx]; jmp [eax+slot*4]" on x86 (8B 01 FF ..), where the pointer
-// is the four bytes of that address and nothing else.
-const size_t noSlot = static_cast<size_t>(-1);
-
-size_t slot(const Encoding& encoding)
-{
-#if defined(_MSC_VER)
-    if (encoding.word[0] == 0)
-        return noSlot;
-
-    const auto* code = reinterpret_cast<const unsigned char*>(encoding.word[0]);
-    int jump = 0;
-    if (code[0] == 0x48 && code[1] == 0x8B && code[2] == 0x01 && code[3] == 0xFF)
-        jump = 4;    // x64: mov rax,[rcx]; jmp ...
-    else if (code[0] == 0x8B && code[1] == 0x01 && code[2] == 0xFF)
-        jump = 3;    // x86: mov eax,[ecx]; jmp ...
-    else
-        return noSlot;
-
-    if (code[jump] == 0x20)  // jmp [rax]
-        return 0;
-    if (code[jump] == 0x60)  // jmp [rax+disp8]
-        return static_cast<signed char>(code[jump + 1]) / sizeof(void*);
-    if (code[jump] == 0xA0)  // jmp [rax+disp32]
-        return static_cast<int32_t>(code[jump + 1] | code[jump + 2] << 8 | code[jump + 3] << 16 | code[jump + 4] << 24) / sizeof(void*);
-    return noSlot;
-#elif defined(__GNUG__) || defined(__clang__)
-    if (encoding.word[0] % sizeof(void*) != 1)
-        return noSlot;
-    return (encoding.word[0] - 1) / sizeof(void*);
-#else
-    return noSlot;
-#endif
-}
 
 template<size_t N>
 bool checkInterface(const char* interface, const char* const (&names)[N], const Encoding (&sdk)[N],

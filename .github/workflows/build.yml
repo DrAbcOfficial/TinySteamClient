@@ -1,7 +1,7 @@
 name: build
 
-# Every push and pull request builds the three main targets and runs the core's checks. The release
-# workflow builds all seven on a tag.
+# Every push and pull request builds the three main targets, runs the core's checks and holds the
+# interface classes against their vtable layouts. The release workflow builds all seven on a tag.
 
 on:
   push:
@@ -69,3 +69,8 @@ jobs:
       - name: Build
         shell: bash
         run: cmake --build build --config Release --parallel
+
+      # The compilers of the three targets name vtable slots two different ways; both are read.
+      - name: Layout check
+        shell: bash
+        run: ctest --test-dir build -C Release --output-on-failure
