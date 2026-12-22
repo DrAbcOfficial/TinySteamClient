@@ -19,7 +19,7 @@
 
 #include "steamworks.h"
 
-#if defined(_WIN32)
+#ifdef _WIN32
 #include <windows.h>
 #else
 #include <dlfcn.h>
@@ -81,7 +81,7 @@ int InterfaceNumber(const char* version, const char* name)
         || digits[2] < '0' || digits[2] > '9' || digits[3] != '\0')
         return -1;
 
-    return (digits[0] - '0') * 100 + (digits[1] - '0') * 10 + digits[2] - '0';
+    return ((digits[0] - '0') * 100) + ((digits[1] - '0') * 10) + (digits[2] - '0');
 }
 
 bool IsInterfaceVersion(const char* version, const char* name, int oldest, int newest)
@@ -108,7 +108,7 @@ bool IsMasterServerUpdaterVersion(const char* version)
 void LogInterfaceRequest(const char* version, bool served)
 {
     char line[160];
-    std::snprintf(line, sizeof line, "shim asks for \"%s\": %s", version != nullptr ? version : "(null)",
+    (void)std::snprintf(line, sizeof line, "shim asks for \"%s\": %s", version != nullptr ? version : "(null)",
         served ? "served" : "not available");
     TinySteam_Log(line);
 }
@@ -240,7 +240,7 @@ SteamIPAddress_t PublicIP()
     static_assert(sizeof(SteamIPAddress_t) == sizeof(TinySteamIPAddress), "TinySteamIPAddress must mirror SteamIPAddress_t");
     static_assert(offsetof(SteamIPAddress_t, m_eType) == offsetof(TinySteamIPAddress, type), "TinySteamIPAddress must mirror SteamIPAddress_t");
 
-    SteamIPAddress_t address;
+    SteamIPAddress_t address{};
     TinySteam_GS_GetPublicIP(reinterpret_cast<TinySteamIPAddress*>(&address));
     return address;
 }
@@ -445,7 +445,7 @@ public:
 bool SetServerType(AppId_t nGameAppId, uint32 unServerFlags, uint32 unGameIP, uint16 unGamePort,
     uint16 unSpectatorPort, uint16 usQueryPort, const char* pchGameDir, const char* pchVersion, bool bLANMode)
 {
-    const uint32_t flags = bLANMode ? ((unServerFlags & ~0x02u) | 0x20u) : (unServerFlags & ~0x20u);
+    const uint32_t flags = bLANMode ? ((unServerFlags & ~0x02U) | 0x20U) : (unServerFlags & ~0x20U);
     if (TinySteam_GS_InitGameServer(unGameIP, unGamePort, usQueryPort, flags, nGameAppId, pchVersion) == 0)
         return false;
 
@@ -467,6 +467,9 @@ bool SetServerStatus(int, int, int cBotPlayers, const char* pchServerName, const
     return true;
 }
 
+// None of the game server templates and classes up to 004 says override, for the reason the
+// comments give: what a version does not declare sits behind the last slot of its vtable.
+// NOLINTBEGIN(modernize-use-override,cppcoreguidelines-explicit-virtual-functions)
 // The class itself, with SendUserConnectAndAuthenticate and BSetServerType as SteamGameServer005
 // to 010 declare them, the one form of each those classes have. 004 declares others under the same
 // names, and 002 and 003 none: so the two stand where the class declares just these.
@@ -678,6 +681,7 @@ public:
             pchGameDir, pchVersion, bLANMode);
     }
 };
+// NOLINTEND(modernize-use-override,cppcoreguidelines-explicit-virtual-functions)
 
 // SteamGameServer005 (and 006, which has the same vtable), 007, 008, 009 and 010 are the methods
 // of the template above and nothing else, each in the vtable of its own.
@@ -872,7 +876,7 @@ public:
     bool GetHTTPDownloadProgressPct(HTTPRequestHandle, float* pflPercentOut) override
     {
         if (pflPercentOut)
-            *pflPercentOut = 0.0f;
+            *pflPercentOut = 0.0F;
         return false;
     }
     bool SetHTTPRequestRawPostBody(HTTPRequestHandle, const char*, uint8*, uint32) override { return false; }
@@ -975,7 +979,7 @@ public:
     bool GetUserStat(CSteamID, const char*, float* pData) override
     {
         if (pData)
-            *pData = 0.0f;
+            *pData = 0.0F;
         return false;
     }
     bool GetUserAchievement(CSteamID, const char*, bool* pbAchieved) override
@@ -1125,6 +1129,8 @@ void ReleaseSessionUser(HSteamPipe hSteamPipe, HSteamUser hUser)
 // What SteamClient008 to 023 declare alike, written once for each of their classes: the pipe and
 // the user, and the accessors with the signature every version gives them. As with the game
 // servers, a class that does not declare one of these never reaches it through its vtable.
+// That is why none of them says override: each version declares its own subset.
+// NOLINTBEGIN(modernize-use-override,cppcoreguidelines-explicit-virtual-functions)
 template<class Interface>
 class CSteamClientMethods : public Interface
 {
@@ -1241,6 +1247,7 @@ public:
     void Set_SteamAPI_CCheckCallbackRegisteredInProcess(SteamAPI_CheckCallbackRegistered_t) {}
     void DestroyAllInterfaces() {}
 };
+// NOLINTEND(modernize-use-override,cppcoreguidelines-explicit-virtual-functions)
 
 // SteamClient006, 21 slots: the user of a running Steam client, the VAC and billing interfaces
 // of the time, and CreateLocalUser without an account type - which the real client gives the
@@ -1343,7 +1350,7 @@ void* ClientFor(const char* pchVersion)
 // The exports steam_api64.dll / libsteam_api.so resolve from steamclient
 // ---------------------------------------------------------------------------------------
 
-#if defined(_WIN32)
+#ifdef _WIN32
 #define TINYSTEAM_EXPORT extern "C" __declspec(dllexport)
 #else
 #define TINYSTEAM_EXPORT extern "C" __attribute__((visibility("default")))
@@ -1404,7 +1411,7 @@ TINYSTEAM_EXPORT void Steam_ReleaseThreadLocalMemory() {}
 TINYSTEAM_EXPORT void Steam_NotifyMissingInterface(HSteamPipe hSteamPipe, const char* pchVersionToService)
 {
     char line[160];
-    std::snprintf(line, sizeof line, "shim reports \"%s\" missing on pipe %d",
+    (void)std::snprintf(line, sizeof line, "shim reports \"%s\" missing on pipe %d",
         pchVersionToService != nullptr ? pchVersionToService : "(null)", hSteamPipe);
     TinySteam_Log(line);
 }
@@ -1425,12 +1432,12 @@ namespace
 // value, leaves the module unpinned for hosts that never unload a library.
 struct ModulePin
 {
-    ModulePin()
+    ModulePin() noexcept
     {
         if (PinningDisabled())
             return;
 
-#if defined(_WIN32)
+#ifdef _WIN32
         // The address alone identifies the module; no name lookup is involved.
         HMODULE self = nullptr;
         GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
@@ -1445,7 +1452,7 @@ struct ModulePin
 
     static bool PinningDisabled()
     {
-#if defined(_WIN32)
+#ifdef _WIN32
         // The return value is the length of the value: non-zero for any non-empty one, whatever
         // fits into the buffer.
         char value[2];

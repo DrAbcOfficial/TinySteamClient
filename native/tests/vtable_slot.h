@@ -3,7 +3,8 @@
 //
 // Shared by tests/layout_check.cpp and tests/steamworks_check.cpp.
 
-#pragma once
+#ifndef TINYSTEAM_VTABLE_SLOT_H
+#define TINYSTEAM_VTABLE_SLOT_H
 
 #include <cstddef>
 #include <cstdint>
@@ -16,7 +17,7 @@ struct Encoding
 };
 
 template<class R, class C, class... A>
-Encoding encode(R (C::*method)(A...))
+Encoding encode(R (C::*method)(A...)) noexcept
 {
     static_assert(sizeof(method) <= sizeof(Encoding), "a pointer to a member function is larger than expected");
     Encoding encoding = {{0, 0}};
@@ -33,7 +34,7 @@ const size_t noSlot = static_cast<size_t>(-1);
 
 inline size_t slot(const Encoding& encoding)
 {
-#if defined(_MSC_VER)
+#ifdef _MSC_VER
     if (encoding.word[0] == 0)
         return noSlot;
 
@@ -61,3 +62,5 @@ inline size_t slot(const Encoding& encoding)
     return noSlot;
 #endif
 }
+
+#endif

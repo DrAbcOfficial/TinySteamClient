@@ -213,12 +213,12 @@ bool checkGameServer016()
 }
 
 // The value types: size, alignment, members, and being passed around by plain copy.
-static_assert(std::is_same_v<hand::HSteamPipe, ::HSteamPipe> && std::is_same_v<hand::HSteamUser, ::HSteamUser>
-              && std::is_same_v<hand::AppId_t, ::AppId_t> && std::is_same_v<hand::HAuthTicket, ::HAuthTicket>
-              && std::is_same_v<hand::SteamAPICall_t, ::SteamAPICall_t>, "the handles are not of the SDK's types");
+static_assert(std::conjunction_v<std::is_same<hand::HSteamPipe, ::HSteamPipe>, std::is_same<hand::HSteamUser, ::HSteamUser>,
+              std::is_same<hand::AppId_t, ::AppId_t>, std::is_same<hand::HAuthTicket, ::HAuthTicket>,
+              std::is_same<hand::SteamAPICall_t, ::SteamAPICall_t>>, "the handles are not of the SDK's types");
 
-static_assert(std::is_same_v<hand::SteamAPIWarningMessageHook_t, ::SteamAPIWarningMessageHook_t>
-              && std::is_same_v<hand::SteamAPI_CheckCallbackRegistered_t, ::SteamAPI_CheckCallbackRegistered_t>,
+static_assert(std::conjunction_v<std::is_same<hand::SteamAPIWarningMessageHook_t, ::SteamAPIWarningMessageHook_t>,
+              std::is_same<hand::SteamAPI_CheckCallbackRegistered_t, ::SteamAPI_CheckCallbackRegistered_t>>,
               "the function pointer types are not the SDK's");
 
 static_assert(sizeof(hand::CSteamID) == sizeof(::CSteamID) && alignof(hand::CSteamID) == alignof(::CSteamID)

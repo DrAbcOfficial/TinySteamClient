@@ -15,6 +15,9 @@
 #ifndef TINYSTEAM_H
 #define TINYSTEAM_H
 
+/* Plain C as much as C++: the C++ spellings clang-tidy would put in place of the C ones below have
+   no room here. */
+/* NOLINTBEGIN(modernize-deprecated-headers,modernize-use-using) */
 #include <stdint.h>
 
 /* TINYSTEAM_STATIC: the core is linked into the library, so its functions are neither imported
@@ -29,7 +32,7 @@
 #define TINYSTEAM_CONV
 #endif
 
-#if defined(TINYSTEAM_STATIC)
+#ifdef TINYSTEAM_STATIC
 #define TINYSTEAM_API
 #elif defined(_WIN32)
 #if defined(TINYSTEAM_CORE_EXPORTS)
@@ -185,5 +188,7 @@ TINYSTEAM_API const char* TINYSTEAM_CONV TinySteam_Utils_GetSteamUILanguage(void
 #ifdef __cplusplus
 }
 #endif
+
+/* NOLINTEND(modernize-deprecated-headers,modernize-use-using) */
 
 #endif
