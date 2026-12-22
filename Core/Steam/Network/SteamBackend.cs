@@ -42,7 +42,7 @@ internal sealed class SteamBackend : ClientMsgHandler
     /// <summary>TINYSTEAM_CONNECT_TIMEOUT: how long SteamKit may take to connect to a CM.</summary>
     private static readonly int s_connectTimeoutSeconds = Math.Clamp(Runtime.GetEnvInt("TINYSTEAM_CONNECT_TIMEOUT", 10), 1, 120);
 
-    private static readonly int[] RetryDelaySeconds = [2, 5, 15, 30, 60, 120, 300];
+    private static readonly int[] s_retryDelaySeconds = [2, 5, 15, 30, 60, 120, 300];
 
     /// <summary>TINYSTEAM_RETRY_MAX: the longest wait between two attempts; the sequence above is cut off there.</summary>
     private static readonly int s_retryMaxSeconds = Math.Clamp(Runtime.GetEnvInt("TINYSTEAM_RETRY_MAX", 300), 1, 3600);
@@ -59,66 +59,66 @@ internal sealed class SteamBackend : ClientMsgHandler
     /// <summary>TINYSTEAM_TRACE_MSGS=1 logs every message Steam sends, for investigating protocol questions.</summary>
     private static readonly bool s_traceMessages = Runtime.GetEnvInt("TINYSTEAM_TRACE_MSGS", 0) != 0;
 
-    private readonly GameServerSession owner;
-    private readonly uint appId;
-    private readonly SteamClient client;
-    private readonly SteamGameServer gameServer;
-    private readonly CmServerList serverList = CmServerList.Instance;
-    private readonly Action<string, string>? logListener;
-    private readonly BlockingCollection<Action> inbox = [];
-    private readonly Lock startLock = new();
-    private Thread? thread;
-    private volatile bool stopping;
-    private volatile bool wantLogOn;
-    private volatile bool retryRequested;
+    private readonly GameServerSession _owner;
+    private readonly uint _appId;
+    private readonly SteamClient _client;
+    private readonly SteamGameServer _gameServer;
+    private readonly CmServerList _serverList = CmServerList.Instance;
+    private readonly Action<string, string>? _logListener;
+    private readonly BlockingCollection<Action> _inbox = [];
+    private readonly Lock _startLock = new();
+    private Thread? _thread;
+    private volatile bool _stopping;
+    private volatile bool _wantLogOn;
+    private volatile bool _retryRequested;
 
     /// <summary>How many pieces of work wait for the pump thread. The offline checks watch it: a
     /// backend that was never started keeps what the session hands it.</summary>
-    internal int PendingWork => inbox.Count;
+    internal int PendingWork => _inbox.Count;
 
     // Pump-thread state.
-    private Phase phase;
-    private ServerRecord? currentServer;
-    private int failures;
-    private long phaseEnteredAt;
-    private long retryAt;
-    private bool logOnPending;
+    private Phase _phase;
+    private ServerRecord? _currentServer;
+    private int _failures;
+    private long _phaseEnteredAt;
+    private long _retryAt;
+    private bool _logOnPending;
 
     /// <summary>
     /// Whether the attempt going on is settled with the engine already: one failed attempt is one
     /// SteamServerConnectFailure_t, however many of SteamKit's callbacks it ends in, and a logon
     /// that succeeded is not a failed attempt when its connection goes.
     /// </summary>
-    private bool attemptSettled;
+    private bool _attemptSettled;
 
     /// <summary>
     /// Steam refused the logon for good, by the real client's list (<see cref="IsFinalRefusal"/>):
     /// nothing more is tried until the engine asks for the logon again.
     /// </summary>
-    private bool gaveUp;
+    private bool _gaveUp;
 
     /// <summary>The tickets handed to BeginAuthSession that have not gone out yet.</summary>
-    private readonly List<CMsgAuthTicket> pendingTickets = [];
+    private readonly List<CMsgAuthTicket> _pendingTickets = [];
 
     /// <summary>Every app id the engine began a session for: every ClientAuthList names them all.</summary>
-    private readonly List<uint> authApps = [];
+    private readonly List<uint> _authApps = [];
 
     /// <summary>When the next ClientAuthList goes out, on the pump's clock; -1 while none waits.</summary>
-    private long authListDueAt = -1;
+    private long _authListDueAt = -1;
 
     /// <summary>message_sequence of the last ClientAuthList. The real client counts from one.</summary>
-    private uint authListSequence;
+    private uint _authListSequence;
 
     /// <summary>The highest ticket_sequence Steam has answered with, which the real client reports back as last_request_seq_from_server.</summary>
-    private uint lastAuthSequenceFromServer;
+    private uint _lastAuthSequenceFromServer;
 
     /// <summary>When the pump next looks for users Steam has not ruled on.</summary>
-    private long nextVerdictCheckAt;
+    private long _nextVerdictCheckAt;
 
     public SteamBackend(GameServerSession owner, uint appId)
     {
-        this.owner = owner;
-        this.appId = appId;
+        _owner = owner;
+        _appId = appId;
 
         // TCP only: no websocket upgrade and therefore no TLS stack to depend on. The CM list is
         // ours (CmServerList): SteamKit must not query the Web API itself, that would block the
@@ -129,20 +129,20 @@ internal sealed class SteamBackend : ClientMsgHandler
             .WithConnectionTimeout(TimeSpan.FromSeconds(s_connectTimeoutSeconds))
             .WithServerListProvider(CmServerList.Instance));
 
-        client = new SteamClient(configuration);
+        _client = new SteamClient(configuration);
         // A refresh that completes later installs its list through the inbox, on the pump thread.
-        serverList.Updated += OnServerListUpdated;
+        _serverList.Updated += OnServerListUpdated;
         // The constructor registers SteamKit's own handlers (SteamUser, SteamGameServer, ...).
-        gameServer = client.GetRequiredHandler<SteamGameServer>();
-        client.AddHandler(this);
+        _gameServer = _client.GetRequiredHandler<SteamGameServer>();
+        _client.AddHandler(this);
 
         if (Runtime.LoggingEnabled)
         {
             // SteamKit's log is process-wide: the listener has to go again when this backend stops,
             // or the next session logs every line twice.
             DebugLog.Enabled = true;
-            logListener = (category, message) => Runtime.Log($"[steamkit:{category}] {message}");
-            DebugLog.AddListener(logListener);
+            _logListener = (category, message) => Runtime.Log($"[steamkit:{category}] {message}");
+            DebugLog.AddListener(_logListener);
         }
 
         Runtime.Log($"Steam: connect timeout {s_connectTimeoutSeconds}s, connect budget {s_connectBudgetMilliseconds / 1000}s, logon budget {s_logOnBudgetMilliseconds / 1000}s, retry cap {s_retryMaxSeconds}s");
@@ -154,16 +154,16 @@ internal sealed class SteamBackend : ClientMsgHandler
 
     public void Start()
     {
-        lock (startLock)
+        lock (_startLock)
         {
-            if (thread != null)
+            if (_thread != null)
             {
                 return;
             }
 
-            stopping = false;
-            thread = new Thread(Run) { IsBackground = true, Name = "TinySteamClient pump" };
-            thread.Start();
+            _stopping = false;
+            _thread = new Thread(Run) { IsBackground = true, Name = "TinySteamClient pump" };
+            _thread.Start();
         }
 
         // Off the pump thread: the logon does not wait for this.
@@ -172,20 +172,20 @@ internal sealed class SteamBackend : ClientMsgHandler
 
     private void OnServerListUpdated()
     {
-        IReadOnlyCollection<ServerRecord> records = serverList.Current;
-        DateTime at = serverList.LastServerListRefresh;
+        IReadOnlyCollection<ServerRecord> records = _serverList.Current;
+        DateTime at = _serverList.LastServerListRefresh;
         // A refresh that lands after this backend stopped is dropped: the list itself is in the
         // provider every session shares, and the next one picks it up.
-        TrySubmit(() => client.Servers.ReplaceList(records, writeProvider: false, at));
+        TrySubmit(() => _client.Servers.ReplaceList(records, writeProvider: false, at));
     }
 
     public void SetWantLogOn(bool value)
     {
-        wantLogOn = value;
+        _wantLogOn = value;
         if (value)
         {
             // The timers belong to the pump thread: it picks this up on its next round.
-            retryRequested = true;
+            _retryRequested = true;
         }
     }
 
@@ -202,7 +202,7 @@ internal sealed class SteamBackend : ClientMsgHandler
     {
         try
         {
-            inbox.Add(work);
+            _inbox.Add(work);
             return true;
         }
         catch (InvalidOperationException)
@@ -243,7 +243,7 @@ internal sealed class SteamBackend : ClientMsgHandler
             {
                 Body = { SteamIdUser = new SteamID(user), SteamIdGroup = new SteamID(group) },
             };
-            client.Send(request);
+            _client.Send(request);
         });
     }
 
@@ -261,22 +261,22 @@ internal sealed class SteamBackend : ClientMsgHandler
     /// </summary>
     public void Shutdown()
     {
-        wantLogOn = false;
+        _wantLogOn = false;
 
         // Whatever becomes of the pump thread, this backend takes no more work: from here on
         // TrySubmit answers false. Done before the early return below as well, so that a backend
         // that was built but never started refuses work just the same.
-        inbox.CompleteAdding();
-        serverList.Updated -= OnServerListUpdated;
+        _inbox.CompleteAdding();
+        _serverList.Updated -= OnServerListUpdated;
 
-        Thread? worker = thread;
+        Thread? worker = _thread;
         if (worker == null)
         {
             return;
         }
 
-        stopping = true;
-        serverList.CancelRefresh();
+        _stopping = true;
+        _serverList.CancelRefresh();
         if (worker == Thread.CurrentThread)
         {
             return;
@@ -287,9 +287,9 @@ internal sealed class SteamBackend : ClientMsgHandler
         // make the engine wait out the connection attempt it is trying to abandon.
         worker.Join(TimeSpan.FromSeconds(2));
 
-        lock (startLock)
+        lock (_startLock)
         {
-            thread = null;
+            _thread = null;
         }
     }
 
@@ -301,12 +301,12 @@ internal sealed class SteamBackend : ClientMsgHandler
     {
         try
         {
-            while (!stopping)
+            while (!_stopping)
             {
                 bool worked = Drain();
                 try
                 {
-                    CallbackMsg? callback = client.GetCallback();
+                    CallbackMsg? callback = _client.GetCallback();
                     if (callback != null)
                     {
                         HandleCallback(callback);
@@ -339,32 +339,32 @@ internal sealed class SteamBackend : ClientMsgHandler
         }
         finally
         {
-            if (phase == Phase.LoggedOn || phase == Phase.LoggingOff)
+            if (_phase is Phase.LoggedOn or Phase.LoggingOff)
             {
                 // Give the logoff a moment to be acknowledged, as the real client does. When the
                 // engine already asked for a logoff, the request is out and only the reply is pending.
-                if (phase == Phase.LoggedOn)
+                if (_phase == Phase.LoggedOn)
                 {
-                    gameServer.LogOff();
+                    _gameServer.LogOff();
                 }
 
                 long deadline = Environment.TickCount64 + LogOffGraceMilliseconds;
-                while (phase != Phase.Idle && Environment.TickCount64 < deadline)
+                while (_phase != Phase.Idle && Environment.TickCount64 < deadline)
                 {
                     Thread.Sleep(20);
                     Drain();
                     CallbackMsg? callback;
-                    while ((callback = client.GetCallback()) != null)
+                    while ((callback = _client.GetCallback()) != null)
                     {
                         HandleCallback(callback);
                     }
                 }
             }
 
-            client.Disconnect();
-            if (logListener != null)
+            _client.Disconnect();
+            if (_logListener != null)
             {
-                DebugLog.RemoveListener(logListener);
+                DebugLog.RemoveListener(_logListener);
             }
 
             Runtime.Log("Steam pump stopped");
@@ -374,7 +374,7 @@ internal sealed class SteamBackend : ClientMsgHandler
     private bool Drain()
     {
         bool worked = false;
-        while (inbox.TryTake(out Action? action))
+        while (_inbox.TryTake(out Action? action))
         {
             try
             {
@@ -394,80 +394,80 @@ internal sealed class SteamBackend : ClientMsgHandler
     {
         long now = Environment.TickCount64;
 
-        if (retryRequested)
+        if (_retryRequested)
         {
             // A LogOn from the engine starts over, also after a refusal that was taken for good.
-            retryRequested = false;
-            retryAt = 0;
-            gaveUp = false;
+            _retryRequested = false;
+            _retryAt = 0;
+            _gaveUp = false;
         }
 
         // The real client's ten-second look for users Steam has not ruled on runs whatever the logon state is.
-        if (now >= nextVerdictCheckAt)
+        if (now >= _nextVerdictCheckAt)
         {
-            nextVerdictCheckAt = now + VerdictCheckMilliseconds;
-            owner.ReportStalledVerdicts();
+            _nextVerdictCheckAt = now + VerdictCheckMilliseconds;
+            _owner.ReportStalledVerdicts();
         }
 
-        if (!wantLogOn)
+        if (!_wantLogOn)
         {
-            switch (phase)
+            switch (_phase)
             {
                 case Phase.LoggedOn:
                     BeginLogOff();
                     break;
-                case Phase.LoggingOff when now - phaseEnteredAt > LogOffGraceMilliseconds:
+                case Phase.LoggingOff when now - _phaseEnteredAt > LogOffGraceMilliseconds:
                 case Phase.Connecting or Phase.Connected:
-                    client.Disconnect();
+                    _client.Disconnect();
                     break;
             }
 
             return;
         }
 
-        switch (phase)
+        switch (_phase)
         {
-            case Phase.LoggingOff when now - phaseEnteredAt > LogOffGraceMilliseconds:
+            case Phase.LoggingOff when now - _phaseEnteredAt > LogOffGraceMilliseconds:
                 // The engine logged on again before Steam had closed the connection of the logoff.
                 // It is closed here, as after any logoff, and the logon starts over.
-                client.Disconnect();
+                _client.Disconnect();
                 break;
 
-            case Phase.Idle when !gaveUp && now >= retryAt:
+            case Phase.Idle when !_gaveUp && now >= _retryAt:
                 BeginAttempt();
-                currentServer = PickServer();
-                Runtime.Log($"Steam: connecting{(currentServer != null ? " to " + ServerMemory.Describe(currentServer) : "")}");
-                client.Connect(currentServer);
-                phase = Phase.Connecting;
-                phaseEnteredAt = now;
+                _currentServer = PickServer();
+                Runtime.Log($"Steam: connecting{(_currentServer != null ? " to " + ServerMemory.Describe(_currentServer) : "")}");
+                _client.Connect(_currentServer);
+                _phase = Phase.Connecting;
+                _phaseEnteredAt = now;
                 break;
 
-            case Phase.Connecting when now - phaseEnteredAt > s_connectBudgetMilliseconds:
+            case Phase.Connecting when now - _phaseEnteredAt > s_connectBudgetMilliseconds:
                 // No CM was reached within the budget: a connection that did not come about.
                 ReportFailure(EResult.NoConnection);
-                client.Disconnect();
+                _client.Disconnect();
                 break;
 
-            case Phase.Connected when !gaveUp && !logOnPending && now >= retryAt:
+            case Phase.Connected when !_gaveUp && !_logOnPending && now >= _retryAt:
                 BeginLogOn();
                 break;
 
-            case Phase.Connected when logOnPending && now - phaseEnteredAt > s_logOnBudgetMilliseconds:
+            case Phase.Connected when _logOnPending && now - _phaseEnteredAt > s_logOnBudgetMilliseconds:
                 // Steam has not answered the logon within the budget. The attempt is given up on
                 // as one whose connection was lost.
                 ReportFailure(EResult.NoConnection);
-                client.Disconnect();
+                _client.Disconnect();
                 break;
 
             case Phase.LoggedOn:
-                if (owner.TakeHeartbeatRequest())
+                if (_owner.TakeHeartbeatRequest())
                 {
                     SendHeartbeat();
                 }
 
-                if (authListDueAt >= 0 && now >= authListDueAt)
+                if (_authListDueAt >= 0 && now >= _authListDueAt)
                 {
-                    authListDueAt = -1;
+                    _authListDueAt = -1;
                     SendAuthList();
                 }
 
@@ -477,10 +477,10 @@ internal sealed class SteamBackend : ClientMsgHandler
 
     private void BeginLogOn()
     {
-        Runtime.Log($"Steam: logging on anonymously for app {appId}");
-        logOnPending = true;
-        phaseEnteredAt = Environment.TickCount64;
-        gameServer.LogOnAnonymous(appId);
+        Runtime.Log($"Steam: logging on anonymously for app {_appId}");
+        _logOnPending = true;
+        _phaseEnteredAt = Environment.TickCount64;
+        _gameServer.LogOnAnonymous(_appId);
     }
 
     /// <summary>
@@ -491,11 +491,11 @@ internal sealed class SteamBackend : ClientMsgHandler
     /// <remarks>Apart from telling Steam, so that the checks can end a logon the way the pump does.</remarks>
     internal void BeginLogOff()
     {
-        logOnPending = false;
-        phase = Phase.LoggingOff;
-        phaseEnteredAt = Environment.TickCount64;
-        owner.OnLoggedOff(EResult.OK, engineAsked: true);
-        gameServer.LogOff();
+        _logOnPending = false;
+        _phase = Phase.LoggingOff;
+        _phaseEnteredAt = Environment.TickCount64;
+        _owner.OnLoggedOff(EResult.OK, engineAsked: true);
+        _gameServer.LogOff();
     }
 
     /// <summary>The next CM to try: one that has not failed recently, if the list offers any.</summary>
@@ -504,7 +504,7 @@ internal sealed class SteamBackend : ClientMsgHandler
         try
         {
             // In memory already, see CmServerList: this never waits on the network.
-            return ServerMemory.Pick(client.Servers.GetAllEndPoints());
+            return ServerMemory.Pick(_client.Servers.GetAllEndPoints());
         }
         catch (Exception e)
         {
@@ -521,27 +521,27 @@ internal sealed class SteamBackend : ClientMsgHandler
     /// <param name="failures">How many attempts have failed by now, the one being reported included.</param>
     internal static long RetryDelayMilliseconds(int failures)
     {
-        return Math.Min(RetryDelaySeconds[Math.Clamp(failures - 1, 0, RetryDelaySeconds.Length - 1)], s_retryMaxSeconds) * 1000L;
+        return Math.Min(s_retryDelaySeconds[Math.Clamp(failures - 1, 0, s_retryDelaySeconds.Length - 1)], s_retryMaxSeconds) * 1000L;
     }
 
     /// <param name="refused">Steam answered the logon with an error, so the server itself is fine.</param>
     private void ReportFailure(EResult result, bool refused = false)
     {
         // One attempt, one report: the disconnect that follows a refused logon is not a second one.
-        attemptSettled = true;
+        _attemptSettled = true;
 
         // The real client goes on trying after a connection that did not come about, and after
         // every refusal but those on its list; the engine hears of each failure as it happens.
-        gaveUp = refused && IsFinalRefusal(result, failures);
-        failures++;
-        if (currentServer != null && !refused)
+        _gaveUp = refused && IsFinalRefusal(result, _failures);
+        _failures++;
+        if (_currentServer != null && !refused)
         {
-            ServerMemory.MarkBad(currentServer);
+            ServerMemory.MarkBad(_currentServer);
         }
 
-        retryAt = Environment.TickCount64 + RetryDelayMilliseconds(failures);
-        owner.OnLogOnAttemptFailed(result, stillRetrying: !gaveUp);
-        Runtime.Log($"Steam: attempt {failures} failed with {Describe(result)}{(gaveUp ? "; not trying again until the engine logs on" : string.Empty)}");
+        _retryAt = Environment.TickCount64 + RetryDelayMilliseconds(_failures);
+        _owner.OnLogOnAttemptFailed(result, stillRetrying: !_gaveUp);
+        Runtime.Log($"Steam: attempt {_failures} failed with {Describe(result)}{(_gaveUp ? "; not trying again until the engine logs on" : string.Empty)}");
     }
 
     /// <summary>
@@ -609,7 +609,7 @@ internal sealed class SteamBackend : ClientMsgHandler
 
             case SteamGameServer.StatusReplyCallback policy:
                 // GSPolicyResponse_t for every answer, as the real client's handler posts it.
-                owner.OnPolicyResponse(policy.IsSecure);
+                _owner.OnPolicyResponse(policy.IsSecure);
                 break;
         }
     }
@@ -622,16 +622,16 @@ internal sealed class SteamBackend : ClientMsgHandler
     /// <summary>An attempt begins. Apart from reaching for a CM, so that the checks can begin one.</summary>
     internal void BeginAttempt()
     {
-        attemptSettled = false;
+        _attemptSettled = false;
     }
 
     internal void OnConnected(long now)
     {
         Runtime.Log("Steam: connected to a CM");
-        phase = Phase.Connected;
-        phaseEnteredAt = now;
-        retryAt = 0;
-        if (wantLogOn)
+        _phase = Phase.Connected;
+        _phaseEnteredAt = now;
+        _retryAt = 0;
+        if (_wantLogOn)
         {
             BeginLogOn();
         }
@@ -639,34 +639,34 @@ internal sealed class SteamBackend : ClientMsgHandler
 
     internal void OnDisconnected(long now, bool userInitiated)
     {
-        bool wasLoggedOn = phase == Phase.LoggedOn || phase == Phase.LoggingOff;
-        logOnPending = false;
-        phase = Phase.Idle;
+        bool wasLoggedOn = _phase is Phase.LoggedOn or Phase.LoggingOff;
+        _logOnPending = false;
+        _phase = Phase.Idle;
         if (!userInitiated || wasLoggedOn)
         {
             Runtime.Log($"Steam: disconnected (initiated by us: {userInitiated})");
         }
 
-        if (!userInitiated && currentServer != null)
+        if (!userInitiated && _currentServer != null)
         {
-            ServerMemory.MarkBad(currentServer);
+            ServerMemory.MarkBad(_currentServer);
         }
 
         if (wasLoggedOn)
         {
             // A connection lost while logged on is SteamServersDisconnected_t, with NoConnection;
             // the real client reconnects after it without another word to the engine.
-            owner.OnLoggedOff(EResult.NoConnection);
+            _owner.OnLoggedOff(EResult.NoConnection);
 
             // The disconnect of a logoff the engine asked for is no failure to wait out, whichever
             // side closed the connection: with a logon asked for behind it, the next attempt is at once.
-            if (wantLogOn && !userInitiated)
+            if (_wantLogOn && !userInitiated)
             {
-                failures++;
-                retryAt = now + RetryDelayMilliseconds(failures);
+                _failures++;
+                _retryAt = now + RetryDelayMilliseconds(_failures);
             }
         }
-        else if (wantLogOn && !userInitiated && !attemptSettled)
+        else if (_wantLogOn && !userInitiated && !_attemptSettled)
         {
             // A connection that did not come about: NoConnection, and the attempts go on.
             ReportFailure(EResult.NoConnection);
@@ -676,20 +676,20 @@ internal sealed class SteamBackend : ClientMsgHandler
     /// <param name="steamId">The SteamID the logon was granted; 0 when it was refused.</param>
     internal void OnLoggedOn(long now, EResult result, ulong steamId, uint publicIp, string country)
     {
-        logOnPending = false;
+        _logOnPending = false;
         if (result == EResult.OK)
         {
-            if (currentServer != null)
+            if (_currentServer != null)
             {
-                ServerMemory.MarkGood(currentServer);
+                ServerMemory.MarkGood(_currentServer);
             }
 
-            failures = 0;
-            attemptSettled = true;
-            phase = Phase.LoggedOn;
-            phaseEnteredAt = now;
+            _failures = 0;
+            _attemptSettled = true;
+            _phase = Phase.LoggedOn;
+            _phaseEnteredAt = now;
             Runtime.Log($"Steam: logged on, game server SteamID {new SteamID(steamId)} public IP {DescribeAddress(publicIp)}");
-            owner.OnLogOnSucceeded(steamId, publicIp, country);
+            _owner.OnLogOnSucceeded(steamId, publicIp, country);
 
             // What the real client sends from its SteamServersConnected handler, and from nowhere else.
             SendStatus();
@@ -698,33 +698,33 @@ internal sealed class SteamBackend : ClientMsgHandler
         else
         {
             Runtime.Log($"Steam: logon refused: {Describe(result)}");
-            phase = Phase.Connected;
-            phaseEnteredAt = now;
+            _phase = Phase.Connected;
+            _phaseEnteredAt = now;
             ReportFailure(result, refused: true);
-            client.Disconnect();
+            _client.Disconnect();
         }
     }
 
     /// <summary>Steam logged the server off: it was logged on, so the engine is told that and no more.</summary>
     internal void OnLoggedOff(long now, EResult result)
     {
-        logOnPending = false;
-        phase = Phase.Connected;
-        phaseEnteredAt = now;
+        _logOnPending = false;
+        _phase = Phase.Connected;
+        _phaseEnteredAt = now;
         Runtime.Log($"Steam: logged off by Steam: {Describe(result)}");
 
         // The real client still counts as logged on until the connection is gone after a logoff,
         // so what it reports is SteamServersDisconnected_t and not SteamServerConnectFailure_t; it
         // reconnects on its own unless the result is one it does not reconnect after.
-        owner.OnLoggedOff(result);
-        gaveUp = IsFinalRefusal(result, failures);
-        if (wantLogOn && !gaveUp)
+        _owner.OnLoggedOff(result);
+        _gaveUp = IsFinalRefusal(result, _failures);
+        if (_wantLogOn && !_gaveUp)
         {
-            failures++;
-            retryAt = now + RetryDelayMilliseconds(failures);
+            _failures++;
+            _retryAt = now + RetryDelayMilliseconds(_failures);
         }
 
-        client.Disconnect();
+        _client.Disconnect();
     }
 
     /// <summary>An address in host order, the way the session keeps it: the address Steam named.</summary>
@@ -741,7 +741,7 @@ internal sealed class SteamBackend : ClientMsgHandler
         }
 
         byte[] b = address.GetAddressBytes();
-        return (uint)(b[0] << 24 | b[1] << 16 | b[2] << 8 | b[3]);
+        return (uint)((b[0] << 24) | (b[1] << 16) | (b[2] << 8) | b[3]);
     }
 
     /// <summary>
@@ -751,9 +751,9 @@ internal sealed class SteamBackend : ClientMsgHandler
     /// </summary>
     private void SendStatus()
     {
-        ServerStatus status = owner.CaptureStatus();
+        ServerStatus status = _owner.CaptureStatus();
         SteamGameServer.StatusDetails details = DescribeStatus(status, OperatingSystem.IsLinux());
-        gameServer.SendStatus(details);
+        _gameServer.SendStatus(details);
         string named = details.QueryPort == status.QueryPort ? string.Empty : $" (the engine named {status.QueryPort})";
         Runtime.Log($"Steam: -> GSServerType: flags 0x{(uint)details.ServerFlags:X}, game port {details.Port}, query port {details.QueryPort}{named}");
     }
@@ -765,12 +765,12 @@ internal sealed class SteamBackend : ClientMsgHandler
     /// </summary>
     private void SendConnectedUsers()
     {
-        if (phase != Phase.LoggedOn || !client.IsConnected)
+        if (_phase != Phase.LoggedOn || !_client.IsConnected)
         {
             return;
         }
 
-        (ulong SteamId, uint Ip, byte[] Token)[] users = owner.CaptureConnectedUsers();
+        (ulong SteamId, uint Ip, byte[] Token)[] users = _owner.CaptureConnectedUsers();
         if (users.Length == 0)
         {
             return;
@@ -787,7 +787,7 @@ internal sealed class SteamBackend : ClientMsgHandler
             });
         }
 
-        client.Send(list);
+        _client.Send(list);
         Runtime.Log($"Steam: -> GSPlayerList: {users.Length} user(s)");
     }
 
@@ -798,15 +798,15 @@ internal sealed class SteamBackend : ClientMsgHandler
     /// </summary>
     private void SendHeartbeat()
     {
-        if (phase != Phase.LoggedOn || !client.IsConnected)
+        if (_phase != Phase.LoggedOn || !_client.IsConnected)
         {
             Runtime.Log("Steam: heartbeat dropped, not logged on");
             return;
         }
 
         ClientMsgProtobuf<CMsgGameServerData> update = new(EMsg.AMGameServerUpdate, SteamKitProtobuf.Model);
-        DescribeHeartbeat(update.Body, owner.CaptureHeartbeat(), s_os);
-        client.Send(update);
+        DescribeHeartbeat(update.Body, _owner.CaptureHeartbeat(), s_os);
+        _client.Send(update);
         Runtime.Log($"Steam: -> AMGameServerUpdate: revision {update.Body.revision}, app {update.Body.app_id}, {update.Body.players.Count} player(s), "
             + $"game port {update.Body.game_port}, query port {update.Body.query_port}");
     }
@@ -927,14 +927,14 @@ internal sealed class SteamBackend : ClientMsgHandler
 
     private void SendGameServerRemove()
     {
-        if (phase != Phase.LoggedOn || !client.IsConnected)
+        if (_phase != Phase.LoggedOn || !_client.IsConnected)
         {
             Runtime.Log("Steam: server removal dropped, not logged on");
             return;
         }
 
         ClientMsgProtobuf<CMsgGameServerRemove> remove = new(EMsg.AMGameServerRemove, SteamKitProtobuf.Model);
-        client.Send(remove);
+        _client.Send(remove);
         Runtime.Log("Steam: -> AMGameServerRemove");
     }
 
@@ -945,7 +945,7 @@ internal sealed class SteamBackend : ClientMsgHandler
     /// </summary>
     private void SendUserPlaying(ulong steamId, uint ip, byte[] token)
     {
-        if (phase != Phase.LoggedOn || !client.IsConnected)
+        if (_phase != Phase.LoggedOn || !_client.IsConnected)
         {
             // Off the line nothing is sent; the user is in the GSPlayerList that follows the next logon.
             Runtime.Log($"Steam: GSUserPlaying for {steamId} waits for a logon");
@@ -956,7 +956,7 @@ internal sealed class SteamBackend : ClientMsgHandler
         playing.Body.steam_id = steamId;
         playing.Body.token = token;
         playing.Body.public_ip = new CMsgIPAddress { v4 = ip };
-        client.Send(playing);
+        _client.Send(playing);
         Runtime.Log($"Steam: -> GSUserPlaying: {steamId}, token {token.Length} bytes");
     }
 
@@ -966,14 +966,14 @@ internal sealed class SteamBackend : ClientMsgHandler
     /// </summary>
     private void SendUserDisconnect(ulong steamId)
     {
-        if (phase != Phase.LoggedOn || !client.IsConnected)
+        if (_phase != Phase.LoggedOn || !_client.IsConnected)
         {
             return;
         }
 
         ClientMsgProtobuf<CMsgGSDisconnectNotice> notice = new(EMsg.GSDisconnectNotice, SteamKitProtobuf.Model);
         notice.Body.steam_id = steamId;
-        client.Send(notice);
+        _client.Send(notice);
         Runtime.Log($"Steam: -> GSDisconnectNotice: {steamId}");
     }
 
@@ -985,7 +985,7 @@ internal sealed class SteamBackend : ClientMsgHandler
     /// </summary>
     private void QueueAuthTicket(ulong steamId, byte[] ticket, uint app)
     {
-        pendingTickets.Add(new CMsgAuthTicket
+        _pendingTickets.Add(new CMsgAuthTicket
         {
             estate = 1,
             eresult = 0xFFFFFFFF,
@@ -997,12 +997,12 @@ internal sealed class SteamBackend : ClientMsgHandler
             ticket_type = 3,
         });
 
-        if (!authApps.Contains(app))
+        if (!_authApps.Contains(app))
         {
-            authApps.Add(app);
+            _authApps.Add(app);
         }
 
-        authListDueAt = Environment.TickCount64 + AuthListDelayMilliseconds;
+        _authListDueAt = Environment.TickCount64 + AuthListDelayMilliseconds;
     }
 
     /// <summary>
@@ -1012,29 +1012,29 @@ internal sealed class SteamBackend : ClientMsgHandler
     /// </summary>
     private void SendAuthList()
     {
-        if (phase != Phase.LoggedOn || !client.IsConnected)
+        if (_phase != Phase.LoggedOn || !_client.IsConnected)
         {
-            Runtime.Log($"Steam: {pendingTickets.Count} ticket(s) dropped, not logged on");
+            Runtime.Log($"Steam: {_pendingTickets.Count} ticket(s) dropped, not logged on");
             // Whoever waits for a verdict gets one: nobody is connected to Steam on their behalf
             // (k_EAuthSessionResponseUserNotConnectedToSteam).
-            foreach (CMsgAuthTicket pending in pendingTickets)
+            foreach (CMsgAuthTicket pending in _pendingTickets)
             {
-                owner.OnTicketDropped(pending.steamid);
+                _owner.OnTicketDropped(pending.steamid);
             }
 
-            pendingTickets.Clear();
+            _pendingTickets.Clear();
             return;
         }
 
         ClientMsgProtobuf<CMsgClientAuthList> auth = new(EMsg.ClientAuthList, SteamKitProtobuf.Model);
-        auth.Body.tokens_left = (uint)pendingTickets.Count;
-        auth.Body.last_request_seq_from_server = lastAuthSequenceFromServer;
-        auth.Body.message_sequence = ++authListSequence;
-        auth.Body.tickets.AddRange(pendingTickets);
-        auth.Body.app_ids.AddRange(authApps);
-        client.Send(auth);
-        Runtime.Log($"Steam: -> ClientAuthList: {pendingTickets.Count} ticket(s), sequence {authListSequence}, type 3, game(s) [{string.Join(", ", authApps)}]");
-        pendingTickets.Clear();
+        auth.Body.tokens_left = (uint)_pendingTickets.Count;
+        auth.Body.last_request_seq_from_server = _lastAuthSequenceFromServer;
+        auth.Body.message_sequence = ++_authListSequence;
+        auth.Body.tickets.AddRange(_pendingTickets);
+        auth.Body.app_ids.AddRange(_authApps);
+        _client.Send(auth);
+        Runtime.Log($"Steam: -> ClientAuthList: {_pendingTickets.Count} ticket(s), sequence {_authListSequence}, type 3, game(s) [{string.Join(", ", _authApps)}]");
+        _pendingTickets.Clear();
     }
 
     // ---------------------------------------------------------------------------------------
@@ -1057,8 +1057,8 @@ internal sealed class SteamBackend : ClientMsgHandler
                     // has left its pending states, and keeps the highest sequence it has seen.
                     CMsgClientTicketAuthComplete body = new ClientMsgProtobuf<CMsgClientTicketAuthComplete>(packetMsg, SteamKitProtobuf.Model).Body;
                     Runtime.Log($"Steam: ticket auth complete for {body.steam_id}: {(EAuthSessionResponse)body.eauth_session_response} (state {body.estate}, sequence {body.ticket_sequence})");
-                    lastAuthSequenceFromServer = Math.Max(lastAuthSequenceFromServer, body.ticket_sequence);
-                    owner.OnTicketVerdict(body.steam_id, (EAuthSessionResponse)body.eauth_session_response, body.estate, body.owner_steam_id);
+                    _lastAuthSequenceFromServer = Math.Max(_lastAuthSequenceFromServer, body.ticket_sequence);
+                    _owner.OnTicketVerdict(body.steam_id, (EAuthSessionResponse)body.eauth_session_response, body.estate, body.owner_steam_id);
                     break;
                 }
 
@@ -1074,7 +1074,7 @@ internal sealed class SteamBackend : ClientMsgHandler
                 {
                     CMsgGSApprove body = new ClientMsgProtobuf<CMsgGSApprove>(packetMsg, SteamKitProtobuf.Model).Body;
                     Runtime.Log($"Steam: GSApprove {body.steam_id} (owner {body.owner_steam_id})");
-                    owner.OnClientApproved(body.steam_id, body.owner_steam_id);
+                    _owner.OnClientApproved(body.steam_id, body.owner_steam_id);
                     break;
                 }
 
@@ -1082,7 +1082,7 @@ internal sealed class SteamBackend : ClientMsgHandler
                 {
                     CMsgGSDeny body = new ClientMsgProtobuf<CMsgGSDeny>(packetMsg, SteamKitProtobuf.Model).Body;
                     Runtime.Log($"Steam: GSDeny {body.steam_id} reason {body.edeny_reason} '{body.deny_string}'");
-                    owner.OnClientDenied(body.steam_id, (EDenyReason)body.edeny_reason, body.deny_string);
+                    _owner.OnClientDenied(body.steam_id, (EDenyReason)body.edeny_reason, body.deny_string);
                     break;
                 }
 
@@ -1090,7 +1090,7 @@ internal sealed class SteamBackend : ClientMsgHandler
                 {
                     CMsgGSKick body = new ClientMsgProtobuf<CMsgGSKick>(packetMsg, SteamKitProtobuf.Model).Body;
                     Runtime.Log($"Steam: GSKick {body.steam_id} reason {body.edeny_reason}");
-                    owner.OnClientKicked(body.steam_id, (EDenyReason)body.edeny_reason);
+                    _owner.OnClientKicked(body.steam_id, (EDenyReason)body.edeny_reason);
                     break;
                 }
 
@@ -1104,14 +1104,14 @@ internal sealed class SteamBackend : ClientMsgHandler
             case EMsg.GameServerOutOfDate:
                 {
                     CMsgGameServerOutOfDate body = new ClientMsgProtobuf<CMsgGameServerOutOfDate>(packetMsg, SteamKitProtobuf.Model).Body;
-                    owner.OnRestartRequested(body.message);
+                    _owner.OnRestartRequested(body.message);
                     break;
                 }
 
             case EMsg.GSGetUserGroupStatusResponse:
                 {
                     MsgGSGetUserGroupStatusResponse body = new ClientMsg<MsgGSGetUserGroupStatusResponse>(packetMsg).Body;
-                    owner.OnGroupStatus(body.SteamIdUser.ConvertToUInt64(), body.SteamIdGroup.ConvertToUInt64(), body.ClanRelationship == EClanRelationship.Member, body.ClanRank is EClanRank.Owner or EClanRank.Officer);
+                    _owner.OnGroupStatus(body.SteamIdUser.ConvertToUInt64(), body.SteamIdGroup.ConvertToUInt64(), body.ClanRelationship == EClanRelationship.Member, body.ClanRank is EClanRank.Owner or EClanRank.Officer);
                     break;
                 }
         }

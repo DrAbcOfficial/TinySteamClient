@@ -28,7 +28,7 @@ internal static class ConnectTests
         BigInteger modulus = new(key.Modulus, isUnsigned: true, isBigEndian: true);
         BigInteger exponent = new(key.Exponent, isUnsigned: true, isBigEndian: true);
 
-        CertificateVerifier.Check = (ReadOnlySpan<byte> data, ReadOnlySpan<byte> signature, out string? reason) =>
+        CertificateVerifier.Check = (data, signature, out reason) =>
         {
             BigInteger keyModulus = modulus, keyExponent = exponent;
             return CertificateVerifier.Verify(data, signature, keyModulus, 128, keyExponent, out reason);
@@ -150,7 +150,7 @@ internal static class ConnectTests
                     // A user Steam says nothing about: told of after five minutes, once, with the
                     // record staying until the engine lets the user go.
                     Check.True(session.SendUserConnectAndAuthenticate(Client + 1, second, out steamId, steamIdWanted: true), "a second user connects");
-                    now = 1_700_000_000_000L + 10 * GameServerSession.LegacyVerdictMilliseconds;
+                    now = 1_700_000_000_000L + (10 * GameServerSession.LegacyVerdictMilliseconds);
                     session.ReportStalledVerdicts();
                     now += GameServerSession.LegacyVerdictMilliseconds;
                     session.ReportStalledVerdicts();
@@ -223,16 +223,16 @@ internal static class ConnectTests
             session.OnTicketVerdict(Player, EAuthSessionResponse.OK, state: 2, 0);
             Check.True(Next(session) == null, "nothing is reported while the session is pending");
 
-            const ulong owner = 0x0110000100000009;
-            session.OnTicketVerdict(Player, EAuthSessionResponse.VACBanned, state: 3, owner);
+            const ulong Owner = 0x0110000100000009;
+            session.OnTicketVerdict(Player, EAuthSessionResponse.VACBanned, state: 3, Owner);
             (int id, byte[] payload)? callback = Next(session);
             Check.Equal(143, callback!.Value.id, "ValidateAuthTicketResponse_t");
             Check.Bytes(
-                [.. BitConverter.GetBytes(Player), .. BitConverter.GetBytes((int)EAuthSessionResponse.VACBanned), .. BitConverter.GetBytes(owner)],
+                [.. BitConverter.GetBytes(Player), .. BitConverter.GetBytes((int)EAuthSessionResponse.VACBanned), .. BitConverter.GetBytes(Owner)],
                 callback.Value.payload,
                 "the user, the response and the owner");
 
-            session.OnTicketVerdict(Player, EAuthSessionResponse.OK, state: 4, owner);
+            session.OnTicketVerdict(Player, EAuthSessionResponse.OK, state: 4, Owner);
             Check.True(Next(session) == null, "and the session is closed to further verdicts");
 
             // A ticket nobody will ask Steam about: UserNotConnectedToSteam.

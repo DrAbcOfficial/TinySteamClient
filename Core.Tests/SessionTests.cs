@@ -97,11 +97,11 @@ internal static class SessionTests
             Check.Equal(GameServerSession.MaxSpectatorServerNameBytes - 1, cut.SpectatorServerName.Length, "the spectator server name");
             Check.Equal("eu", cut.Region, "the region, as long as it comes");
 
-            const string cjk = "名字名字名字名字名字名字名字名字名字名字名字名字名字名字";
-            session.SetServerName(cjk);
+            const string Cjk = "名字名字名字名字名字名字名字名字名字名字名字名字名字名字";
+            session.SetServerName(Cjk);
             string name = session.CaptureHeartbeat().ServerName;
             Check.Equal(21, name.Length, "21 of 30 characters of a CJK name fit in 63 bytes");
-            Check.True(cjk.StartsWith(name, StringComparison.Ordinal), "cut after a whole character");
+            Check.True(Cjk.StartsWith(name, StringComparison.Ordinal), "cut after a whole character");
 
             // An empty product, game description or server name is ignored, as the real client
             // ignores it; the rest take an empty string, and a null is one.

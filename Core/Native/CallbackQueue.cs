@@ -24,28 +24,28 @@ internal enum CallbackId
 /// </summary>
 /// <remarks>
 /// One consumer - the thread the shim pumps callbacks on - and several producers: the pump thread
-/// and SteamKit's connection thread. <see cref="gate"/> is what keeps those apart, and the critical
+/// and SteamKit's connection thread. <see cref="_gate"/> is what keeps those apart, and the critical
 /// sections are a queue operation and a free. The payload is copied before the lock is taken.
 /// </remarks>
 internal sealed unsafe class CallbackQueue(int userHandle)
 {
     private readonly record struct Entry(int User, int Id, nint Payload, int Size);
 
-    /// <summary>Guards <see cref="queue"/> and <see cref="last"/>, which together are the
+    /// <summary>Guards <see cref="_queue"/> and <see cref="_last"/>, which together are the
     /// "one callback handed out at a time" protocol the shim relies on.</summary>
-    private readonly Lock gate = new();
+    private readonly Lock _gate = new();
 
-    private readonly Queue<Entry> queue = new();
-    private Entry last;
+    private readonly Queue<Entry> _queue = new();
+    private Entry _last;
 
     /// <summary>Queues a copy of <paramref name="payload"/>, which may live on the caller's stack.</summary>
     public void Post(CallbackId id, ReadOnlySpan<byte> payload)
     {
         nint memory = (nint)NativeMemory.AllocZeroed((nuint)Math.Max(payload.Length, 1));
         payload.CopyTo(new Span<byte>((void*)memory, payload.Length));
-        lock (gate)
+        lock (_gate)
         {
-            queue.Enqueue(new Entry(userHandle, (int)id, memory, payload.Length));
+            _queue.Enqueue(new Entry(userHandle, (int)id, memory, payload.Length));
         }
     }
 
@@ -54,18 +54,18 @@ internal sealed unsafe class CallbackQueue(int userHandle)
     {
         // The empty struct is still one byte wide.
         nint memory = (nint)NativeMemory.AllocZeroed(1);
-        lock (gate)
+        lock (_gate)
         {
-            queue.Enqueue(new Entry(userHandle, (int)id, memory, 1));
+            _queue.Enqueue(new Entry(userHandle, (int)id, memory, 1));
         }
     }
 
     public bool TryGet(out int user, out int id, out nint payload, out int size)
     {
-        lock (gate)
+        lock (_gate)
         {
             // The previous callback has to be released before the next one is fetched.
-            if (last.Payload != 0 || !queue.TryDequeue(out Entry entry))
+            if (_last.Payload != 0 || !_queue.TryDequeue(out Entry entry))
             {
                 user = 0;
                 id = 0;
@@ -74,7 +74,7 @@ internal sealed unsafe class CallbackQueue(int userHandle)
                 return false;
             }
 
-            last = entry;
+            _last = entry;
             user = entry.User;
             id = entry.Id;
             payload = entry.Payload;
@@ -85,12 +85,12 @@ internal sealed unsafe class CallbackQueue(int userHandle)
 
     public void Release()
     {
-        lock (gate)
+        lock (_gate)
         {
-            if (last.Payload != 0)
+            if (_last.Payload != 0)
             {
-                NativeMemory.Free((void*)last.Payload);
-                last = default;
+                NativeMemory.Free((void*)_last.Payload);
+                _last = default;
             }
         }
     }
@@ -102,9 +102,9 @@ internal sealed unsafe class CallbackQueue(int userHandle)
     /// </summary>
     public void Clear()
     {
-        lock (gate)
+        lock (_gate)
         {
-            while (queue.TryDequeue(out Entry entry))
+            while (_queue.TryDequeue(out Entry entry))
             {
                 NativeMemory.Free((void*)entry.Payload);
             }

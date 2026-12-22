@@ -47,12 +47,12 @@ internal sealed partial class GameServerSession
     private const int MinQueryBytes = 9;
 
     /// <summary>The queued server-browser replies.</summary>
-    private readonly Lock outgoingLock = new();
+    private readonly Lock _outgoingLock = new();
 
-    private readonly Queue<(byte[] Data, uint Ip, ushort Port)> outgoing = new();
+    private readonly Queue<(byte[] Data, uint Ip, ushort Port)> _outgoing = new();
 
     /// <summary>What A2S challenges are made of: nobody but this process can compute one for a sender.</summary>
-    private readonly byte[] challengeKey = RandomNumberGenerator.GetBytes(32);
+    private readonly byte[] _challengeKey = RandomNumberGenerator.GetBytes(32);
 
     // ---------------------------------------------------------------------------------------
     // Server browser queries
@@ -120,7 +120,7 @@ internal sealed partial class GameServerSession
                     uint behind = (ChallengeOf(rest) & 1) != 0 ? ChallengeOf(rest[4..]) : 0;
 
                     ServerQuery.Info info;
-                    lock (sync)
+                    lock (_sync)
                     {
                         info = CaptureInfo();
                     }
@@ -141,7 +141,7 @@ internal sealed partial class GameServerSession
                     if (request.Data[4] == ServerQuery.A2S_PLAYER)
                     {
                         ServerQuery.Player[] list;
-                        lock (sync)
+                        lock (_sync)
                         {
                             list = CapturePlayers();
                         }
@@ -151,10 +151,10 @@ internal sealed partial class GameServerSession
                     else
                     {
                         (string Name, string Value)[] rules;
-                        lock (sync)
+                        lock (_sync)
                         {
                             // A copy: the span RuleReply takes must not outlive the lock.
-                            rules = keyValues.ToArray();
+                            rules = [.. _keyValues];
                         }
 
                         // No rules, nothing to reply: as the real client keeps quiet.
@@ -176,13 +176,13 @@ internal sealed partial class GameServerSession
     /// Whether a server browser query is answered at all. Two volatile fields, so no lock: the
     /// state a reply describes is still taken under <c>sync</c>, which is where consistency matters.
     /// </summary>
-    private bool AnsweringQueries => !disposed && (advertiseActive || s_a2sAlways);
+    private bool AnsweringQueries => !_disposed && (_advertiseActive || s_a2sAlways);
 
     private bool HasServerName()
     {
-        lock (sync)
+        lock (_sync)
         {
-            return serverName.Length != 0;
+            return _serverName.Length != 0;
         }
     }
 
@@ -219,9 +219,9 @@ internal sealed partial class GameServerSession
         }
 
         (byte[] Data, uint Ip, ushort Port) packet;
-        lock (outgoingLock)
+        lock (_outgoingLock)
         {
-            if (!outgoing.TryDequeue(out packet))
+            if (!_outgoing.TryDequeue(out packet))
             {
                 return 0;
             }
@@ -285,7 +285,7 @@ internal sealed partial class GameServerSession
         BinaryPrimitives.WriteInt64LittleEndian(input[8..], slice);
 
         Span<byte> hash = stackalloc byte[32];
-        HMACSHA256.HashData(challengeKey, input, hash);
+        HMACSHA256.HashData(_challengeKey, input, hash);
         uint challenge = BinaryPrimitives.ReadUInt32LittleEndian(hash);
 
         // 0xFFFFFFFF is the protocol's "no challenge yet", and never one that is handed out.
@@ -304,69 +304,69 @@ internal sealed partial class GameServerSession
     /// <summary>Queues a reply for GetNextOutgoingPacket. This bound is the authoritative one.</summary>
     private void EnqueueReply(byte[] packet, uint ip, ushort port)
     {
-        lock (outgoingLock)
+        lock (_outgoingLock)
         {
-            if (outgoing.Count < MaxQueuedPackets)
+            if (_outgoing.Count < MaxQueuedPackets)
             {
-                outgoing.Enqueue((packet, ip, port));
+                _outgoing.Enqueue((packet, ip, port));
             }
         }
     }
 
     private bool QueueIsFull()
     {
-        lock (outgoingLock)
+        lock (_outgoingLock)
         {
-            return outgoing.Count >= MaxQueuedPackets;
+            return _outgoing.Count >= MaxQueuedPackets;
         }
     }
 
     /// <summary>How many replies wait for the engine. The checks watch the bound with it: the
     /// early-out and the enqueue are two separate critical sections, and every enqueue re-checks
-    /// the bound under <see cref="outgoingLock"/>, so the queue cannot grow past it.</summary>
+    /// the bound under <see cref="_outgoingLock"/>, so the queue cannot grow past it.</summary>
     internal int QueuedPackets
     {
         get
         {
-            lock (outgoingLock)
+            lock (_outgoingLock)
             {
-                return outgoing.Count;
+                return _outgoing.Count;
             }
         }
     }
 
-    /// <summary>What an A2S_INFO reply describes. Requires <see cref="sync"/> to be held.</summary>
+    /// <summary>What an A2S_INFO reply describes. Requires <see cref="_sync"/> to be held.</summary>
     private ServerQuery.Info CaptureInfo()
     {
         return new ServerQuery.Info
         {
-            Address = $"{FormatAddress(gameIp == 0 ? publicIP : gameIp)}:{gamePort}",
-            Name = serverName,
-            Map = mapName,
-            Folder = modDir,
-            Game = gameDescription,
-            AppId = appId,
-            Players = players.Count,
-            MaxPlayers = maxPlayers,
-            Bots = botPlayers,
-            Dedicated = dedicated,
-            Passworded = passwordProtected,
-            Secure = secure,
-            Tags = gameTags,
-            SpectatorName = spectatorServerName,
-            GamePort = gamePort,
-            SpectatorPort = spectatorPort,
-            SteamId = steamID,
+            Address = $"{FormatAddress(_gameIp == 0 ? _publicIP : _gameIp)}:{_gamePort}",
+            Name = _serverName,
+            Map = _mapName,
+            Folder = _modDir,
+            Game = _gameDescription,
+            AppId = _appId,
+            Players = _players.Count,
+            MaxPlayers = _maxPlayers,
+            Bots = _botPlayers,
+            Dedicated = _dedicated,
+            Passworded = _passwordProtected,
+            Secure = _secure,
+            Tags = _gameTags,
+            SpectatorName = _spectatorServerName,
+            GamePort = _gamePort,
+            SpectatorPort = _spectatorPort,
+            SteamId = _steamID,
         };
     }
 
-    /// <summary>A copy of the player list an A2S_PLAYER reply describes. Requires <see cref="sync"/>.</summary>
+    /// <summary>A copy of the player list an A2S_PLAYER reply describes. Requires <see cref="_sync"/>.</summary>
     private ServerQuery.Player[] CapturePlayers()
     {
         long now = Stopwatch.GetTimestamp();
-        ServerQuery.Player[] list = new ServerQuery.Player[players.Count];
+        ServerQuery.Player[] list = new ServerQuery.Player[_players.Count];
         int i = 0;
-        foreach (Player player in players.Values)
+        foreach (Player player in _players.Values)
         {
             list[i++] = new ServerQuery.Player
             {

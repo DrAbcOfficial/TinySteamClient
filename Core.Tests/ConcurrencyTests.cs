@@ -18,7 +18,7 @@ internal static unsafe class ConcurrencyTests
     private const ushort SenderPort = 27015;
 
     /// <summary>How long every thread gets before the run counts as a deadlock.</summary>
-    private static readonly TimeSpan Budget = TimeSpan.FromSeconds(60);
+    private static readonly TimeSpan s_budget = TimeSpan.FromSeconds(60);
 
     /// <summary>
     /// Four threads querying, two draining, one writing the state the queries describe and doing
@@ -165,7 +165,7 @@ internal static unsafe class ConcurrencyTests
             start.Set();
             foreach (Thread thread in threads)
             {
-                Check.True(thread.Join(Budget), $"{thread.Name} finished: a lock is held too long, or two are taken in opposite orders");
+                Check.True(thread.Join(s_budget), $"{thread.Name} finished: a lock is held too long, or two are taken in opposite orders");
             }
 
             if (failures.TryPeek(out Exception? failure))
@@ -272,8 +272,8 @@ internal static unsafe class ConcurrencyTests
 
         producer.Start();
         consumer.Start();
-        Check.True(producer.Join(Budget), "the producer finished");
-        Check.True(consumer.Join(Budget), "the consumer finished: a callback is handed out without being released");
+        Check.True(producer.Join(s_budget), "the producer finished");
+        Check.True(consumer.Join(s_budget), "the consumer finished: a callback is handed out without being released");
 
         if (failures.TryPeek(out Exception? failure))
         {

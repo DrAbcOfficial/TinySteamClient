@@ -31,12 +31,12 @@ internal sealed class CmServerList : IServerListProvider
     /// <summary>TINYSTEAM_WEBAPI_ADDR_TIMEOUT: how long one address of the host may take, in seconds; never more than the request itself.</summary>
     private static readonly int s_addressTimeoutSeconds = Math.Min(Math.Clamp(Runtime.GetEnvInt("TINYSTEAM_WEBAPI_ADDR_TIMEOUT", 4), 1, 120), s_requestTimeoutSeconds);
 
-    private static readonly TimeSpan RequestTimeout = TimeSpan.FromSeconds(s_requestTimeoutSeconds);
-    private static readonly TimeSpan AddressTimeout = TimeSpan.FromSeconds(s_addressTimeoutSeconds);
-    private static readonly TimeSpan RetryDelay = TimeSpan.FromSeconds(5);
+    private static readonly TimeSpan s_requestTimeout = TimeSpan.FromSeconds(s_requestTimeoutSeconds);
+    private static readonly TimeSpan s_addressTimeout = TimeSpan.FromSeconds(s_addressTimeoutSeconds);
+    private static readonly TimeSpan s_retryDelay = TimeSpan.FromSeconds(5);
 
     /// <summary>TINYSTEAM_WEBAPI_ATTEMPTS: how often the Web API is asked before a refresh is given up on.</summary>
-    private static readonly int Attempts = Math.Clamp(Runtime.GetEnvInt("TINYSTEAM_WEBAPI_ATTEMPTS", 3), 1, 10);
+    private static readonly int s_attempts = Math.Clamp(Runtime.GetEnvInt("TINYSTEAM_WEBAPI_ATTEMPTS", 3), 1, 10);
 
     /// <summary>
     /// The netfilter (TCP) CMs of the public universe that steamclient64.dll carries built in, in
@@ -57,10 +57,8 @@ internal sealed class CmServerList : IServerListProvider
         ServerRecord.CreateServer("162.254.195.71", 27017, ProtocolTypes.Tcp),
     ];
 
-    private static readonly CmServerList s_instance = new(DefaultPath());
-
     /// <summary>The list of this process.</summary>
-    public static CmServerList Instance => s_instance;
+    public static CmServerList Instance { get; } = new(DefaultPath());
 
     /// <summary>Raised on a thread pool thread after a background refresh replaced the list.</summary>
     public event Action? Updated;
@@ -69,25 +67,25 @@ internal sealed class CmServerList : IServerListProvider
     /// sees the new list with the old time or the other way round, and needs no lock at all.</summary>
     private sealed record State(IReadOnlyCollection<ServerRecord> Records, DateTime RefreshedAtUtc);
 
-    private readonly string path;
-    private volatile State current;
-    private int refreshing;
-    private int refreshWanted;
-    private CancellationTokenSource? cancellation;
+    private readonly string _path;
+    private volatile State _current;
+    private int _refreshing;
+    private int _refreshWanted;
+    private CancellationTokenSource? _cancellation;
 
     private CmServerList(string path)
     {
-        this.path = path;
+        _path = path;
         ServerRecord[] cached = Load(path);
         if (cached.Length > 0)
         {
-            current = new State(cached, File.GetLastWriteTimeUtc(path));
+            _current = new State(cached, File.GetLastWriteTimeUtc(path));
             Runtime.Log($"CM server list: {cached.Length} servers from the cache {path}");
         }
         else
         {
             // Dated before anything, so that every session asks the Web API until it has answered.
-            current = new State(s_builtIn, DateTime.MinValue);
+            _current = new State(s_builtIn, DateTime.MinValue);
             Runtime.Log($"CM server list: no cache at {path}; the {s_builtIn.Length} built-in CMs serve until the Web API has answered");
         }
 
@@ -98,9 +96,9 @@ internal sealed class CmServerList : IServerListProvider
     }
 
     /// <summary>The list as it is now.</summary>
-    public IReadOnlyCollection<ServerRecord> Current => current.Records;
+    public IReadOnlyCollection<ServerRecord> Current => _current.Records;
 
-    public DateTime LastServerListRefresh => current.RefreshedAtUtc;
+    public DateTime LastServerListRefresh => _current.RefreshedAtUtc;
 
     public bool NeedsRefresh => DateTime.UtcNow - LastServerListRefresh > RefreshAfter;
 
@@ -132,14 +130,17 @@ internal sealed class CmServerList : IServerListProvider
             return;
         }
 
-        if (Interlocked.CompareExchange(ref refreshing, 1, 0) != 0)
+        if (Interlocked.CompareExchange(ref _refreshing, 1, 0) != 0)
         {
-            Volatile.Write(ref refreshWanted, 1);
+            Volatile.Write(ref _refreshWanted, 1);
             return;
         }
 
+        // RefreshAsync disposes the source when it ends, whatever way it ends.
+#pragma warning disable CA2000
         CancellationTokenSource source = new();
-        Volatile.Write(ref cancellation, source);
+#pragma warning restore CA2000
+        Volatile.Write(ref _cancellation, source);
         _ = Task.Run(() => RefreshAsync(source));
     }
 
@@ -148,7 +149,7 @@ internal sealed class CmServerList : IServerListProvider
     {
         try
         {
-            Volatile.Read(ref cancellation)?.Cancel();
+            Volatile.Read(ref _cancellation)?.Cancel();
         }
         catch (ObjectDisposedException)
         {
@@ -159,9 +160,9 @@ internal sealed class CmServerList : IServerListProvider
     {
         try
         {
-            Runtime.Log($"CM server list: asking the Web API (timeout {s_requestTimeoutSeconds}s per request, {s_addressTimeoutSeconds}s per address, {Attempts} attempt(s))");
+            Runtime.Log($"CM server list: asking the Web API (timeout {s_requestTimeoutSeconds}s per request, {s_addressTimeoutSeconds}s per address, {s_attempts} attempt(s))");
 
-            for (int attempt = 1; attempt <= Attempts; attempt++)
+            for (int attempt = 1; attempt <= s_attempts; attempt++)
             {
                 try
                 {
@@ -177,14 +178,14 @@ internal sealed class CmServerList : IServerListProvider
                 catch (Exception e)
                 {
                     Runtime.Log($"CM server list: Web API attempt {attempt} failed: {e.Message}");
-                    if (attempt < Attempts)
+                    if (attempt < s_attempts)
                     {
-                        await Task.Delay(RetryDelay, source.Token).ConfigureAwait(false);
+                        await Task.Delay(s_retryDelay, source.Token).ConfigureAwait(false);
                     }
                 }
             }
 
-            Runtime.Log($"CM server list: the Web API did not answer in {Attempts} attempt(s); the list stays as it is");
+            Runtime.Log($"CM server list: the Web API did not answer in {s_attempts} attempt(s); the list stays as it is");
         }
         catch (OperationCanceledException)
         {
@@ -195,12 +196,12 @@ internal sealed class CmServerList : IServerListProvider
         }
         finally
         {
-            Interlocked.CompareExchange(ref cancellation, null, source);
+            Interlocked.CompareExchange(ref _cancellation, null, source);
             source.Dispose();
-            Interlocked.Exchange(ref refreshing, 0);
+            Interlocked.Exchange(ref _refreshing, 0);
 
             // Somebody asked while this one was running: go again unless the list is fresh by now.
-            if (Interlocked.Exchange(ref refreshWanted, 0) == 1)
+            if (Interlocked.Exchange(ref _refreshWanted, 0) == 1)
             {
                 StartRefresh();
             }
@@ -222,7 +223,7 @@ internal sealed class CmServerList : IServerListProvider
 
         WebAPI.AsyncInterface directory = configuration.GetAsyncWebAPIInterface("ISteamDirectory");
         // SteamKit hands the client out with a timeout of its own, a hundred seconds.
-        directory.Timeout = RequestTimeout;
+        directory.Timeout = s_requestTimeout;
 
         // Cell 0: a game server knows no cell. The real client sends the one it was told at logon.
         Dictionary<string, object?> arguments = new() { ["cellid"] = 0u };
@@ -232,14 +233,14 @@ internal sealed class CmServerList : IServerListProvider
 
         if (response["result"].AsInteger(0) != 1)
         {
-            throw new Exception($"the Web API answered result {response["result"].AsInteger(0)}: {response["message"].AsString()}");
+            throw new InvalidOperationException($"the Web API answered result {response["result"].AsInteger(0)}: {response["message"].AsString()}");
         }
 
         // The answer names the websocket CMs next to the netfilter ones; this core speaks TCP only.
         List<ServerRecord> tcp = [.. response["serverlist"].Children
             .Select(entry => TcpServerOf(entry.Value))
             .OfType<ServerRecord>()];
-        return tcp.Count > 0 ? tcp : throw new Exception("the Web API listed no TCP servers");
+        return tcp.Count > 0 ? tcp : throw new InvalidOperationException("the Web API listed no TCP servers");
     }
 
     /// <summary>An address of the Web API's server list, "ip:port", as a TCP record; null for anything else.</summary>
@@ -255,12 +256,15 @@ internal sealed class CmServerList : IServerListProvider
 
     private static HttpClient CreateHttpClient(int attempt)
     {
+        // The client takes the handler over and disposes it with itself.
+#pragma warning disable CA2000
         SocketsHttpHandler handler = new()
         {
-            ConnectTimeout = RequestTimeout,
+            ConnectTimeout = s_requestTimeout,
             ConnectCallback = (context, token) => ConnectRotatedAsync(context, attempt, token),
         };
-        return new HttpClient(handler) { Timeout = RequestTimeout };
+        return new HttpClient(handler) { Timeout = s_requestTimeout };
+#pragma warning restore CA2000
     }
 
     /// <summary>
@@ -280,11 +284,14 @@ internal sealed class CmServerList : IServerListProvider
         for (int i = 0; i < addresses.Length; i++)
         {
             IPAddress address = addresses[(first + i) % addresses.Length];
+            // The stream takes the socket over, and a socket that connected to nothing is disposed below.
+#pragma warning disable CA2000
             Socket socket = new(address.AddressFamily, SocketType.Stream, ProtocolType.Tcp) { NoDelay = true };
+#pragma warning restore CA2000
             try
             {
                 using CancellationTokenSource limit = CancellationTokenSource.CreateLinkedTokenSource(token);
-                limit.CancelAfter(AddressTimeout);
+                limit.CancelAfter(s_addressTimeout);
                 await socket.ConnectAsync(address, context.DnsEndPoint.Port, limit.Token).ConfigureAwait(false);
                 return new NetworkStream(socket, ownsSocket: true);
             }
@@ -304,7 +311,7 @@ internal sealed class CmServerList : IServerListProvider
     private async Task ApplyAsync(IReadOnlyCollection<ServerRecord> fresh)
     {
         // One volatile write: the list and its time reach a reader together.
-        current = new State(fresh, DateTime.UtcNow);
+        _current = new State(fresh, DateTime.UtcNow);
 
         await SaveAsync(fresh).ConfigureAwait(false);
         Updated?.Invoke();
@@ -342,13 +349,13 @@ internal sealed class CmServerList : IServerListProvider
             try
             {
                 // A bare file name has no directory to create.
-                string? directory = Path.GetDirectoryName(path);
+                string? directory = Path.GetDirectoryName(_path);
                 if (!string.IsNullOrEmpty(directory))
                 {
                     Directory.CreateDirectory(directory);
                 }
 
-                string temporary = path + ".tmp";
+                string temporary = _path + ".tmp";
                 BasicServerList list = new();
                 foreach (ServerRecord endpoint in endpoints)
                 {
@@ -365,7 +372,7 @@ internal sealed class CmServerList : IServerListProvider
                     SteamKitProtobuf.Model.Serialize(stream, list);
                 }
 
-                File.Move(temporary, path, overwrite: true);
+                File.Move(temporary, _path, overwrite: true);
             }
             catch (Exception e)
             {

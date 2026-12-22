@@ -15,71 +15,71 @@ internal sealed partial class GameServerSession
     private const int EBeginAuthSessionResultDuplicateRequest = 2;
 
     /// <summary>SteamIDs with an open BeginAuthSession, until EndAuthSession.</summary>
-    private readonly HashSet<ulong> authSessions = [];
+    private readonly HashSet<ulong> _authSessions = [];
 
     /// <summary>SteamIDs that were submitted through BeginAuthSession and want a 143 verdict.</summary>
-    private readonly HashSet<ulong> verdictSubscribers = [];
+    private readonly HashSet<ulong> _verdictSubscribers = [];
 
-    /// <summary>What the logon status carries. Takes <see cref="sync"/>; called once per logon
+    /// <summary>What the logon status carries. Takes <see cref="_sync"/>; called once per logon
     /// from the pump thread, so it must stay a copy of nine fields.</summary>
     public ServerStatus CaptureStatus()
     {
-        lock (sync)
+        lock (_sync)
         {
-            return new ServerStatus(appId, gamePort, queryPort, spectatorPort, engineFlags, modDir, version, dedicated, passwordProtected);
+            return new ServerStatus(_appId, _gamePort, _queryPort, _spectatorPort, _engineFlags, _modDir, _version, _dedicated, _passwordProtected);
         }
     }
 
-    /// <summary>What a heartbeat carries. Takes <see cref="sync"/>; called once per heartbeat from
+    /// <summary>What a heartbeat carries. Takes <see cref="_sync"/>; called once per heartbeat from
     /// the pump thread, so it must stay a copy of the description and the player list.</summary>
     public HeartbeatStatus CaptureHeartbeat()
     {
-        lock (sync)
+        lock (_sync)
         {
-            ulong[] steamIds = new ulong[players.Count];
+            ulong[] steamIds = new ulong[_players.Count];
             int i = 0;
-            foreach (ulong steamId in players.Keys)
+            foreach (ulong steamId in _players.Keys)
             {
                 steamIds[i++] = steamId;
             }
 
             return new HeartbeatStatus
             {
-                Revision = revision,
-                GamePort = gamePort,
-                QueryPort = queryPort,
-                SpectatorPort = spectatorPort,
-                ServerName = serverName,
-                GameDescription = gameDescription,
-                SpectatorServerName = spectatorServerName,
-                AppId = appId,
-                GameDirectory = modDir,
-                Version = version,
-                Product = product,
-                Region = region,
+                Revision = _revision,
+                GamePort = _gamePort,
+                QueryPort = _queryPort,
+                SpectatorPort = _spectatorPort,
+                ServerName = _serverName,
+                GameDescription = _gameDescription,
+                SpectatorServerName = _spectatorServerName,
+                AppId = _appId,
+                GameDirectory = _modDir,
+                Version = _version,
+                Product = _product,
+                Region = _region,
                 Players = steamIds,
-                MaxPlayers = maxPlayers,
-                BotCount = botPlayers,
-                Passworded = passwordProtected,
-                Secure = secure,
-                Dedicated = dedicated,
-                GameData = gameData,
-                GameType = gameTags,
-                Map = mapName,
+                MaxPlayers = _maxPlayers,
+                BotCount = _botPlayers,
+                Passworded = _passwordProtected,
+                Secure = _secure,
+                Dedicated = _dedicated,
+                GameData = _gameData,
+                GameType = _gameTags,
+                Map = _mapName,
             };
         }
     }
 
     /// <summary>
     /// The users that connected with a connect blob so far, with the address and token each brought.
-    /// Takes <see cref="sync"/>; they are what GSPlayerList carries.
+    /// Takes <see cref="_sync"/>; they are what GSPlayerList carries.
     /// </summary>
     public (ulong SteamId, uint Ip, byte[] Token)[] CaptureConnectedUsers()
     {
-        lock (sync)
+        lock (_sync)
         {
-            List<(ulong, uint, byte[])> users = new();
-            foreach (KeyValuePair<ulong, Player> entry in players)
+            List<(ulong, uint, byte[])> users = [];
+            foreach (KeyValuePair<ulong, Player> entry in _players)
             {
                 if (entry.Value.Token.Length != 0)
                 {
@@ -87,17 +87,17 @@ internal sealed partial class GameServerSession
                 }
             }
 
-            return users.ToArray();
+            return [.. users];
         }
     }
 
     public void OnLogOnSucceeded(ulong newSteamId, uint newPublicIp, string country)
     {
-        lock (sync)
+        lock (_sync)
         {
-            loggedOn = true;
-            steamID = newSteamId;
-            publicIP = newPublicIp;
+            _loggedOn = true;
+            _steamID = newSteamId;
+            _publicIP = newPublicIp;
         }
 
         Utils.IpCountryCode = country;
@@ -129,12 +129,12 @@ internal sealed partial class GameServerSession
     public void OnLoggedOff(EResult result, bool engineAsked = false)
     {
         bool wasLoggedOn;
-        lock (sync)
+        lock (_sync)
         {
-            wasLoggedOn = loggedOn || engineAsked;
-            loggedOn = false;
-            steamID = 0;
-            secure = false;
+            wasLoggedOn = _loggedOn || engineAsked;
+            _loggedOn = false;
+            _steamID = 0;
+            _secure = false;
         }
 
         if (!wasLoggedOn)
@@ -152,7 +152,7 @@ internal sealed partial class GameServerSession
     /// </summary>
     public void OnPolicyResponse(bool isSecure)
     {
-        secure = isSecure;
+        _secure = isSecure;
 
         Span<byte> payload = [isSecure ? (byte)1 : (byte)0]; // GSPolicyResponse_t
         Callbacks.Post(CallbackId.GSPolicyResponse, payload);
@@ -165,9 +165,9 @@ internal sealed partial class GameServerSession
     /// </summary>
     public void OnClientApproved(ulong clientSteamId, ulong ownerSteamId)
     {
-        lock (sync)
+        lock (_sync)
         {
-            if (players.TryGetValue(clientSteamId, out Player? player))
+            if (_players.TryGetValue(clientSteamId, out Player? player))
             {
                 player.Verdict = ConnectVerdict.Approved;
             }
@@ -187,10 +187,10 @@ internal sealed partial class GameServerSession
     public void OnClientDenied(ulong clientSteamId, EDenyReason reason, string text)
     {
         bool report;
-        lock (sync)
+        lock (_sync)
         {
-            players.Remove(clientSteamId);
-            report = (engineFlags & PrivateFlag) == 0;
+            _players.Remove(clientSteamId);
+            report = (_engineFlags & PrivateFlag) == 0;
         }
 
         if (report)
@@ -248,9 +248,9 @@ internal sealed partial class GameServerSession
 
     private void PostVerdict(ulong clientSteamId, EAuthSessionResponse response, ulong ownerSteamId)
     {
-        lock (sync)
+        lock (_sync)
         {
-            if (!verdictSubscribers.Remove(clientSteamId))
+            if (!_verdictSubscribers.Remove(clientSteamId))
             {
                 return;
             }
@@ -292,29 +292,29 @@ internal sealed partial class GameServerSession
 
     public void OnRestartRequested(string message)
     {
-        restartRequested = true;
+        _restartRequested = true;
         Runtime.Log("Steam wants a restart: " + message);
     }
 
     public void Shutdown()
     {
-        lock (sync)
+        lock (_sync)
         {
-            if (disposed)
+            if (_disposed)
             {
                 return;
             }
 
-            disposed = true;
-            loggedOn = false;
-            steamID = 0;
+            _disposed = true;
+            _loggedOn = false;
+            _steamID = 0;
         }
 
         SteamBackend? target;
-        lock (backendLock)
+        lock (_backendLock)
         {
-            target = backend;
-            backend = null;
+            target = _backend;
+            _backend = null;
         }
 
         target?.Shutdown();

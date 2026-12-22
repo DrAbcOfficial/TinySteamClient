@@ -12,7 +12,6 @@ internal static class Utils
     /// <summary>k_EUniversePublic</summary>
     public static int ConnectedUniverse => (int)EUniverse.Public;
 
-    private static readonly nint s_english = NativeText.Intern("english");
     private static readonly long s_loadedAt = Environment.TickCount64;
 
     /// <summary>The country as the engine is handed it. Interned when it is set, so that reading it
@@ -38,5 +37,5 @@ internal static class Utils
     public static uint AppId => AppIdentity.Current;
 
     /// <summary>English: the server runs without a Steam client to ask for a language.</summary>
-    public static nint SteamUILanguage => s_english;
+    public static nint SteamUILanguage { get; } = NativeText.Intern("english");
 }

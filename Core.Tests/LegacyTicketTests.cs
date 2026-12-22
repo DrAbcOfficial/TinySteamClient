@@ -44,12 +44,12 @@ internal static class LegacyTicketTests
         Check.True(error.Contains("version 3"), "the reason names the version: " + error);
 
         // The lengths have to add up.
-        Check.False(LegacyTicket.TryParse(new byte[27], out _, out error), "shorter than a token");
-        Check.False(LegacyTicket.TryParse(WithUInt32(Ticket(), 0, 21), out _, out error), "a token of 21 bytes");
-        Check.False(LegacyTicket.TryParse(WithUInt32(Ticket(), 24, 173), out _, out error), "a certificate shorter than a header and a signature");
-        Check.False(LegacyTicket.TryParse(WithUInt32(Ticket(), 24, 175), out _, out error), "a certificate longer than the blob");
-        Check.False(LegacyTicket.TryParse(WithUInt32(Ticket(), 28, 45), out _, out error), "a header of 45 bytes");
-        Check.False(LegacyTicket.TryParse(WithUInt32(Ticket(), 28, 47), out _, out error), "a header overlapping the signature");
+        Check.False(LegacyTicket.TryParse(new byte[27], out _, out _), "shorter than a token");
+        Check.False(LegacyTicket.TryParse(WithUInt32(Ticket(), 0, 21), out _, out _), "a token of 21 bytes");
+        Check.False(LegacyTicket.TryParse(WithUInt32(Ticket(), 24, 173), out _, out _), "a certificate shorter than a header and a signature");
+        Check.False(LegacyTicket.TryParse(WithUInt32(Ticket(), 24, 175), out _, out _), "a certificate longer than the blob");
+        Check.False(LegacyTicket.TryParse(WithUInt32(Ticket(), 28, 45), out _, out _), "a header of 45 bytes");
+        Check.False(LegacyTicket.TryParse(WithUInt32(Ticket(), 28, 47), out _, out _), "a header overlapping the signature");
     }
 
     /// <summary>
@@ -58,7 +58,7 @@ internal static class LegacyTicketTests
     /// </summary>
     private static byte[] Ticket(uint version = 4, int licenses = 0, int trailing = 0)
     {
-        int headerLength = 46 + 4 * licenses;
+        int headerLength = 46 + (4 * licenses);
         int certificateLength = headerLength + 128 + trailing;
         byte[] blob = new byte[4 + 20 + 4 + certificateLength];
 

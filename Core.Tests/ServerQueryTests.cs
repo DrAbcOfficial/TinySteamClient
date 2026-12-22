@@ -134,20 +134,20 @@ internal static class ServerQueryTests
 
         byte[] reply = ServerQuery.PlayerReply(players);
         Check.Equal((byte)Fit, reply[5], "player count: as many as fit the packet");
-        Check.Equal(6 + Fit * EntryBytes, reply.Length, "player reply length");
+        Check.Equal(6 + (Fit * EntryBytes), reply.Length, "player reply length");
         Check.Equal((byte)'D', reply[4], "player reply type");
         for (int i = 0; i < Fit; i++)
         {
-            Check.Equal((byte)0, reply[6 + i * EntryBytes], "the index of a player is 0");
-            Check.Equal(i, BinaryPrimitives.ReadInt32LittleEndian(reply.AsSpan(6 + i * EntryBytes + 5)), "its score");
+            Check.Equal((byte)0, reply[6 + (i * EntryBytes)], "the index of a player is 0");
+            Check.Equal(i, BinaryPrimitives.ReadInt32LittleEndian(reply.AsSpan(6 + (i * EntryBytes) + 5)), "its score");
         }
 
-        reply = ServerQuery.PlayerReply(players[..200]);
+        reply = ServerQuery.PlayerReply(players.AsSpan()[..200]);
         Check.Equal((byte)Fit, reply[5], "a list too long for the packet is cut at the packet");
 
-        reply = ServerQuery.PlayerReply(players[..16]);
+        reply = ServerQuery.PlayerReply(players.AsSpan()[..16]);
         Check.Equal((byte)16, reply[5], "a list that fits is whole");
-        Check.Equal(6 + 16 * EntryBytes, reply.Length, "player reply length");
+        Check.Equal(6 + (16 * EntryBytes), reply.Length, "player reply length");
 
         reply = ServerQuery.PlayerReply([]);
         Check.Bytes([0xFF, 0xFF, 0xFF, 0xFF, (byte)'D', 0], reply, "no players");
@@ -169,7 +169,7 @@ internal static class ServerQueryTests
         Check.True(packet.Length <= 2048, $"a packet of {packet.Length} bytes stays below 2048");
         Check.Bytes([0xFF, 0xFF, 0xFF, 0xFF, (byte)'E'], packet.AsSpan(0, 5), "an S2A_RULES");
         Check.Equal((ushort)200, BinaryPrimitives.ReadUInt16LittleEndian(packet.AsSpan(5)), "the count of all the rules");
-        Check.Equal(7 + (ServerQuery.MaxReplyBytes - 7) / RuleBytes * RuleBytes, packet.Length, "whole rules, and nothing cut");
+        Check.Equal(7 + ((ServerQuery.MaxReplyBytes - 7) / RuleBytes * RuleBytes), packet.Length, "whole rules, and nothing cut");
         Check.Equal((ServerQuery.MaxReplyBytes - 7) / RuleBytes, CountRules([packet]), "the rules that fit");
 
         // A rule longer than a datagram is cut to fit one.

@@ -10,7 +10,7 @@ namespace TinySteamClient.Steam.Network;
 /// </summary>
 internal static class ServerMemory
 {
-    private static readonly TimeSpan Memory = TimeSpan.FromMinutes(5);
+    private static readonly TimeSpan s_memory = TimeSpan.FromMinutes(5);
     private static readonly Lock s_gate = new();
     private static readonly Dictionary<string, DateTime> s_badSince = new(StringComparer.OrdinalIgnoreCase);
     private static string? s_lastAttempt;
@@ -36,7 +36,7 @@ internal static class ServerMemory
                 // Described once per candidate: this walks the whole list on every attempt, and the
                 // name is needed for the lookup and for both comparisons.
                 string name = Describe(candidate);
-                DateTime failedAt = s_badSince.TryGetValue(name, out DateTime since) && now - since < Memory ? since : DateTime.MinValue;
+                DateTime failedAt = s_badSince.TryGetValue(name, out DateTime since) && now - since < s_memory ? since : DateTime.MinValue;
                 if (best == null
                     || failedAt < bestFailedAt
                     || (failedAt == bestFailedAt && bestName == s_lastAttempt && name != s_lastAttempt))

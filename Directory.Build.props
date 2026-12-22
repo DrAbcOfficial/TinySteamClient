@@ -1,0 +1,10 @@
+<Project>
+
+  <!-- Every rule of the .NET analyzers runs in every build, and the coding conventions of
+       .editorconfig with them: what departs from either is a warning. -->
+  <PropertyGroup>
+    <AnalysisMode>All</AnalysisMode>
+    <EnforceCodeStyleInBuild>true</EnforceCodeStyleInBuild>
+  </PropertyGroup>
+
+</Project>
