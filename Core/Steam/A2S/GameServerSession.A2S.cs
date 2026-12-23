@@ -1,6 +1,7 @@
 using System.Buffers.Binary;
 using System.Diagnostics;
 using System.Security.Cryptography;
+using System.Text;
 using TinySteamClient.Steam.A2S;
 
 namespace TinySteamClient.Steam;
@@ -122,7 +123,7 @@ internal sealed partial class GameServerSession
                     ServerQuery.Info info;
                     lock (_sync)
                     {
-                        info = CaptureInfo();
+                        info = CaptureInfo(includeAddress: s_a2sLegacy);
                     }
 
                     EnqueueReply(ServerQuery.InfoReply(in info, s_a2sLegacy, identity: behind == 0), srcIp, srcPort);
@@ -154,7 +155,7 @@ internal sealed partial class GameServerSession
                         lock (_sync)
                         {
                             // A copy: the span RuleReply takes must not outlive the lock.
-                            rules = [.. _keyValues];
+                            rules = CaptureRules();
                         }
 
                         // No rules, nothing to reply: as the real client keeps quiet.
@@ -197,16 +198,8 @@ internal sealed partial class GameServerSession
 
     private static bool IsInfoRequest(ReadOnlySpan<byte> key)
     {
-        // "Source Engine Query" without regard to case, on either side.
-        for (int i = 0; i < key.Length; i++)
-        {
-            if (char.ToUpperInvariant((char)key[i]) != char.ToUpperInvariant((char)ServerQuery.InfoRequest[i]))
-            {
-                return false;
-            }
-        }
-
-        return true;
+        // "Source Engine Query" without regard to case, SIMD-accelerated on ASCII bytes.
+        return Ascii.EqualsIgnoreCase(key, ServerQuery.InfoRequest);
     }
 
     public int GetNextOutgoingPacket(Span<byte> buffer, out uint ip, out ushort port)
@@ -336,11 +329,11 @@ internal sealed partial class GameServerSession
     }
 
     /// <summary>What an A2S_INFO reply describes. Requires <see cref="_sync"/> to be held.</summary>
-    private ServerQuery.Info CaptureInfo()
+    private ServerQuery.Info CaptureInfo(bool includeAddress)
     {
         return new ServerQuery.Info
         {
-            Address = $"{FormatAddress(_gameIp == 0 ? _publicIP : _gameIp)}:{_gamePort}",
+            Address = includeAddress ? $"{(_gameIp == 0 ? _publicIP : _gameIp).ToIPv4String()}:{_gamePort}" : string.Empty,
             Name = _serverName,
             Map = _mapName,
             Folder = _modDir,

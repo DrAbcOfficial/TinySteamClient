@@ -50,9 +50,19 @@ inline size_t slot(const Encoding& encoding)
     if (code[jump] == 0x20)  // jmp [rax]
         return 0;
     if (code[jump] == 0x60)  // jmp [rax+disp8]
-        return static_cast<signed char>(code[jump + 1]) / sizeof(void*);
+    {
+        const auto disp = static_cast<signed char>(code[jump + 1]);
+        return disp >= 0 ? static_cast<size_t>(disp) / sizeof(void*) : noSlot;
+    }
     if (code[jump] == 0xA0)  // jmp [rax+disp32]
-        return static_cast<int32_t>(code[jump + 1] | code[jump + 2] << 8 | code[jump + 3] << 16 | code[jump + 4] << 24) / sizeof(void*);
+    {
+        const uint32_t raw = static_cast<uint32_t>(code[jump + 1])
+            | (static_cast<uint32_t>(code[jump + 2]) << 8)
+            | (static_cast<uint32_t>(code[jump + 3]) << 16)
+            | (static_cast<uint32_t>(code[jump + 4]) << 24);
+        const auto disp = static_cast<int32_t>(raw);
+        return disp >= 0 ? static_cast<size_t>(disp) / sizeof(void*) : noSlot;
+    }
     return noSlot;
 #elif defined(__GNUG__) || defined(__clang__)
     if (encoding.word[0] % sizeof(void*) != 1)

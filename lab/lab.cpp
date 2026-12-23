@@ -59,6 +59,7 @@
 #include <fstream>
 #include <functional>
 #include <set>
+#include <span>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -279,7 +280,7 @@ public:
         return true;
     }
 
-    [[nodiscard]] bool sendTo(uint32_t address, uint16_t port, const std::vector<uint8_t>& datagram) const
+    [[nodiscard]] bool sendTo(uint32_t address, uint16_t port, std::span<const uint8_t> datagram) const
     {
         sockaddr_in peer = socketAddress(address, port);
         const auto sent = ::sendto(m_socket, reinterpret_cast<const char*>(datagram.data()), static_cast<int>(datagram.size()), 0,
@@ -457,12 +458,12 @@ std::vector<uint8_t> request(uint8_t type, const std::vector<uint8_t>& tail = {}
     return datagram;
 }
 
-bool isReply(const std::vector<uint8_t>& datagram)
+bool isReply(std::span<const uint8_t> datagram)
 {
     return datagram.size() >= 5 && datagram[0] == 0xFF && datagram[1] == 0xFF && datagram[2] == 0xFF && datagram[3] == 0xFF;
 }
 
-uint8_t typeOf(const std::vector<uint8_t>& datagram)
+uint8_t typeOf(std::span<const uint8_t> datagram)
 {
     return isReply(datagram) ? datagram[4] : 0;
 }
@@ -486,14 +487,14 @@ std::string describe(const std::vector<std::vector<uint8_t>>& replies)
 // Walks a reply; what is not there to read leaves it failed.
 struct Reader
 {
-    Reader(const std::vector<uint8_t>& datagram, size_t at)
-        : data(datagram.data()), length(datagram.size()), at(at)
+    Reader(std::span<const uint8_t> datagram, size_t at)
+        : data(datagram), at(at)
     {
     }
 
     uint8_t byte()
     {
-        if (at >= length)
+        if (at >= data.size())
         {
             ok = false;
             return 0;
@@ -526,18 +527,15 @@ struct Reader
 
     float single()
     {
-        uint32_t bits = uint32();
-        float value = 0.0F;
-        std::memcpy(&value, &bits, sizeof value);
-        return value;
+        return std::bit_cast<float>(uint32());
     }
 
     std::string text()
     {
         std::string value;
-        while (at < length && data[at] != 0)
+        while (at < data.size() && data[at] != 0)
             value.push_back(static_cast<char>(data[at++]));
-        if (at >= length)
+        if (at >= data.size())
             ok = false;
         else
             at++;
@@ -548,11 +546,10 @@ struct Reader
     // past its last one, does not read back.
     [[nodiscard]] bool done() const
     {
-        return ok && at == length;
+        return ok && at == data.size();
     }
 
-    const uint8_t* data;
-    size_t length;
+    std::span<const uint8_t> data;
     size_t at;
     bool ok = true;
 };
@@ -584,7 +581,7 @@ struct Info
 
 // S2A_INFO Source: the fields in the order they are laid out, the extra-data flags last, and what
 // they name behind them.
-bool readInfo(const std::vector<uint8_t>& reply, Info& info)
+bool readInfo(std::span<const uint8_t> reply, Info& info)
 {
     Reader reader(reply, 5);
     info.protocol = reader.byte();
@@ -601,7 +598,7 @@ bool readInfo(const std::vector<uint8_t>& reply, Info& info)
     info.password = reader.byte() != 0;
     info.secure = reader.byte() != 0;
     info.version = reader.text();
-    if (reader.at < reader.length)
+    if (reader.at < reader.data.size())
         info.flags = reader.byte();
     if (info.flags & 0x80)
         info.gamePort = reader.uint16();
@@ -627,7 +624,7 @@ struct Player
     uint8_t index = 0;
 };
 
-bool readPlayers(const std::vector<uint8_t>& reply, std::vector<Player>& players)
+bool readPlayers(std::span<const uint8_t> reply, std::vector<Player>& players)
 {
     Reader reader(reply, 5);
     const uint8_t count = reader.byte();
@@ -646,11 +643,11 @@ bool readPlayers(const std::vector<uint8_t>& reply, std::vector<Player>& players
 using Rules = std::vector<std::pair<std::string, std::string>>;
 
 // S2A_RULES: the count of all the rules up front, then name and value to the end of the packet.
-bool readRules(const std::vector<uint8_t>& reply, uint16_t& count, Rules& rules)
+bool readRules(std::span<const uint8_t> reply, uint16_t& count, Rules& rules)
 {
     Reader reader(reply, 5);
     count = reader.uint16();
-    while (reader.at < reader.length && reader.ok)
+    while (reader.at < reader.data.size() && reader.ok)
     {
         const std::string name = reader.text();
         const std::string value = reader.text();
@@ -699,7 +696,7 @@ public:
 
     // Sends and gathers what comes back: until the line is quiet after the first reply, or
     // nothing came for a while. Nothing at all where nothing is the answer.
-    const std::vector<std::vector<uint8_t>>& send(const std::vector<uint8_t>& datagram)
+    const std::vector<std::vector<uint8_t>>& send(std::span<const uint8_t> datagram)
     {
         m_replies.clear();
         if (!m_socket.sendTo(m_address, m_port, datagram))
@@ -816,9 +813,9 @@ private:
         return true;
     }
 
-    static std::vector<uint8_t> replace(const std::vector<uint8_t>& datagram, const std::vector<uint8_t>& from, const std::vector<uint8_t>& to)
+    static std::vector<uint8_t> replace(std::span<const uint8_t> datagram, std::span<const uint8_t> from, std::span<const uint8_t> to)
     {
-        std::vector<uint8_t> result = datagram;
+        std::vector<uint8_t> result(datagram.begin(), datagram.end());
         const auto at = std::ranges::search(result, from);
         if (!at.empty())
             std::ranges::copy(to, at.begin());
@@ -1073,15 +1070,10 @@ struct Options
     std::string name = "TinySteamClient lab: an online check, not a game server";
 };
 
-// Whether a class declares a method. The interface classes differ in what they have, and a call to
-// what a class lacks does not compile: the question is put to the compiler, for each class.
-#define DECLARES(Trait, ...) \
-    template<class Of, class = void> struct Trait : std::false_type {}; \
-    template<class Of> struct Trait<Of, std::void_t<decltype __VA_ARGS__>> : std::true_type {};
-
 // HandleIncomingPacket and GetNextOutgoingPacket: on the game server from 011 on, and on the master
 // server updater before.
-DECLARES(DeclaresDatagrams, (std::declval<Of*>()->HandleIncomingPacket(nullptr, 0, 0, 0)))
+template<class Of>
+concept DeclaresDatagrams = requires(Of* o) { o->HandleIncomingPacket(nullptr, 0, 0, 0); };
 
 // What an engine is to the library: a game server interface, the pipe its callbacks come by, and
 // the socket of its game port.
@@ -1191,7 +1183,7 @@ private:
             m_received++;
             if (m_handle)
                 m_handle(buffer, received, fromAddress, fromPort);
-            else if constexpr (DeclaresDatagrams<GameServer>::value)
+            else if constexpr (DeclaresDatagrams<GameServer>)
                 m_gameServer->HandleIncomingPacket(buffer, received, fromAddress, fromPort);
         }
     }
@@ -1206,12 +1198,12 @@ private:
             int length = 0;
             if (m_next)
                 length = m_next(buffer, sizeof buffer, &address, &port);
-            else if constexpr (DeclaresDatagrams<GameServer>::value)
+            else if constexpr (DeclaresDatagrams<GameServer>)
                 length = m_gameServer->GetNextOutgoingPacket(buffer, sizeof buffer, &address, &port);
             if (length <= 0)
                 break;
             m_sent++;
-            if (!m_socket.sendTo(address, port, std::vector<uint8_t>(buffer, buffer + length)))
+            if (!m_socket.sendTo(address, port, std::span<const uint8_t>(buffer, static_cast<size_t>(length))))
                 line("could not send a reply of %d bytes to %s:%u", length, describe(address).c_str(), static_cast<unsigned>(port));
         }
     }
@@ -1688,14 +1680,15 @@ template<> struct Before011<ISteamGameServer002>
     }
 };
 
-DECLARES(DeclaresPublicAddress, (std::declval<Of*>()->GetPublicIP()))
+template<class Of>
+concept DeclaresPublicAddress = requires(Of* o) { o->GetPublicIP(); };
 
 // The public address as a number where the game server version has GetPublicIP (008 on), and
 // nothing where it has not: what logOnAndRun is asked for it.
 template<class GameServer>
 std::function<uint32_t()> publicAddress(GameServer* gameServer)
 {
-    if constexpr (DeclaresPublicAddress<GameServer>::value)
+    if constexpr (DeclaresPublicAddress<GameServer>)
         return [gameServer] { return gameServer->GetPublicIP(); };
     else
         return {};
@@ -1797,51 +1790,53 @@ static_assert(sizeof(g_clientVersions) / sizeof(g_clientVersions[0]) == 18, "Ste
 static_assert(sizeof(g_gameServerVersions) / sizeof(g_gameServerVersions[0]) == 15, "SteamGameServer002 to 016, in the order of their numbers");
 
 // The accessors a client class declares.
-DECLARES(DeclaresUserWithoutType, (std::declval<Of*>()->CreateLocalUser(static_cast<HSteamPipe*>(nullptr))))
-DECLARES(DeclaresGeneric, (std::declval<Of*>()->GetISteamGenericInterface(HSteamUser(), HSteamPipe(), static_cast<const char*>(nullptr))))
-DECLARES(DeclaresUpdater, (std::declval<Of*>()->GetISteamMasterServerUpdater(HSteamUser(), HSteamPipe(), static_cast<const char*>(nullptr))))
-DECLARES(DeclaresVac, (std::declval<Of*>()->GetIVAC(HSteamUser())))
-DECLARES(DeclaresUniverseName, (std::declval<Of*>()->GetUniverseName(k_EUniversePublic)))
-DECLARES(DeclaresBilling, (std::declval<Of*>()->GetISteamBilling(HSteamUser(), HSteamPipe(), static_cast<const char*>(nullptr))))
-DECLARES(DeclaresContentServer, (std::declval<Of*>()->GetISteamContentServer(HSteamUser(), HSteamPipe(), static_cast<const char*>(nullptr))))
-DECLARES(DeclaresServerStats, (std::declval<Of*>()->GetISteamGameServerStats(HSteamUser(), HSteamPipe(), static_cast<const char*>(nullptr))))
-DECLARES(DeclaresHttp, (std::declval<Of*>()->GetISteamHTTP(HSteamUser(), HSteamPipe(), static_cast<const char*>(nullptr))))
-DECLARES(DeclaresApps, (std::declval<Of*>()->GetISteamApps(HSteamUser(), HSteamPipe(), static_cast<const char*>(nullptr))))
-DECLARES(DeclaresNetworking, (std::declval<Of*>()->GetISteamNetworking(HSteamUser(), HSteamPipe(), static_cast<const char*>(nullptr))))
-DECLARES(DeclaresInit, (std::declval<Of*>()->InitGameServer(0, 0, 0, 0, 0, nullptr)))
+template<class Of>
+concept DeclaresUserWithoutType = requires(Of* o) { o->CreateLocalUser(static_cast<HSteamPipe*>(nullptr)); };
+template<class Of>
+concept DeclaresGeneric = requires(Of* o) { o->GetISteamGenericInterface(HSteamUser(), HSteamPipe(), static_cast<const char*>(nullptr)); };
+template<class Of>
+concept DeclaresUpdater = requires(Of* o) { o->GetISteamMasterServerUpdater(HSteamUser(), HSteamPipe(), static_cast<const char*>(nullptr)); };
+template<class Of>
+concept DeclaresVac = requires(Of* o) { o->GetIVAC(HSteamUser()); };
+template<class Of>
+concept DeclaresUniverseName = requires(Of* o) { o->GetUniverseName(k_EUniversePublic); };
+template<class Of>
+concept DeclaresBilling = requires(Of* o) { o->GetISteamBilling(HSteamUser(), HSteamPipe(), static_cast<const char*>(nullptr)); };
+template<class Of>
+concept DeclaresContentServer = requires(Of* o) { o->GetISteamContentServer(HSteamUser(), HSteamPipe(), static_cast<const char*>(nullptr)); };
+template<class Of>
+concept DeclaresServerStats = requires(Of* o) { o->GetISteamGameServerStats(HSteamUser(), HSteamPipe(), static_cast<const char*>(nullptr)); };
+template<class Of>
+concept DeclaresHttp = requires(Of* o) { o->GetISteamHTTP(HSteamUser(), HSteamPipe(), static_cast<const char*>(nullptr)); };
+template<class Of>
+concept DeclaresApps = requires(Of* o) { o->GetISteamApps(HSteamUser(), HSteamPipe(), static_cast<const char*>(nullptr)); };
+template<class Of>
+concept DeclaresNetworking = requires(Of* o) { o->GetISteamNetworking(HSteamUser(), HSteamPipe(), static_cast<const char*>(nullptr)); };
+template<class Of>
+concept DeclaresInit = requires(Of* o) { o->InitGameServer(0, 0, 0, 0, 0, nullptr); };
 
 // The game server versions before 011 are the ones without InitGameServer.
 template<class GameServer>
-inline constexpr bool IsBefore011 = !DeclaresInit<GameServer>::value;
+inline constexpr bool IsBefore011 = !DeclaresInit<GameServer>;
 
 // The user of a game server: through CreateLocalUser as the version declares it.
-template<class Client, class = void>
-struct LocalUser
-{
-    static HSteamUser of(Client* client, HSteamPipe* pipe)
-    {
-        return client->CreateLocalUser(pipe, k_EAccountTypeGameServer);
-    }
-};
-
-// 006 and 007 name no account type: the library gives the game server's.
 template<class Client>
-struct LocalUser<Client, std::void_t<decltype(std::declval<Client*>()->CreateLocalUser(static_cast<HSteamPipe*>(nullptr)))>>
+HSteamUser createLocalUserFor(Client* client, HSteamPipe* pipe)
 {
-    static HSteamUser of(Client* client, HSteamPipe* pipe)
-    {
+    if constexpr (DeclaresUserWithoutType<Client>)
         return client->CreateLocalUser(pipe);
-    }
-};
+    else
+        return client->CreateLocalUser(pipe, k_EAccountTypeGameServer);
+}
 
 // The updater of the game servers before 011: through the accessor of the versions that have one,
 // by name through the generic accessor of the others.
 template<class Client>
 ISteamMasterServerUpdater* updaterOf(Client* client, HSteamUser user, HSteamPipe pipe)
 {
-    if constexpr (DeclaresUpdater<Client>::value)
+    if constexpr (DeclaresUpdater<Client>)
         return client->GetISteamMasterServerUpdater(user, pipe, STEAMMASTERSERVERUPDATER_INTERFACE_VERSION);
-    else if constexpr (DeclaresGeneric<Client>::value)
+    else if constexpr (DeclaresGeneric<Client>)
         return static_cast<ISteamMasterServerUpdater*>(client->GetISteamGenericInterface(user, pipe, STEAMMASTERSERVERUPDATER_INTERFACE_VERSION));
     else
         return nullptr;
@@ -1863,7 +1858,7 @@ void sweep(const char* version, CreateInterfaceFn createInterface)
         return;
 
     HSteamPipe pipe = client->CreateSteamPipe();
-    const HSteamUser user = LocalUser<Client>::of(client, &pipe);
+    const HSteamUser user = createLocalUserFor(client, &pipe);
     if (!quiet(user != 0, std::string("a game server user is created through ") + version))
         return;
 
@@ -1886,11 +1881,11 @@ void sweep(const char* version, CreateInterfaceFn createInterface)
     quiet(client->GetISteamUtils(pipe, "SteamUtils012") == nullptr, std::string("no SteamUtils012 through ") + version);
 
     quiet(updaterOf(client, user, pipe) != nullptr, std::string("SteamMasterServerUpdater001 through ") + version);
-    if constexpr (DeclaresUpdater<Client>::value)
+    if constexpr (DeclaresUpdater<Client>)
         quiet(client->GetISteamMasterServerUpdater(user, pipe, "SteamMasterServerUpdater002") == nullptr,
               std::string("no SteamMasterServerUpdater002 through ") + version);
 
-    if constexpr (DeclaresGeneric<Client>::value)
+    if constexpr (DeclaresGeneric<Client>)
     {
 #define BY_NAME(Interface, Name)                                                                                 \
         {                                                                                                        \
@@ -1908,25 +1903,25 @@ void sweep(const char* version, CreateInterfaceFn createInterface)
               std::string("no SteamFriends016 by name through ") + version);
     }
 
-    if constexpr (DeclaresVac<Client>::value)
+    if constexpr (DeclaresVac<Client>)
         quiet(client->GetIVAC(user) == nullptr, std::string("no VAC through ") + version);
-    if constexpr (DeclaresUniverseName<Client>::value)
+    if constexpr (DeclaresUniverseName<Client>)
         quiet(std::strcmp(client->GetUniverseName(k_EUniversePublic), "Public") == 0
                   && std::strcmp(client->GetUniverseName(k_EUniverseDev), "Dev") == 0
                   && std::strcmp(client->GetUniverseName(static_cast<EUniverse>(99)), "Unknown") == 0,
               std::string("the universes are named through ") + version);
-    if constexpr (DeclaresBilling<Client>::value)
+    if constexpr (DeclaresBilling<Client>)
         quiet(client->GetISteamBilling(user, pipe, "") == nullptr, std::string("no billing through ") + version);
-    if constexpr (DeclaresContentServer<Client>::value)
+    if constexpr (DeclaresContentServer<Client>)
         quiet(client->GetISteamContentServer(user, pipe, "") == nullptr, std::string("no content server through ") + version);
-    if constexpr (DeclaresServerStats<Client>::value)
+    if constexpr (DeclaresServerStats<Client>)
         quiet(client->GetISteamGameServerStats(user, pipe, STEAMGAMESERVERSTATS001_INTERFACE_VERSION) != nullptr,
               std::string("SteamGameServerStats001 through ") + version);
-    if constexpr (DeclaresHttp<Client>::value)
+    if constexpr (DeclaresHttp<Client>)
         quiet(client->GetISteamHTTP(user, pipe, STEAMHTTP002_INTERFACE_VERSION) != nullptr, std::string("STEAMHTTP_INTERFACE_VERSION002 through ") + version);
-    if constexpr (DeclaresApps<Client>::value)
+    if constexpr (DeclaresApps<Client>)
         quiet(client->GetISteamApps(user, pipe, STEAMAPPS005_INTERFACE_VERSION) != nullptr, std::string("STEAMAPPS_INTERFACE_VERSION005 through ") + version);
-    if constexpr (DeclaresNetworking<Client>::value)
+    if constexpr (DeclaresNetworking<Client>)
         quiet(client->GetISteamNetworking(user, pipe, STEAMNETWORKING005_INTERFACE_VERSION) != nullptr,
               std::string("STEAMNETWORKING_INTERFACE_VERSION005 through ") + version);
     quiet(client->GetISteamUser(user, pipe, STEAMUSER016_INTERFACE_VERSION) != nullptr && client->GetISteamUser(user, pipe, "SteamUser017") == nullptr,
@@ -2000,7 +1995,7 @@ int runClientVersion(Library& library, const Options& options, const std::string
     check(createInterface(STEAMMASTERSERVERUPDATER_INTERFACE_VERSION, &status) != nullptr && status == 0, "SteamMasterServerUpdater001 is served by CreateInterface");
 
     HSteamPipe pipe = client->CreateSteamPipe();
-    const HSteamUser user = LocalUser<Client>::of(client, &pipe);
+    const HSteamUser user = createLocalUserFor(client, &pipe);
     check(user != 0, "a game server user is created");
     if (user == 0)
         return 2;

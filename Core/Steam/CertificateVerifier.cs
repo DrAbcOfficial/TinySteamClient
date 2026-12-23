@@ -22,7 +22,10 @@ internal static class CertificateVerifier
     private const int ModulusBytes = 128;
 
     /// <summary>DER DigestInfo for SHA-1, without the digest itself.</summary>
-    private static readonly byte[] s_sha1DigestInfo = Convert.FromHexString("3021300906052b0e03021a05000414");
+    private static ReadOnlySpan<byte> Sha1DigestInfo =>
+    [
+        0x30, 0x21, 0x30, 0x09, 0x06, 0x05, 0x2B, 0x0E, 0x03, 0x02, 0x1A, 0x05, 0x00, 0x04, 0x14,
+    ];
 
     private static readonly BigInteger s_modulus = ReadBigEndian(Convert.FromHexString(ModulusHex));
     private static readonly BigInteger s_exponent = new(PublicExponent);
@@ -60,18 +63,29 @@ internal static class CertificateVerifier
         }
 
         // RSASSA-PKCS1-v1_5: EM = 0x00 0x01 PS 0x00 DigestInfo || hash, with PS being 0xFF bytes.
-        int padding = modulusBytes - 3 - s_sha1DigestInfo.Length - SHA1.HashSizeInBytes;
-        byte[] expected = new byte[modulusBytes];
+        int padding = modulusBytes - 3 - Sha1DigestInfo.Length - SHA1.HashSizeInBytes;
+        Span<byte> expected = stackalloc byte[modulusBytes];
+        expected.Clear();
         expected[1] = 0x01;
-        expected.AsSpan(2, padding).Fill(0xFF);
-        s_sha1DigestInfo.CopyTo(expected.AsSpan(3 + padding));
-        SHA1.HashData(signedData).CopyTo(expected.AsSpan(3 + padding + s_sha1DigestInfo.Length));
+        expected.Slice(2, padding).Fill(0xFF);
+        Sha1DigestInfo.CopyTo(expected[(3 + padding)..]);
+        SHA1.TryHashData(signedData, expected[(3 + padding + Sha1DigestInfo.Length)..], out _);
 
-        byte[] encoded = BigInteger.ModPow(value, exponent, modulus)
-            .ToByteArray(isUnsigned: true, isBigEndian: true);
+        BigInteger decrypted = BigInteger.ModPow(value, exponent, modulus);
+        int encodedLength = decrypted.GetByteCount(isUnsigned: true);
+        if (encodedLength > modulusBytes)
+        {
+            reason = "certificate signature does not verify against Valve's key";
+            return false;
+        }
+
         Span<byte> block = stackalloc byte[modulusBytes];
         block.Clear();
-        encoded.CopyTo(block[(modulusBytes - encoded.Length)..]);
+        if (!decrypted.TryWriteBytes(block[(modulusBytes - encodedLength)..], out _, isUnsigned: true, isBigEndian: true))
+        {
+            reason = "certificate signature does not verify against Valve's key";
+            return false;
+        }
 
         if (!CryptographicOperations.FixedTimeEquals(block, expected))
         {

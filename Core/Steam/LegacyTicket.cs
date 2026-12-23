@@ -76,12 +76,54 @@ internal sealed class LegacyTicket
         Certificate,
     }
 
+    /// <summary>Zero-allocation parsed view over a connect blob for validation on the hot path.</summary>
+    internal readonly ref struct View
+    {
+        public uint Version { get; init; }
+        public ulong SteamID { get; init; }
+        public ulong TokenSteamID { get; init; }
+        public ulong TokenNonce { get; init; }
+        public uint TokenTime { get; init; }
+        public uint AppId { get; init; }
+        public uint TimeIssued { get; init; }
+        public uint TimeExpires { get; init; }
+        public ReadOnlySpan<byte> Token { get; init; }
+        public ReadOnlySpan<byte> CertificateHeader { get; init; }
+        public ReadOnlySpan<byte> Signature { get; init; }
+    }
+
     public static bool TryParse(ReadOnlySpan<byte> blob, out LegacyTicket ticket, out string error)
         => TryParse(blob, out ticket, out error, out _);
 
     public static bool TryParse(ReadOnlySpan<byte> blob, out LegacyTicket ticket, out string error, out Rejection rejection)
     {
-        ticket = null!;
+        if (!TryParseView(blob, out View view, out error, out rejection))
+        {
+            ticket = null!;
+            return false;
+        }
+
+        ticket = new LegacyTicket
+        {
+            Version = view.Version,
+            SteamID = view.SteamID,
+            TokenNonce = view.TokenNonce,
+            TokenSteamID = view.TokenSteamID,
+            TokenTime = view.TokenTime,
+            AppId = view.AppId,
+            TimeIssued = view.TimeIssued,
+            TimeExpires = view.TimeExpires,
+            Token = view.Token.ToArray(),
+            CertificateHeader = view.CertificateHeader.ToArray(),
+            Signature = view.Signature.ToArray(),
+            Blob = blob.ToArray(),
+        };
+        return true;
+    }
+
+    public static bool TryParseView(ReadOnlySpan<byte> blob, out View view, out string error, out Rejection rejection)
+    {
+        view = default;
         rejection = Rejection.Layout;
 
         // The length fields in front of the token and of the certificate.
@@ -126,7 +168,7 @@ internal sealed class LegacyTicket
             return false;
         }
 
-        ticket = new LegacyTicket
+        view = new View
         {
             Version = version,
             SteamID = BinaryPrimitives.ReadUInt64LittleEndian(header[8..]),
@@ -136,10 +178,9 @@ internal sealed class LegacyTicket
             AppId = BinaryPrimitives.ReadUInt32LittleEndian(header[16..]),
             TimeIssued = BinaryPrimitives.ReadUInt32LittleEndian(header[32..]),
             TimeExpires = BinaryPrimitives.ReadUInt32LittleEndian(header[36..]),
-            Token = token.ToArray(),
-            CertificateHeader = header.ToArray(),
-            Signature = certificate.Slice(header.Length, SignatureLength).ToArray(),
-            Blob = blob.ToArray(),
+            Token = token,
+            CertificateHeader = header,
+            Signature = certificate.Slice(header.Length, SignatureLength),
         };
 
         error = string.Empty;

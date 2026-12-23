@@ -111,7 +111,7 @@ internal sealed partial class GameServerSession
     private readonly Lock _backendLock = new();
 
     private readonly Dictionary<ulong, Player> _players = [];
-    private readonly List<(string Name, string Value)> _keyValues = [];
+    private readonly OrderedDictionary<string, string> _keyValues = new(StringComparer.Ordinal);
     private readonly HashSet<(ulong Nonce, ulong SteamId)> _usedTokens = [];
     private readonly Queue<((ulong Nonce, ulong SteamId) Token, long UsedAt)> _usedTokenOrder = new();
 
@@ -215,7 +215,7 @@ internal sealed partial class GameServerSession
         }
 
         AppIdentity.Set(resolved);
-        Runtime.Log($"InitGameServer: appid={resolved} game={FormatAddress(ip)}:{port} query={(query == 0xFFFF ? "shared" : query)} flags=0x{flags:X} version={versionText ?? string.Empty}");
+        Runtime.Log($"InitGameServer: appid={resolved} game={ip.ToIPv4String()}:{port} query={(query == 0xFFFF ? "shared" : query)} flags=0x{flags:X} version={versionText ?? string.Empty}");
 
         SteamBackend? created;
         lock (_backendLock)
@@ -346,8 +346,14 @@ internal sealed partial class GameServerSession
     /// </summary>
     private static string LimitUtf8(string text, int maxBytes)
     {
+        int byteCount = Encoding.UTF8.GetByteCount(text);
+        if (byteCount <= maxBytes)
+        {
+            return text;
+        }
+
         byte[] bytes = Encoding.UTF8.GetBytes(text);
-        return bytes.Length <= maxBytes ? text : Encoding.UTF8.GetString(ServerQuery.TruncateUtf8(bytes, maxBytes));
+        return Encoding.UTF8.GetString(ServerQuery.TruncateUtf8(bytes, maxBytes));
     }
 
     public void SetDedicatedServer(bool value)
@@ -426,17 +432,26 @@ internal sealed partial class GameServerSession
         string text = value ?? string.Empty;
         lock (_sync)
         {
-            for (int i = 0; i < _keyValues.Count; i++)
-            {
-                if (_keyValues[i].Name == name)
-                {
-                    _keyValues[i] = (name, text);
-                    return;
-                }
-            }
-
-            _keyValues.Add((name, text));
+            _keyValues[name] = text;
         }
+    }
+
+    /// <summary>A copy of the rules for A2S_RULES. Requires <see cref="_sync"/>.</summary>
+    private (string Name, string Value)[] CaptureRules()
+    {
+        if (_keyValues.Count == 0)
+        {
+            return [];
+        }
+
+        (string Name, string Value)[] rules = new (string Name, string Value)[_keyValues.Count];
+        int i = 0;
+        foreach (KeyValuePair<string, string> entry in _keyValues)
+        {
+            rules[i++] = (entry.Key, entry.Value);
+        }
+
+        return rules;
     }
 
     // ---------------------------------------------------------------------------------------
@@ -472,7 +487,7 @@ internal sealed partial class GameServerSession
         }
 
         // Outside the lock: a log line is a write to the file.
-        Runtime.Log("SetAdvertiseServerActive(" + value + ")");
+        Runtime.Log($"SetAdvertiseServerActive({value})");
         if (remove)
         {
             Volatile.Read(ref _backend)?.RemoveFromMasterServer();
@@ -644,7 +659,7 @@ internal sealed partial class GameServerSession
             return false;
         }
 
-        if (!LegacyTicket.TryParse(blob, out LegacyTicket ticket, out string error, out LegacyTicket.Rejection rejection))
+        if (!LegacyTicket.TryParseView(blob, out LegacyTicket.View ticket, out string error, out LegacyTicket.Rejection rejection))
         {
             Runtime.Log($"SendUserConnectAndAuthenticate: rejected ({error})");
             if (rejection == LegacyTicket.Rejection.Certificate)
@@ -655,8 +670,8 @@ internal sealed partial class GameServerSession
             return false;
         }
 
-        string? rejectionText = CheckTicket(ticket);
-        if (rejectionText == null && IsReplayedToken(ticket))
+        string? rejectionText = CheckTicket(in ticket);
+        if (rejectionText == null && IsReplayedToken(ticket.TokenNonce, ticket.SteamID))
         {
             rejectionText = "token was already used";
         }
@@ -668,6 +683,7 @@ internal sealed partial class GameServerSession
             return false;
         }
 
+        byte[] token = ticket.Token.ToArray();
         SteamBackend? target = Volatile.Read(ref _backend);
         lock (_sync)
         {
@@ -683,14 +699,14 @@ internal sealed partial class GameServerSession
             {
                 ConnectedAt = Stopwatch.GetTimestamp(),
                 Ip = clientIp,
-                Token = ticket.Token,
+                Token = token,
                 ConnectedAtMilliseconds = NowMilliseconds,
                 Verdict = ConnectVerdict.Pending,
             };
         }
 
-        Runtime.Log($"SendUserConnectAndAuthenticate: steamID={ticket.SteamID:X17} app={ticket.AppId} from {FormatAddress(clientIp)}, handing token to Steam");
-        if (target == null || !target.SubmitConnect(ticket.SteamID, clientIp, ticket.Token))
+        Runtime.Log($"SendUserConnectAndAuthenticate: steamID={ticket.SteamID:X17} app={ticket.AppId} from {clientIp.ToIPv4String()}, handing token to Steam");
+        if (target == null || !target.SubmitConnect(ticket.SteamID, clientIp, token))
         {
             // The backend went away between the check above and the hand-over. Take the connection
             // back out: nothing would ever disconnect it, and the player count would keep it.
@@ -711,24 +727,27 @@ internal sealed partial class GameServerSession
     public void ReportStalledVerdicts()
     {
         long now = NowMilliseconds;
-        ulong[] stalled;
+        List<ulong>? stalledList = null;
         lock (_sync)
         {
-            List<ulong> stalledList = [];
             foreach (KeyValuePair<ulong, Player> entry in _players)
             {
                 if (entry.Value.Verdict == ConnectVerdict.Pending && entry.Value.ConnectedAtMilliseconds + LegacyVerdictMilliseconds < now)
                 {
                     entry.Value.Verdict = ConnectVerdict.Stalled;
+                    stalledList ??= [];
                     stalledList.Add(entry.Key);
                 }
             }
+        }
 
-            stalled = [.. stalledList];
+        if (stalledList == null)
+        {
+            return;
         }
 
         // Outside the lock: posting one allocates and takes the callback queue's own lock.
-        foreach (ulong steamId in stalled)
+        foreach (ulong steamId in stalledList)
         {
             PostDeny(steamId, EDenyReason.SteamValidationStalled, string.Empty);
         }
@@ -848,13 +867,8 @@ internal sealed partial class GameServerSession
         }
     }
 
-    private static string FormatAddress(uint ip)
-    {
-        return ip == 0 ? "0.0.0.0" : $"{ip >> 24}.{(ip >> 16) & 0xFF}.{(ip >> 8) & 0xFF}.{ip & 0xFF}";
-    }
-
     /// <summary>The checks the real client makes before it even talks to Steam.</summary>
-    private static string? CheckTicket(LegacyTicket ticket)
+    private static string? CheckTicket(in LegacyTicket.View ticket)
     {
         uint app = AppIdentity.Current;
         if (ticket.AppId != app)
@@ -883,9 +897,9 @@ internal sealed partial class GameServerSession
 
     /// <summary>Tokens are issued once: a second connection presenting the same one is a replay.
     /// Takes <see cref="_sync"/> itself; nothing in it touches anything but the two containers.</summary>
-    private bool IsReplayedToken(LegacyTicket ticket)
+    private bool IsReplayedToken(ulong nonce, ulong steamId)
     {
-        (ulong, ulong) key = (ticket.TokenNonce, ticket.SteamID);
+        (ulong, ulong) key = (nonce, steamId);
         lock (_sync)
         {
             long cutoff = NowMilliseconds - TokenMemoryMilliseconds;

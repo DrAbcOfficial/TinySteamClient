@@ -29,15 +29,22 @@ internal static unsafe class CoreApi
     }
 
     /// <summary>
-    /// tinysteam.h TinySteamIPAddress: IPv4 in the first four bytes (host order), then the type.
-    /// Pack = 4 keeps the struct at the 20 bytes of the native one: with the default packing the
-    /// two 8-byte members align it to 24, and the caller only owns 20 (CoreApiTests checks the size).
+    /// tinysteam.h TinySteamIPAddress: IPv4 in the first four bytes (host order) or 16-byte IPv6,
+    /// followed by the address type (20 bytes total, matching the native union layout).
     /// </summary>
-    [StructLayout(LayoutKind.Sequential, Pack = 4)]
+    [StructLayout(LayoutKind.Explicit, Size = 20)]
     public struct IPAddress
     {
+        [FieldOffset(0)]
+        public uint IPv4;
+
+        [FieldOffset(0)]
         public ulong Low;
+
+        [FieldOffset(8)]
         public ulong High;
+
+        [FieldOffset(16)]
         public int Type;
     }
 
@@ -86,13 +93,20 @@ internal static unsafe class CoreApi
     [UnmanagedCallersOnly(EntryPoint = "TinySteam_ReleaseUser")]
     public static void ReleaseUser(int pipe, int user)
     {
-        Safe("ReleaseUser", _ => Runtime.ReleaseUser(pipe, user));
+        try
+        {
+            Runtime.ReleaseUser(pipe, user);
+        }
+        catch (Exception e)
+        {
+            Failed("ReleaseUser", e, 0);
+        }
     }
 
     [UnmanagedCallersOnly(EntryPoint = "TinySteam_HasGameServer")]
     public static int HasGameServer(int pipe, int user)
     {
-        return SafeValue("HasGameServer", 0, () => Runtime.HasGameServer(pipe, user) ? 1 : 0);
+        return SafeValue("HasGameServer", 0, (pipe, user), static state => Runtime.HasGameServer(state.pipe, state.user) ? 1 : 0);
     }
 
     [UnmanagedCallersOnly(EntryPoint = "TinySteam_BGetCallback")]
@@ -150,23 +164,27 @@ internal static unsafe class CoreApi
     [UnmanagedCallersOnly(EntryPoint = "TinySteam_GS_InitGameServer")]
     public static int InitGameServer(uint ip, ushort port, ushort query, uint flags, uint app, nint versionString)
     {
-        return Safe("InitGameServer", 0, s => s.InitGameServer(ip, port, query, flags, app, NativeText.Read(versionString)) ? 1 : 0);
+        return Safe(
+            "InitGameServer",
+            0,
+            (ip, port, query, flags, app, versionString),
+            static (s, state) => s.InitGameServer(state.ip, state.port, state.query, state.flags, state.app, NativeText.Read(state.versionString)) ? 1 : 0);
     }
 
     [UnmanagedCallersOnly(EntryPoint = "TinySteam_GS_SetProduct")]
-    public static void SetProduct(nint value) => Safe("SetProduct", s => s.SetProduct(NativeText.Read(value)));
+    public static void SetProduct(nint value) => Safe("SetProduct", value, static (s, v) => s.SetProduct(NativeText.Read(v)));
 
     [UnmanagedCallersOnly(EntryPoint = "TinySteam_GS_SetGameDescription")]
-    public static void SetGameDescription(nint value) => Safe("SetGameDescription", s => s.SetGameDescription(NativeText.Read(value)));
+    public static void SetGameDescription(nint value) => Safe("SetGameDescription", value, static (s, v) => s.SetGameDescription(NativeText.Read(v)));
 
     [UnmanagedCallersOnly(EntryPoint = "TinySteam_GS_SetModDir")]
-    public static void SetModDir(nint value) => Safe("SetModDir", s => s.SetModDir(NativeText.Read(value)));
+    public static void SetModDir(nint value) => Safe("SetModDir", value, static (s, v) => s.SetModDir(NativeText.Read(v)));
 
     [UnmanagedCallersOnly(EntryPoint = "TinySteam_GS_SetDedicatedServer")]
-    public static void SetDedicatedServer(int value) => Safe("SetDedicatedServer", s => s.SetDedicatedServer(value != 0));
+    public static void SetDedicatedServer(int value) => Safe("SetDedicatedServer", value, static (s, v) => s.SetDedicatedServer(v != 0));
 
     [UnmanagedCallersOnly(EntryPoint = "TinySteam_GS_LogOn")]
-    public static void LogOn(nint token) => Safe("LogOn", s => s.LogOn(NativeText.Read(token)));
+    public static void LogOn(nint token) => Safe("LogOn", token, static (s, t) => s.LogOn(NativeText.Read(t)));
 
     [UnmanagedCallersOnly(EntryPoint = "TinySteam_GS_LogOnAnonymous")]
     public static void LogOnAnonymous() => Safe("LogOnAnonymous", static s => s.LogOn(null));
@@ -187,43 +205,43 @@ internal static unsafe class CoreApi
     public static int WasRestartRequested() => Safe("WasRestartRequested", 0, static s => s.RestartRequested ? 1 : 0);
 
     [UnmanagedCallersOnly(EntryPoint = "TinySteam_GS_SetMaxPlayerCount")]
-    public static void SetMaxPlayerCount(int count) => Safe("SetMaxPlayerCount", s => s.SetMaxPlayerCount(count));
+    public static void SetMaxPlayerCount(int count) => Safe("SetMaxPlayerCount", count, static (s, c) => s.SetMaxPlayerCount(c));
 
     [UnmanagedCallersOnly(EntryPoint = "TinySteam_GS_SetBotPlayerCount")]
-    public static void SetBotPlayerCount(int count) => Safe("SetBotPlayerCount", s => s.SetBotPlayerCount(count));
+    public static void SetBotPlayerCount(int count) => Safe("SetBotPlayerCount", count, static (s, c) => s.SetBotPlayerCount(c));
 
     [UnmanagedCallersOnly(EntryPoint = "TinySteam_GS_SetServerName")]
-    public static void SetServerName(nint value) => Safe("SetServerName", s => s.SetServerName(NativeText.Read(value)));
+    public static void SetServerName(nint value) => Safe("SetServerName", value, static (s, v) => s.SetServerName(NativeText.Read(v)));
 
     [UnmanagedCallersOnly(EntryPoint = "TinySteam_GS_SetMapName")]
-    public static void SetMapName(nint value) => Safe("SetMapName", s => s.SetMapName(NativeText.Read(value)));
+    public static void SetMapName(nint value) => Safe("SetMapName", value, static (s, v) => s.SetMapName(NativeText.Read(v)));
 
     [UnmanagedCallersOnly(EntryPoint = "TinySteam_GS_SetPasswordProtected")]
-    public static void SetPasswordProtected(int value) => Safe("SetPasswordProtected", s => s.SetPasswordProtected(value != 0));
+    public static void SetPasswordProtected(int value) => Safe("SetPasswordProtected", value, static (s, v) => s.SetPasswordProtected(v != 0));
 
     [UnmanagedCallersOnly(EntryPoint = "TinySteam_GS_SetSpectatorPort")]
-    public static void SetSpectatorPort(ushort port) => Safe("SetSpectatorPort", s => s.SetSpectatorPort(port));
+    public static void SetSpectatorPort(ushort port) => Safe("SetSpectatorPort", port, static (s, p) => s.SetSpectatorPort(p));
 
     [UnmanagedCallersOnly(EntryPoint = "TinySteam_GS_SetSpectatorServerName")]
-    public static void SetSpectatorServerName(nint value) => Safe("SetSpectatorServerName", s => s.SetSpectatorServerName(NativeText.Read(value)));
+    public static void SetSpectatorServerName(nint value) => Safe("SetSpectatorServerName", value, static (s, v) => s.SetSpectatorServerName(NativeText.Read(v)));
 
     [UnmanagedCallersOnly(EntryPoint = "TinySteam_GS_ClearAllKeyValues")]
     public static void ClearAllKeyValues() => Safe("ClearAllKeyValues", static s => s.ClearAllKeyValues());
 
     [UnmanagedCallersOnly(EntryPoint = "TinySteam_GS_SetKeyValue")]
-    public static void SetKeyValue(nint key, nint value) => Safe("SetKeyValue", s => s.SetKeyValue(NativeText.Read(key), NativeText.Read(value)));
+    public static void SetKeyValue(nint key, nint value) => Safe("SetKeyValue", (key, value), static (s, kv) => s.SetKeyValue(NativeText.Read(kv.key), NativeText.Read(kv.value)));
 
     [UnmanagedCallersOnly(EntryPoint = "TinySteam_GS_SetGameTags")]
-    public static void SetGameTags(nint value) => Safe("SetGameTags", s => s.SetGameTags(NativeText.Read(value)));
+    public static void SetGameTags(nint value) => Safe("SetGameTags", value, static (s, v) => s.SetGameTags(NativeText.Read(v)));
 
     [UnmanagedCallersOnly(EntryPoint = "TinySteam_GS_SetGameData")]
-    public static void SetGameData(nint value) => Safe("SetGameData", s => s.SetGameData(NativeText.Read(value)));
+    public static void SetGameData(nint value) => Safe("SetGameData", value, static (s, v) => s.SetGameData(NativeText.Read(v)));
 
     [UnmanagedCallersOnly(EntryPoint = "TinySteam_GS_SetRegion")]
-    public static void SetRegion(nint value) => Safe("SetRegion", s => s.SetRegion(NativeText.Read(value)));
+    public static void SetRegion(nint value) => Safe("SetRegion", value, static (s, v) => s.SetRegion(NativeText.Read(v)));
 
     [UnmanagedCallersOnly(EntryPoint = "TinySteam_GS_SetAdvertiseServerActive")]
-    public static void SetAdvertiseServerActive(int value) => Safe("SetAdvertiseServerActive", s => s.SetAdvertiseServerActive(value != 0));
+    public static void SetAdvertiseServerActive(int value) => Safe("SetAdvertiseServerActive", value, static (s, v) => s.SetAdvertiseServerActive(v != 0));
 
     [UnmanagedCallersOnly(EntryPoint = "TinySteam_GS_BeginAuthSession")]
     public static int BeginAuthSession(nint ticket, int ticketSize, ulong steamId)
@@ -247,12 +265,12 @@ internal static unsafe class CoreApi
     }
 
     [UnmanagedCallersOnly(EntryPoint = "TinySteam_GS_EndAuthSession")]
-    public static void EndAuthSession(ulong steamId) => Safe("EndAuthSession", s => s.EndAuthSession(steamId));
+    public static void EndAuthSession(ulong steamId) => Safe("EndAuthSession", steamId, static (s, id) => s.EndAuthSession(id));
 
     [UnmanagedCallersOnly(EntryPoint = "TinySteam_GS_RequestUserGroupStatus")]
     public static int RequestUserGroupStatus(ulong user, ulong group)
     {
-        return Safe("RequestUserGroupStatus", 0, s => s.RequestUserGroupStatus(user, group) ? 1 : 0);
+        return Safe("RequestUserGroupStatus", 0, (user, group), static (s, ids) => s.RequestUserGroupStatus(ids.user, ids.group) ? 1 : 0);
     }
 
     /// <summary>Fills the address struct; k_ESteamIPTypeIPv4 == 0, so an unset address is all zero.</summary>
@@ -265,7 +283,7 @@ internal static unsafe class CoreApi
         }
 
         *address = default;
-        Safe("GetPublicIP", s => address->Low = s.PublicIP);
+        address->IPv4 = Safe("GetPublicIP", 0u, static s => s.PublicIP);
     }
 
     [UnmanagedCallersOnly(EntryPoint = "TinySteam_GS_HandleIncomingPacket")]
@@ -369,16 +387,16 @@ internal static unsafe class CoreApi
     }
 
     [UnmanagedCallersOnly(EntryPoint = "TinySteam_GS_SendUserDisconnect")]
-    public static void SendUserDisconnect(ulong steamId) => Safe("SendUserDisconnect", s => s.SendUserDisconnect(steamId));
+    public static void SendUserDisconnect(ulong steamId) => Safe("SendUserDisconnect", steamId, static (s, id) => s.SendUserDisconnect(id));
 
     [UnmanagedCallersOnly(EntryPoint = "TinySteam_GS_BUpdateUserData")]
     public static int BUpdateUserData(ulong steamId, nint name, uint score)
     {
-        return Safe("BUpdateUserData", 0, s => s.UpdateUserData(steamId, NativeText.Read(name), score) ? 1 : 0);
+        return Safe("BUpdateUserData", 0, (steamId, name, score), static (s, args) => s.UpdateUserData(args.steamId, NativeText.Read(args.name), args.score) ? 1 : 0);
     }
 
     [UnmanagedCallersOnly(EntryPoint = "TinySteam_GS_SetMasterServerHeartbeatInterval")]
-    public static void SetMasterServerHeartbeatInterval(int seconds) => Safe("SetMasterServerHeartbeatInterval", s => s.SetMasterServerHeartbeatInterval(seconds));
+    public static void SetMasterServerHeartbeatInterval(int seconds) => Safe("SetMasterServerHeartbeatInterval", seconds, static (s, sec) => s.SetMasterServerHeartbeatInterval(sec));
 
     [UnmanagedCallersOnly(EntryPoint = "TinySteam_GS_ForceMasterServerHeartbeat")]
     public static void ForceMasterServerHeartbeat() => Safe("ForceMasterServerHeartbeat", static s => s.ForceMasterServerHeartbeat());
@@ -429,6 +447,19 @@ internal static unsafe class CoreApi
         }
     }
 
+    private static T Safe<TState, T>(string name, T neutral, TState state, Func<GameServerSession, TState, T> call)
+    {
+        try
+        {
+            GameServerSession? session = Runtime.GameServer;
+            return session != null ? call(session, state) : neutral;
+        }
+        catch (Exception e)
+        {
+            return Failed(name, e, neutral);
+        }
+    }
+
     private static void Safe(string name, Action<GameServerSession> call)
     {
         try
@@ -437,6 +468,22 @@ internal static unsafe class CoreApi
             if (session != null)
             {
                 call(session);
+            }
+        }
+        catch (Exception e)
+        {
+            Failed(name, e, 0);
+        }
+    }
+
+    private static void Safe<TState>(string name, TState state, Action<GameServerSession, TState> call)
+    {
+        try
+        {
+            GameServerSession? session = Runtime.GameServer;
+            if (session != null)
+            {
+                call(session, state);
             }
         }
         catch (Exception e)
@@ -457,9 +504,21 @@ internal static unsafe class CoreApi
         }
     }
 
+    private static T SafeValue<TState, T>(string name, T neutral, TState state, Func<TState, T> call)
+    {
+        try
+        {
+            return call(state);
+        }
+        catch (Exception e)
+        {
+            return Failed(name, e, neutral);
+        }
+    }
+
     private static T Failed<T>(string name, Exception e, T neutral)
     {
-        Runtime.Log(name + " failed: " + e);
+        Runtime.Log($"{name} failed: {e}");
         return neutral;
     }
 }

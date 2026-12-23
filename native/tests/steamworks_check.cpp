@@ -56,23 +56,26 @@ template<class...> struct List {};
 template<class> struct Enum {};
 template<class> struct Reference {};
 
-template<class T, class = void>
+template<class T>
 struct Shape
 {
     using type = T;
 };
 template<class T>
-struct Shape<T, std::enable_if_t<std::is_enum_v<T>>>
+    requires std::is_enum_v<T>
+struct Shape<T>
 {
     using type = Enum<std::underlying_type_t<T>>;
 };
 template<class T>
-struct Shape<T, std::enable_if_t<std::is_pointer_v<T>>>
+    requires std::is_pointer_v<T>
+struct Shape<T>
 {
     using type = void*;
 };
 template<class T>
-struct Shape<T, std::enable_if_t<std::is_class_v<T>>>
+    requires std::is_class_v<T>
+struct Shape<T>
 {
     using type = Values<sizeof(T), alignof(T), std::is_trivially_copyable_v<T>, std::is_trivially_default_constructible_v<T>>;
 };

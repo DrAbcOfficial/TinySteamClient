@@ -26,6 +26,7 @@ internal sealed class SteamBackend : ClientMsgHandler
     }
 
     private const int PumpIntervalMilliseconds = 20;
+    private const int IdlePumpIntervalMilliseconds = 250;
     /// <summary>TINYSTEAM_CONNECT_BUDGET: how long a connection attempt may take before the pump gives up on it.</summary>
     private static readonly int s_connectBudgetMilliseconds = Math.Clamp(Runtime.GetEnvInt("TINYSTEAM_CONNECT_BUDGET", 30), 1, 600) * 1000;
     /// <summary>TINYSTEAM_LOGON_BUDGET: how long a logon may take before the pump gives up on it.</summary>
@@ -186,6 +187,12 @@ internal sealed class SteamBackend : ClientMsgHandler
             // The timers belong to the pump thread: it picks this up on its next round.
             _retryRequested = true;
         }
+
+        // Wake the pump immediately when it is running and waiting on the inbox.
+        if (Volatile.Read(ref _thread) != null)
+        {
+            TrySubmit(static () => { });
+        }
     }
 
     /// <summary>
@@ -341,15 +348,21 @@ internal sealed class SteamBackend : ClientMsgHandler
                     Runtime.Log("Steam tick failed: " + e);
                 }
 
-                if (!worked)
+                if (!worked && !_stopping)
                 {
-                    Thread.Sleep(PumpIntervalMilliseconds);
+                    int waitMs = _phase == Phase.Idle && !_wantLogOn
+                        ? IdlePumpIntervalMilliseconds
+                        : PumpIntervalMilliseconds;
+                    if (_inbox.TryTake(out Action? next, waitMs))
+                    {
+                        RunWork(next);
+                    }
                 }
             }
         }
         catch (Exception e)
         {
-            Runtime.Log("Steam pump crashed: " + e);
+            Runtime.Log($"Steam pump crashed: {e}");
         }
         finally
         {
@@ -387,18 +400,23 @@ internal sealed class SteamBackend : ClientMsgHandler
         bool worked = false;
         while (_inbox.TryTake(out Action? action))
         {
-            try
-            {
-                action();
-                worked = true;
-            }
-            catch (Exception e)
-            {
-                Runtime.Log("Steam queued work failed: " + e);
-            }
+            RunWork(action);
+            worked = true;
         }
 
         return worked;
+    }
+
+    private static void RunWork(Action action)
+    {
+        try
+        {
+            action();
+        }
+        catch (Exception e)
+        {
+            Runtime.Log($"Steam queued work failed: {e}");
+        }
     }
 
     private void Tick()
@@ -699,7 +717,7 @@ internal sealed class SteamBackend : ClientMsgHandler
             _attemptSettled = true;
             _phase = Phase.LoggedOn;
             _phaseEnteredAt = now;
-            Runtime.Log($"Steam: logged on, game server SteamID {new SteamID(steamId)} public IP {DescribeAddress(publicIp)}");
+            Runtime.Log($"Steam: logged on, game server SteamID {new SteamID(steamId)} public IP {publicIp.ToIPv4String()}");
             _owner.OnLogOnSucceeded(steamId, publicIp, country);
 
             // What the real client sends from its SteamServersConnected handler, and from nowhere else.
@@ -736,12 +754,6 @@ internal sealed class SteamBackend : ClientMsgHandler
         }
 
         _client.Disconnect();
-    }
-
-    /// <summary>An address in host order, the way the session keeps it: the address Steam named.</summary>
-    private static string DescribeAddress(uint address)
-    {
-        return $"{address >> 24}.{(address >> 16) & 0xFF}.{(address >> 8) & 0xFF}.{address & 0xFF}";
     }
 
     private static uint ToUInt32(IPAddress? address)

@@ -1,5 +1,7 @@
 using SteamKit2;
+using System.Buffers;
 using System.Globalization;
+using System.Runtime.CompilerServices;
 using System.Text;
 using TinySteamClient.Native;
 using TinySteamClient.Steam;
@@ -21,6 +23,7 @@ internal static class Runtime
 
     private static readonly Lock s_initLock = new();
     private static readonly Lock s_logLock = new();
+    private static readonly SearchValues<char> s_lineBreaks = SearchValues.Create("\r\n");
     private static GameServerSession? s_gameServer;
     private static CallbackQueue? s_lastCallbacks;
     private static volatile bool s_initialized;
@@ -134,6 +137,18 @@ internal static class Runtime
     public static int GetEnvInt(string name, int fallback)
     {
         return int.TryParse(GetEnv(name), NumberStyles.Integer, CultureInfo.InvariantCulture, out int value) ? value : fallback;
+    }
+
+    /// <summary>
+    /// Appends an interpolated line to the log file; skipped without evaluating or allocating any
+    /// interpolated arguments when logging is disabled.
+    /// </summary>
+    public static void Log([InterpolatedStringHandlerArgument] ref LogInterpolatedStringHandler handler)
+    {
+        if (handler.Enabled)
+        {
+            Log(handler.ToStringAndClear());
+        }
     }
 
     /// <summary>
@@ -257,9 +272,41 @@ internal static class Runtime
     /// </summary>
     private static string OneLine(string message)
     {
-        return message.Contains('\n') || message.Contains('\r')
-            ? message.Replace("\r", "\\r").Replace("\n", "\\n")
+        return message.AsSpan().ContainsAny(s_lineBreaks)
+            ? message.Replace("\r", "\\r", StringComparison.Ordinal).Replace("\n", "\\n", StringComparison.Ordinal)
             : message;
+    }
+
+    /// <summary>Zero-allocation interpolated string handler that skips formatting when logging is off.</summary>
+    [InterpolatedStringHandler]
+    internal ref struct LogInterpolatedStringHandler
+    {
+        private DefaultInterpolatedStringHandler _inner;
+
+        public LogInterpolatedStringHandler(int literalLength, int formattedCount, out bool shouldAppend)
+        {
+            shouldAppend = LoggingEnabled;
+            Enabled = shouldAppend;
+            _inner = shouldAppend
+                ? new DefaultInterpolatedStringHandler(literalLength, formattedCount, CultureInfo.InvariantCulture)
+                : default;
+        }
+
+        public bool Enabled { get; }
+
+        public void AppendLiteral(string value) => _inner.AppendLiteral(value);
+
+        public void AppendFormatted<T>(T value) => _inner.AppendFormatted(value);
+
+        public void AppendFormatted<T>(T value, string? format) => _inner.AppendFormatted(value, format);
+
+        public void AppendFormatted(string? value) => _inner.AppendFormatted(value);
+
+        public void AppendFormatted(object? value) => _inner.AppendFormatted(value);
+
+        public void AppendFormatted(ReadOnlySpan<char> value) => _inner.AppendFormatted(value);
+
+        public string ToStringAndClear() => _inner.ToStringAndClear();
     }
 
     private static void ReportConsole(string message)

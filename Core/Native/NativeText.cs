@@ -22,12 +22,11 @@ internal static unsafe class NativeText
         {
             if (!s_interned.TryGetValue(value, out nint memory))
             {
-                byte[] bytes = Encoding.UTF8.GetBytes(value + "\0");
-                memory = (nint)NativeMemory.Alloc((nuint)bytes.Length);
-                fixed (byte* source = bytes)
-                {
-                    Buffer.MemoryCopy(source, (void*)memory, bytes.Length, bytes.Length);
-                }
+                int byteCount = Encoding.UTF8.GetByteCount(value);
+                byte* raw = (byte*)NativeMemory.Alloc((nuint)(byteCount + 1));
+                Encoding.UTF8.GetBytes(value, new Span<byte>(raw, byteCount));
+                raw[byteCount] = 0;
+                memory = (nint)raw;
 
                 s_interned.Add(value, memory);
             }

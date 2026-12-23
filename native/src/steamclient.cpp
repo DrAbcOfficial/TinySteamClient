@@ -10,11 +10,13 @@
 #include "tinysteam.h"
 
 #include <atomic>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string_view>
 #include <type_traits>
 
 #include "steamworks.h"
@@ -64,6 +66,8 @@ bool OwnsSession(HSteamUser user, HSteamPipe pipe)
         && g_session.load(std::memory_order_acquire) == PackSession(pipe, user);
 }
 
+static_assert(std::endian::native == std::endian::little, "TinySteamClient requires a little-endian host");
+
 // The struct the core fills in for a callback lines up with the one the shim gets.
 static_assert(offsetof(TinySteamCallbackMsg, user) == offsetof(CallbackMsg_t, m_hSteamUser)
     && offsetof(TinySteamCallbackMsg, id) == offsetof(CallbackMsg_t, m_iCallback)
@@ -84,39 +88,44 @@ static_assert(offsetof(TinySteamCallbackMsg, user) == offsetof(CallbackMsg_t, m_
 // Anything else is refused, and the request is logged.
 
 // The number in a version string such as "SteamGameServer015", or -1 for anything else.
-int InterfaceNumber(const char* version, const char* name)
+constexpr int InterfaceNumber(const char* version, std::string_view name) noexcept
 {
     if (version == nullptr)
         return -1;
 
-    const size_t length = strlen(name);
-    if (strncmp(version, name, length) != 0)
+    const std::string_view view(version);
+    if (view.size() != name.size() + 3 || !view.starts_with(name))
         return -1;
 
-    const char* digits = version + length;
+    const std::string_view digits = view.substr(name.size());
     if (digits[0] < '0' || digits[0] > '9' || digits[1] < '0' || digits[1] > '9'
-        || digits[2] < '0' || digits[2] > '9' || digits[3] != '\0')
+        || digits[2] < '0' || digits[2] > '9')
         return -1;
 
     return ((digits[0] - '0') * 100) + ((digits[1] - '0') * 10) + (digits[2] - '0');
 }
 
-bool IsInterfaceVersion(const char* version, const char* name, int oldest, int newest)
+static_assert(InterfaceNumber("SteamClient023", "SteamClient") == 23);
+static_assert(InterfaceNumber("SteamGameServer002", "SteamGameServer") == 2);
+static_assert(InterfaceNumber("SteamClient23", "SteamClient") == -1);
+static_assert(InterfaceNumber(nullptr, "SteamClient") == -1);
+
+constexpr bool IsInterfaceVersion(const char* version, std::string_view name, int oldest, int newest) noexcept
 {
     const int number = InterfaceNumber(version, name);
     return number >= oldest && number <= newest;
 }
 
 // One exact name, for the interfaces that exist in one version here.
-bool IsVersion(const char* version, const char* name)
+constexpr bool IsVersion(const char* version, std::string_view name) noexcept
 {
-    return version != nullptr && strcmp(version, name) == 0;
+    return version != nullptr && std::string_view(version) == name;
 }
 
-bool IsSteamClientVersion(const char* version) { return IsInterfaceVersion(version, "SteamClient", 6, 23); }
-bool IsGameServerVersion(const char* version) { return IsInterfaceVersion(version, "SteamGameServer", 2, 16); }
-bool IsUtilsVersion(const char* version) { return IsInterfaceVersion(version, "SteamUtils", 1, 11); }
-bool IsMasterServerUpdaterVersion(const char* version)
+constexpr bool IsSteamClientVersion(const char* version) noexcept { return IsInterfaceVersion(version, "SteamClient", 6, 23); }
+constexpr bool IsGameServerVersion(const char* version) noexcept { return IsInterfaceVersion(version, "SteamGameServer", 2, 16); }
+constexpr bool IsUtilsVersion(const char* version) noexcept { return IsInterfaceVersion(version, "SteamUtils", 1, 11); }
+constexpr bool IsMasterServerUpdaterVersion(const char* version) noexcept
 {
     return IsVersion(version, STEAMMASTERSERVERUPDATER_INTERFACE_VERSION);
 }
@@ -491,16 +500,19 @@ bool SetServerStatus(int, int, int cBotPlayers, const char* pchServerName, const
 // The class itself, with SendUserConnectAndAuthenticate and BSetServerType as SteamGameServer005
 // to 010 declare them, the one form of each those classes have. 004 declares others under the same
 // names, and 002 and 003 none: so the two stand where the class declares just these.
-template<class Interface, class = void>
+template<class Interface>
+concept HasModernConnectAndType = requires {
+    static_cast<bool (Interface::*)(uint32, const void*, uint32, CSteamID*)>(&Interface::SendUserConnectAndAuthenticate);
+    static_cast<bool (Interface::*)(uint32, uint32, uint16, uint16, uint16, const char*, const char*, bool)>(&Interface::BSetServerType);
+};
+
+template<class Interface>
 struct CSteamGameServerConnectAndType : Interface
 {
 };
 
-template<class Interface>
-struct CSteamGameServerConnectAndType<Interface, std::void_t<
-    decltype(static_cast<bool (Interface::*)(uint32, const void*, uint32, CSteamID*)>(&Interface::SendUserConnectAndAuthenticate)),
-    decltype(static_cast<bool (Interface::*)(uint32, uint32, uint16, uint16, uint16, const char*, const char*, bool)>(&Interface::BSetServerType))>>
-    : Interface
+template<HasModernConnectAndType Interface>
+struct CSteamGameServerConnectAndType<Interface> : Interface
 {
     bool SendUserConnectAndAuthenticate(uint32 unIPClient, const void* pvAuthBlob, uint32 cubAuthBlobSize, CSteamID* pSteamIDUser) override
     {
@@ -1015,27 +1027,27 @@ public:
 };
 
 // Plain objects with nothing to construct; defined here because CSteamClient hands out their addresses.
-CSteamUtils g_utils;
-CSteamUtils010 g_utils010;
-CSteamGameServer g_gameServer;
-CSteamGameServer011 g_gameServer011;
-CSteamGameServer013 g_gameServer013;
-CSteamGameServer014 g_gameServer014;
-CSteamGameServer016 g_gameServer016;
-CSteamGameServer002 g_gameServer002;
-CSteamGameServer003 g_gameServer003;
-CSteamGameServer004 g_gameServer004;
-CSteamGameServerBefore011<ISteamGameServer005> g_gameServer005;    // 005 and 006
-CSteamGameServerBefore011<ISteamGameServer007> g_gameServer007;
-CSteamGameServerBefore011<ISteamGameServer008> g_gameServer008;
-CSteamGameServerBefore011<ISteamGameServer009> g_gameServer009;
-CSteamGameServerBefore011<ISteamGameServer010> g_gameServer010;
-CSteamUser016 g_user016;
-CSteamApps005 g_apps005;
-CSteamHTTP002 g_http002;
-CSteamNetworking005 g_networking005;
-CSteamGameServerStats001 g_gameServerStats001;
-CSteamMasterServerUpdater g_masterServerUpdater;
+constinit CSteamUtils g_utils;
+constinit CSteamUtils010 g_utils010;
+constinit CSteamGameServer g_gameServer;
+constinit CSteamGameServer011 g_gameServer011;
+constinit CSteamGameServer013 g_gameServer013;
+constinit CSteamGameServer014 g_gameServer014;
+constinit CSteamGameServer016 g_gameServer016;
+constinit CSteamGameServer002 g_gameServer002;
+constinit CSteamGameServer003 g_gameServer003;
+constinit CSteamGameServer004 g_gameServer004;
+constinit CSteamGameServerBefore011<ISteamGameServer005> g_gameServer005;    // 005 and 006
+constinit CSteamGameServerBefore011<ISteamGameServer007> g_gameServer007;
+constinit CSteamGameServerBefore011<ISteamGameServer008> g_gameServer008;
+constinit CSteamGameServerBefore011<ISteamGameServer009> g_gameServer009;
+constinit CSteamGameServerBefore011<ISteamGameServer010> g_gameServer010;
+constinit CSteamUser016 g_user016;
+constinit CSteamApps005 g_apps005;
+constinit CSteamHTTP002 g_http002;
+constinit CSteamNetworking005 g_networking005;
+constinit CSteamGameServerStats001 g_gameServerStats001;
+constinit CSteamMasterServerUpdater g_masterServerUpdater;
 
 // The lookups themselves, shared by every client object; the accessors log what was asked for.
 ISteamGameServer* GameServerFor(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* pchVersion)
@@ -1325,24 +1337,24 @@ public:
 // for its own class: 009 has the game server stats where 008 has the apps, 011 the master server
 // updater where 012 has the matchmaking servers, 018 to 021 the game search before RunFrame, 021
 // neither the unified messages nor the app list, and 022 the music remote that 023 dropped.
-CSteamClient006 g_client006;
-CSteamClient007 g_client007;
-CSteamClientMethods<ISteamClient008> g_client008;
-CSteamClientMethods<ISteamClient009> g_client009;
-CSteamClientMethods<ISteamClient010> g_client010;
-CSteamClientMethods<ISteamClient011> g_client011;
-CSteamClientMethods<ISteamClient012> g_client012;
-CSteamClientMethods<ISteamClient013> g_client013;
-CSteamClientMethods<ISteamClient014> g_client014;
-CSteamClientMethods<ISteamClient015> g_client015;
-CSteamClientMethods<ISteamClient016> g_client016;
-CSteamClientMethods<ISteamClient017> g_client017;
-CSteamClientMethods<ISteamClient018> g_client018;
-CSteamClientMethods<ISteamClient019> g_client019;
-CSteamClientMethods<ISteamClient020> g_client020;
-CSteamClientMethods<ISteamClient021> g_client021;
-CSteamClientMethods<ISteamClient022> g_client022;
-CSteamClient g_client;    // 023
+constinit CSteamClient006 g_client006;
+constinit CSteamClient007 g_client007;
+constinit CSteamClientMethods<ISteamClient008> g_client008;
+constinit CSteamClientMethods<ISteamClient009> g_client009;
+constinit CSteamClientMethods<ISteamClient010> g_client010;
+constinit CSteamClientMethods<ISteamClient011> g_client011;
+constinit CSteamClientMethods<ISteamClient012> g_client012;
+constinit CSteamClientMethods<ISteamClient013> g_client013;
+constinit CSteamClientMethods<ISteamClient014> g_client014;
+constinit CSteamClientMethods<ISteamClient015> g_client015;
+constinit CSteamClientMethods<ISteamClient016> g_client016;
+constinit CSteamClientMethods<ISteamClient017> g_client017;
+constinit CSteamClientMethods<ISteamClient018> g_client018;
+constinit CSteamClientMethods<ISteamClient019> g_client019;
+constinit CSteamClientMethods<ISteamClient020> g_client020;
+constinit CSteamClientMethods<ISteamClient021> g_client021;
+constinit CSteamClientMethods<ISteamClient022> g_client022;
+constinit CSteamClient g_client;    // 023
 
 // The client object with the vtable of the version asked for.
 void* ClientFor(const char* pchVersion)

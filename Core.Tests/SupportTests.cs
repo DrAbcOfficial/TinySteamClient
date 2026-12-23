@@ -74,6 +74,24 @@ internal static unsafe class SupportTests
         Check.True(ReferenceEquals(last, Runtime.LastCallbacks), "the queue stays reachable for a late FreeLastCallback");
         Runtime.ReleaseUser(Runtime.HSteamPipe, Runtime.HSteamUser);
 
+        // Log interpolation skips argument evaluation entirely when logging is disabled.
+        if (!Runtime.LoggingEnabled)
+        {
+            bool evaluated = false;
+            string SideEffect()
+            {
+                evaluated = true;
+                return "evaluated";
+            }
+
+            Runtime.Log($"should not run: {SideEffect()}");
+            Check.False(evaluated, "disabled log handler skips interpolated argument evaluation");
+        }
+
+        // IPv4 extension formatting matches dotted decimal host-order addresses.
+        Check.Equal("0.0.0.0", 0u.ToIPv4String(), "zero IPv4");
+        Check.Equal("192.0.2.10", 0xC000020Au.ToIPv4String(), "non-zero IPv4");
+
         // The AppID: TINYSTEAM_APPID wins, InitGameServer overrides.
         Check.Equal(480u, AppIdentity.Current, "TINYSTEAM_APPID");
         AppIdentity.Set(70);
