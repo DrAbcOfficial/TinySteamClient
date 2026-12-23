@@ -5,9 +5,28 @@ internal static class Program
 {
     private static int s_passed;
     private static int s_failed;
+    private static int s_skipped;
+    private static string? s_filter;
 
-    private static int Main()
+    private static int Main(string[] args)
     {
+        for (int i = 0; i < args.Length; i++)
+        {
+            if (args[i] == "--filter" && i + 1 < args.Length)
+            {
+                s_filter = args[++i];
+            }
+            else if (args[i].StartsWith("--filter=", StringComparison.Ordinal))
+            {
+                s_filter = args[i]["--filter=".Length..];
+            }
+            else if (args[i] is "-h" or "--help")
+            {
+                Console.WriteLine("Usage: TinySteamCore.Tests [--filter <substring>]");
+                return 0;
+            }
+        }
+
         // Read once, by the static initialisers of the classes under test.
         Environment.SetEnvironmentVariable("TINYSTEAM_APPID", "480");
 
@@ -43,12 +62,31 @@ internal static class Program
         Run("Components: ReplayTokenCache, HeartbeatScheduler, A2SChallengeGuard", ComponentTests.Run);
         Run("NativeText, CallbackQueue, Runtime, AppIdentity, Utils, ServerMemory", SupportTests.Run);
 
-        Console.WriteLine($"{s_passed} passed, {s_failed} failed");
+        if (s_skipped > 0)
+        {
+            Console.WriteLine($"{s_passed} passed, {s_failed} failed, {s_skipped} filtered");
+            if (s_passed == 0 && s_failed == 0)
+            {
+                Console.WriteLine($"No checks matched filter \"{s_filter}\"");
+                return 1;
+            }
+        }
+        else
+        {
+            Console.WriteLine($"{s_passed} passed, {s_failed} failed");
+        }
+
         return s_failed == 0 ? 0 : 1;
     }
 
     private static void Run(string name, Action test)
     {
+        if (!string.IsNullOrEmpty(s_filter) && !name.Contains(s_filter, StringComparison.OrdinalIgnoreCase))
+        {
+            s_skipped++;
+            return;
+        }
+
         try
         {
             test();

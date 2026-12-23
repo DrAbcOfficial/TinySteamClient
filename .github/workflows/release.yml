@@ -119,6 +119,7 @@ jobs:
         shell: bash
         run: |
           cmake --install build --config Release --prefix dist
+          cp LICENSE dist/LICENSE
           ls -la dist
 
       - name: Package
@@ -153,13 +154,18 @@ jobs:
           path: assets
           merge-multiple: true
 
-      - name: List assets
+      - name: Checksums
         shell: bash
-        run: ls -la assets
+        run: |
+          (cd assets && sha256sum *.zip > SHA256SUMS.txt)
+          cat assets/SHA256SUMS.txt
+          ls -la assets
 
       - uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         with:
           tag_name: ${{ github.ref_name }}
           name: ${{ github.ref_name }}
-          files: assets/*.zip
+          files: |
+            assets/*.zip
+            assets/SHA256SUMS.txt
           fail_on_unmatched_files: true

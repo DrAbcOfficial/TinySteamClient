@@ -38,6 +38,25 @@ inline size_t slot(const Encoding& encoding)
     if (encoding.word[0] == 0)
         return noSlot;
 
+#if defined(_M_ARM64)
+    // MSVC ARM64 vcall thunk:
+    //   ldr xR,  [x0]            (0xF9400000 | R)
+    //   ldr xR2, [xR, #slot*8]   (0xF9400000 | (slot << 10) | (R << 5) | R2)
+    //   br  xR2                  (0xD61F0000 | (R2 << 5))
+    const auto* insns = reinterpret_cast<const uint32_t*>(encoding.word[0]);
+    const uint32_t insn0 = insns[0];
+    const uint32_t insn1 = insns[1];
+    const uint32_t insn2 = insns[2];
+    if ((insn0 & 0xFFFFFFE0U) != 0xF9400000U)
+        return noSlot;
+    const uint32_t baseReg = insn0 & 0x1FU;
+    if ((insn1 & 0xFFC003E0U) != (0xF9400000U | (baseReg << 5)))
+        return noSlot;
+    const uint32_t targetReg = insn1 & 0x1FU;
+    if (insn2 != (0xD61F0000U | (targetReg << 5)))
+        return noSlot;
+    return static_cast<size_t>((insn1 >> 10) & 0xFFFU);
+#else
     const auto* code = reinterpret_cast<const unsigned char*>(encoding.word[0]);
     int jump = 0;
     if (code[0] == 0x48 && code[1] == 0x8B && code[2] == 0x01 && code[3] == 0xFF)
@@ -64,6 +83,7 @@ inline size_t slot(const Encoding& encoding)
         return disp >= 0 ? static_cast<size_t>(disp) / sizeof(void*) : noSlot;
     }
     return noSlot;
+#endif
 #elif defined(__GNUG__) || defined(__clang__)
 #if defined(__aarch64__) || defined(__arm__)
     // ARM / AArch64 C++ ABI: the low bit of word[1] marks a virtual member function and word[0]

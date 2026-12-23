@@ -1,7 +1,8 @@
 name: build
 
-# Every push and pull request builds the three main targets, runs the core's checks and holds the
-# interface classes against their vtable layouts. The release workflow builds all seven on a tag.
+# Every push and pull request builds Linux (x64/arm64), macOS (arm64), and Windows (x64/x86),
+# runs the core's checks, clang-tidy, ASan/UBSan, and holds the interface classes against their
+# vtable layouts. The release workflow builds all seven targets on a tag.
 
 on:
   push:
@@ -27,6 +28,12 @@ jobs:
           - rid: linux-x64
             os: ubuntu-24.04
             configure: ''
+          - rid: linux-arm64
+            os: ubuntu-24.04-arm
+            configure: ''
+          - rid: osx-arm64
+            os: macos-15
+            configure: '-DCMAKE_OSX_ARCHITECTURES=arm64'
           - rid: win-x64
             os: windows-2025
             configure: '-A x64'
@@ -50,7 +57,13 @@ jobs:
       - name: Toolchain (Linux)
         if: runner.os == 'Linux'
         shell: bash
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq clang clang-tidy ninja-build zlib1g-dev
+        run: |
+          sudo apt-get update -qq
+          if [ "${{ matrix.rid }}" = "linux-x64" ]; then
+            sudo apt-get install -y -qq clang clang-tidy ninja-build zlib1g-dev
+          else
+            sudo apt-get install -y -qq clang zlib1g-dev
+          fi
 
       - name: Format check
         shell: bash
@@ -63,13 +76,25 @@ jobs:
         run: dotnet run --project Core.Tests -c Release
 
       - name: Clang-tidy (Linux)
-        if: runner.os == 'Linux'
+        if: matrix.rid == 'linux-x64'
         shell: bash
         run: |
           cmake -S native -B build-tidy-native -G Ninja -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
           clang-tidy -p build-tidy-native --warnings-as-errors='.*' native/src/steamclient.cpp native/tests/layout_check.cpp native/tests/wrapper_check.cpp
           cmake -S lab -B build-tidy-lab -G Ninja -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
           clang-tidy -p build-tidy-lab --warnings-as-errors='.*' lab/lab.cpp
+
+      - name: Sanitizer checks (Linux)
+        if: matrix.rid == 'linux-x64'
+        shell: bash
+        run: |
+          cmake -S native -B build-san -G Ninja \
+            -DCMAKE_CXX_COMPILER=clang++ \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-sanitize=vptr -fno-omit-frame-pointer" \
+            -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined -fno-sanitize=vptr"
+          cmake --build build-san --target tinysteam_layout_check tinysteam_wrapper_check --parallel
+          ctest --test-dir build-san --output-on-failure
 
       - name: Configure
         shell: bash
