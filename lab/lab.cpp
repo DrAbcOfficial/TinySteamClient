@@ -280,7 +280,7 @@ public:
     [[nodiscard]] bool sendTo(uint32_t address, uint16_t port, const std::vector<uint8_t>& datagram) const
     {
         sockaddr_in peer = socketAddress(address, port);
-        const int sent = ::sendto(m_socket, reinterpret_cast<const char*>(datagram.data()), static_cast<int>(datagram.size()), 0,
+        const auto sent = ::sendto(m_socket, reinterpret_cast<const char*>(datagram.data()), static_cast<int>(datagram.size()), 0,
             reinterpret_cast<sockaddr*>(&peer), sizeof peer);
         return sent > 0 && static_cast<size_t>(sent) == datagram.size();
     }
@@ -293,19 +293,20 @@ public:
         FD_SET(m_socket, &readers);
         timeval timeout = {};
         timeout.tv_sec = timeoutMilliseconds / 1000;
-        timeout.tv_usec = (timeoutMilliseconds % 1000) * 1000;
+        timeout.tv_usec = static_cast<decltype(timeout.tv_usec)>(timeoutMilliseconds % 1000) * 1000;
         if (::select(static_cast<int>(m_socket + 1), &readers, nullptr, nullptr, &timeout) <= 0)
             return 0;
 
         sockaddr_in peer = {};
         socklen_t length = sizeof peer;
-        const int received = ::recvfrom(m_socket, reinterpret_cast<char*>(buffer), capacity, 0, reinterpret_cast<sockaddr*>(&peer), &length);
+        const auto received = ::recvfrom(m_socket, reinterpret_cast<char*>(buffer), capacity, 0, reinterpret_cast<sockaddr*>(&peer), &length);
         if (received <= 0)
             return 0;
 
         fromAddress = ntohl(peer.sin_addr.s_addr);
         fromPort = ntohs(peer.sin_port);
-        return received;
+        // At most the capacity came in, so the length is an int.
+        return static_cast<int>(received);
     }
 
     [[nodiscard]] Native handle() const { return m_socket; }
@@ -1854,7 +1855,7 @@ void sweep(const char* version, CreateInterfaceFn createInterface)
 
 #define ASKED(Interface, Name)                                                                                   \
     {                                                                                                            \
-        auto* server = reinterpret_cast<Interface*>(client->GetISteamGameServer(user, pipe, Name));              \
+        auto* server = reinterpret_cast<Interface*>(client->GetISteamGameServer(user, pipe, Name));    /* NOLINT(bugprone-macro-parentheses) */ \
         quiet(server != nullptr && !server->BLoggedOn(), std::string(Name) + " through " + version);             \
     }
     TINYSTEAM_GAMESERVER_VERSIONS(ASKED)
