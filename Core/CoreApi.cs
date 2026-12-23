@@ -285,7 +285,7 @@ internal static unsafe class CoreApi
     [UnmanagedCallersOnly(EntryPoint = "TinySteam_GS_HandleIncomingPacket")]
     public static int HandleIncomingPacket(nint data, int size, uint srcIp, ushort srcPort)
     {
-        if (data == 0 || size <= 0 || size > GameServerSession.MaxBlobBytes)
+        if (data == 0 || size <= 0 || size > GameServerSession.MaxIncomingPacketBytes)
         {
             return 0;
         }

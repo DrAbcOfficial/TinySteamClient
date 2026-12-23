@@ -55,6 +55,9 @@ internal sealed partial class GameServerSession
     /// <summary>Largest ticket handed to BeginAuthSession.</summary>
     public const int MaxTicketBytes = BuildConstants.MaxTicketBytes;
 
+    /// <summary>Largest server-browser UDP query the engine may hand over (large enough for padded A2S_INFO queries).</summary>
+    public const int MaxIncomingPacketBytes = MaxBlobBytes >= ServerQuery.MaxReplyBytes ? MaxBlobBytes : ServerQuery.MaxReplyBytes;
+
     /// <summary>
     /// How long Steam has to rule on a user that connected with a connect blob. The real client
     /// looks every ten seconds, and reports every user still without a verdict after five minutes.
@@ -255,12 +258,19 @@ internal sealed partial class GameServerSession
 
     public void LogOn(string? token)
     {
-        if (!string.IsNullOrEmpty(token))
+        string? normalized = string.IsNullOrWhiteSpace(token) ? null : token.Trim();
+        EnsureBackend()?.SetWantLogOn(true, normalized);
+    }
+
+    internal uint ResolveAppId()
+    {
+        uint app;
+        lock (_sync)
         {
-            Runtime.Log("LogOn(token): this core cannot redeem login tokens, logging on anonymously");
+            app = _appId;
         }
 
-        EnsureBackend()?.SetWantLogOn(true);
+        return app != 0 ? app : AppIdentity.Current;
     }
 
     public void LogOff()
@@ -377,6 +387,7 @@ internal sealed partial class GameServerSession
     {
         lock (_sync)
         {
+            count = Math.Max(count, 0);
             if (_botPlayers != count)
             {
                 _botPlayers = count;
@@ -538,7 +549,7 @@ internal sealed partial class GameServerSession
             return EBeginAuthSessionResultInvalidTicket;
         }
 
-        uint app = AppIdentity.Current;
+        uint app = ResolveAppId();
         SteamBackend? target = Volatile.Read(ref _backend);
 
         bool connected;
@@ -834,9 +845,9 @@ internal sealed partial class GameServerSession
     }
 
     /// <summary>The checks the real client makes before it even talks to Steam.</summary>
-    private static string? CheckTicket(in LegacyTicket.View ticket)
+    private string? CheckTicket(in LegacyTicket.View ticket)
     {
-        uint app = AppIdentity.Current;
+        uint app = ResolveAppId();
         if (ticket.AppId != app)
         {
             return $"ticket is for app {ticket.AppId}, server runs {app}";

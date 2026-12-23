@@ -131,22 +131,27 @@ internal static unsafe class SupportTests
         Utils.IpCountryCode = "US";
         Check.Equal("US", NativeText.Read(Utils.IpCountry), "a new country replaces it");
 
-        // The CM endpoints an attempt failed on: one that never failed beats one that did, the
-        // oldest failure beats a newer one, and a websocket endpoint is never a candidate.
+        // The CM endpoints an attempt failed on: never-failed TCP beats failed endpoints and beats
+        // never-failed WebSocket, while never-failed WebSocket serves as fallback once TCP endpoints
+        // have failed; unsupported protocols (UDP) are never picked.
         ServerRecord tcp1 = ServerRecord.CreateServer("192.0.2.1", 27017, ProtocolTypes.Tcp);
         ServerRecord tcp2 = ServerRecord.CreateServer("192.0.2.2", 27017, ProtocolTypes.Tcp);
         ServerRecord tcp3 = ServerRecord.CreateServer("192.0.2.3", 27017, ProtocolTypes.Tcp);
-        ServerRecord socket = ServerRecord.CreateServer("192.0.2.4", 27017, ProtocolTypes.WebSocket);
+        ServerRecord socket = ServerRecord.CreateServer("192.0.2.4", 443, ProtocolTypes.WebSocket);
+        ServerRecord udp = ServerRecord.CreateServer("192.0.2.5", 27017, ProtocolTypes.Udp);
 
-        Check.True(ReferenceEquals(tcp1, ServerMemory.Pick([tcp1, tcp2, tcp3, socket])), "the first of a list nothing failed on");
+        Check.True(ReferenceEquals(tcp1, ServerMemory.Pick([tcp1, tcp2, tcp3, socket, udp])), "the first healthy TCP of a mixed list");
+        Check.True(ReferenceEquals(tcp1, ServerMemory.Pick([socket, udp, tcp1])), "healthy TCP is preferred over healthy WebSocket");
         ServerMemory.MarkBad(tcp1);
-        Check.True(ReferenceEquals(tcp2, ServerMemory.Pick([tcp1, tcp2, tcp3, socket])), "a failed endpoint is passed over");
+        Check.True(ReferenceEquals(tcp2, ServerMemory.Pick([tcp1, tcp2, tcp3, socket, udp])), "a failed TCP endpoint is passed over");
         ServerMemory.MarkBad(tcp2);
         ServerMemory.MarkBad(tcp3);
-        Check.True(ReferenceEquals(tcp1, ServerMemory.Pick([tcp1, tcp2, tcp3, socket])), "the oldest failure comes first once all of them failed");
-        Check.True(ReferenceEquals(tcp1, ServerMemory.Pick([socket, tcp1])), "a websocket endpoint is never picked");
+        Check.True(ReferenceEquals(socket, ServerMemory.Pick([tcp1, tcp2, tcp3, socket, udp])), "healthy WebSocket serves as fallback when all TCP endpoints failed");
+        ServerMemory.MarkBad(socket);
+        Check.True(ReferenceEquals(tcp1, ServerMemory.Pick([tcp1, tcp2, tcp3, socket, udp])), "the oldest failure comes first once all supported endpoints failed");
+        Check.True(ServerMemory.Pick([udp]) == null, "UDP-only endpoints are never picked");
         ServerMemory.MarkGood(tcp1);
-        Check.True(ReferenceEquals(tcp1, ServerMemory.Pick([tcp1, tcp2, tcp3])), "a good endpoint is picked again");
+        Check.True(ReferenceEquals(tcp1, ServerMemory.Pick([tcp1, tcp2, tcp3, socket])), "a good TCP endpoint is picked again");
 
         // A backend that is shutting down refuses work instead of throwing: the engine hands work
         // over at any moment, including while the session is being released, and the caller has to

@@ -86,7 +86,7 @@ internal static unsafe class CoreApiTests
 
             Check.Equal(0, s_handleIncomingPacket(0, 10, 1, 1), "null data");
             Check.Equal(0, s_handleIncomingPacket(0, 0, 1, 1), "no data");
-            Check.Equal(0, s_handleIncomingPacket(0, GameServerSession.MaxBlobBytes + 1, 1, 1), "oversized data");
+            Check.Equal(0, s_handleIncomingPacket(0, GameServerSession.MaxIncomingPacketBytes + 1, 1, 1), "oversized data");
         });
     }
 }

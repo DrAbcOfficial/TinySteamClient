@@ -184,8 +184,7 @@ The exports an engine's shim resolves are there as well: `CreateInterface`, `Ste
   methods of 015, and with them the way to set the heartbeat interval: the library's 300 seconds stand
   there.
 - No `ISteamNetworkingSockets`, so FakeIP is unavailable.
-- `LogOn(token)` cannot redeem a logon token and is treated as an anonymous logon; `UserHasLicenseForApp`
-  always reports a license; `GetAuthSessionTicket` issues nothing.
+- `UserHasLicenseForApp` always reports a license; `GetAuthSessionTicket` issues nothing.
 - The description is kept as long as the real client keeps it: 63 bytes of the server name and of the
   game description, 31 of the mod directory and of the map name, 127 of the game tags, 2047 of the
   game data. Where the real client cuts a character in half, this one cuts after a whole one.
@@ -196,14 +195,11 @@ The exports an engine's shim resolves are there as well: `CreateInterface`, `Ste
   a sender beyond the queue of replies.
 - The waits between two connection attempts are this shim's own (see [Connection](#connection)); the
   real client draws them at random from a table of its own.
-- **The CMs are reached over TCP only.** The list the Web API gives the real client names websocket CMs
-  and no netfilter ones, and the real client falls back to those. This shim relies on the
-  netfilter CMs the Web API still lists to a request that names no launcher (see [Connection](#connection)).
 
 ## Connection
 
-The logon is anonymous - `LogOn` with a token is one as well - and what the engine hears of it is
-what the real client's callbacks say:
+Both anonymous logon (`LogOnAnonymous`) and Game Server Login Token logon (`LogOn(token)`) are
+supported, and what the engine hears of the connection is what the real client's callbacks say:
 
 - `SteamServersConnected_t` when the logon succeeds.
 - `SteamServerConnectFailure_t` for every attempt that fails while the server is off the line. A
@@ -223,12 +219,13 @@ what the real client's callbacks say:
 - `GSPolicyResponse_t` for every answer Steam gives to the logon status, with the server's secure
   flag - the same answer twice included.
 
-The CMs are connected to over TCP. Their addresses come from the cache file (`TINYSTEAM_CMLIST`), or,
-on a machine that has none, from the eight the real client carries built in until the Web API has named a
-list. That list is asked for the way the real client asks when it has no CM cached,
-`ISteamDirectory/GetCMList`, whose `serverlist` is the netfilter CMs; a list from the Web API is asked for
-again after `TINYSTEAM_CMLIST_MAXAGE`. The request never holds up a logon: it runs in the background and
-its list replaces what the attempts draw from.
+The CMs prefer TCP netfilter endpoints and fall back to WebSocket CMs when TCP endpoints fail or are
+unavailable. Their addresses come from the cache file (`TINYSTEAM_CMLIST`), or, on a machine that has
+none, from the eight built-in TCP CMs until the Web API has named a list. The background refresh asks
+`ISteamDirectory/GetCMList` (collecting both `serverlist` and `serverlist_websockets`, passing the
+`CellID` learned at logon) and falls back to `GetCMListForConnect` if needed; a list from the Web API
+is asked for again after `TINYSTEAM_CMLIST_MAXAGE`. The request never holds up a logon: it runs in the
+background and its list replaces what the attempts draw from.
 
 ## Server browser
 

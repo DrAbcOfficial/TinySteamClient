@@ -26,8 +26,12 @@ internal static class ServerMemory
 
     private static EndpointKey KeyOf(ServerRecord record) => new(record.GetHost(), record.GetPort());
 
-    /// <summary>The TCP-capable candidate that failed longest ago, preferring one other than the last attempt.</summary>
-    public static ServerRecord? Pick(IReadOnlyCollection<ServerRecord> candidates)
+    /// <summary>
+    /// Picks the best supported CM endpoint: prefers endpoints that failed longest ago (never-failed
+    /// first), prefers TCP over WebSocket among equally healthy candidates, and avoids repeating the
+    /// last attempt when another equally ranked candidate exists.
+    /// </summary>
+    public static ServerRecord? Pick(IReadOnlyCollection<ServerRecord> candidates, ProtocolTypes allowed = CmServerList.SupportedProtocols)
     {
         DateTime now = DateTime.UtcNow;
         lock (s_gate)
@@ -37,22 +41,29 @@ internal static class ServerMemory
             ServerRecord? best = null;
             EndpointKey bestKey = default;
             DateTime bestFailedAt = DateTime.MaxValue;
+            int bestProtocolRank = int.MaxValue;
             foreach (ServerRecord candidate in candidates)
             {
-                if ((candidate.ProtocolTypes & ProtocolTypes.Tcp) == 0)
+                ProtocolTypes matched = candidate.ProtocolTypes & allowed;
+                if (matched == 0)
                 {
                     continue;
                 }
 
+                // Prefer TCP (rank 0) over WebSocket (rank 1) when failure timestamps tie.
+                int protocolRank = (matched & ProtocolTypes.Tcp) != 0 ? 0 : 1;
                 EndpointKey key = KeyOf(candidate);
                 DateTime failedAt = s_badSince.TryGetValue(key, out DateTime since) ? since : DateTime.MinValue;
-                if (best == null
+                bool better = best == null
                     || failedAt < bestFailedAt
-                    || (failedAt == bestFailedAt && s_lastAttempt == bestKey && s_lastAttempt != key))
+                    || (failedAt == bestFailedAt && protocolRank < bestProtocolRank)
+                    || (failedAt == bestFailedAt && protocolRank == bestProtocolRank && s_lastAttempt == bestKey && s_lastAttempt != key);
+                if (better)
                 {
                     best = candidate;
                     bestKey = key;
                     bestFailedAt = failedAt;
+                    bestProtocolRank = protocolRank;
                 }
             }
 

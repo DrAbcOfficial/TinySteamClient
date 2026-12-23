@@ -284,5 +284,21 @@ internal static class ConnectionTests
         Check.Equal(EResult.Fail, SteamBackend.RefusalOf(EResult.Fail, (EResult)0), "the result, with no extended one");
         Check.Equal(EResult.RateLimitExceeded, SteamBackend.RefusalOf(EResult.Fail, EResult.RateLimitExceeded), "the extended one behind a failure");
         Check.Equal(EResult.OK, SteamBackend.RefusalOf(EResult.OK, EResult.NoMatch), "a success is a success");
+
+        // Token logon and dynamic AppID resolution when Init runs after backend creation.
+        SessionTests.WithSession(session =>
+        {
+            SteamBackend backend = new(session, 0);
+            session.UseBackend(backend);
+            session.LogOn("  MY_GSLT_TOKEN  ");
+            Check.Equal("MY_GSLT_TOKEN", backend.CurrentLogOnToken, "LogOn trims and forwards GSLT token");
+            Check.True(session.Init(0, 27015, 0xFFFF, 0, 70, "1.0"), "Init sets session AppID after backend creation");
+            Check.Equal(70u, backend.CurrentLogOnAppId(), "backend dynamically resolves updated session AppID");
+            session.LogOff();
+            Check.Equal(null, backend.CurrentLogOnToken, "LogOff clears stored login token");
+            session.LogOn(string.Empty);
+            Check.Equal(null, backend.CurrentLogOnToken, "empty token selects anonymous logon");
+            backend.Shutdown();
+        });
     }
 }

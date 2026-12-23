@@ -128,9 +128,11 @@ internal static class SessionTests
             Check.Equal(string.Empty, kept.GameDirectory, "a null mod directory is an empty one");
             Check.Equal(string.Empty, kept.Map, "an empty map name is an empty one");
 
-            // The counts: a negative maximum is none, a bot count is what it says.
+            // The counts: negative max and bot counts are clamped to zero so heartbeats never wrap to uint.MaxValue.
             session.SetMaxPlayerCount(-5);
+            session.SetBotPlayerCount(-3);
             Check.Equal(0, session.CaptureHeartbeat().MaxPlayers, "a negative max player count");
+            Check.Equal(0, session.CaptureHeartbeat().BotCount, "a negative bot count is clamped to zero");
             session.SetMaxPlayerCount(32);
             session.SetBotPlayerCount(4);
             Check.Equal(32, session.CaptureHeartbeat().MaxPlayers, "the max player count");
@@ -231,6 +233,13 @@ internal static class SessionTests
             // The key is matched without regard to case.
             Check.True(session.HandleIncomingPacket([0xFF, 0xFF, 0xFF, 0xFF, (byte)'T', .. Encoding.UTF8.GetBytes("source engine query"), 0, 0, 0, 0, 0], Sender, SenderPort), "the key in lower case");
             Check.Equal((byte)'A', Next(session)[4], "is a query");
+
+            // A2S_INFO padded beyond 999 bytes (e.g. 1200 bytes) skips the challenge handshake and
+            // must not be rejected by the smaller connect-blob size cap.
+            byte[] paddedInfo = new byte[1200];
+            info.CopyTo(paddedInfo, 0);
+            Check.True(session.HandleIncomingPacket(paddedInfo, Sender, SenderPort), "1200-byte padded A2S_INFO is accepted");
+            Check.Equal((byte)'I', Next(session)[4], "padded A2S_INFO is answered outright without challenge");
 
             // Loopback needs no challenge.
             Check.True(session.HandleIncomingPacket(players, Local, SenderPort), "A2S_PLAYER from loopback");

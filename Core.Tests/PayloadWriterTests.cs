@@ -33,15 +33,15 @@ internal static class PayloadWriterTests
         Check.Bytes("no license\0"u8, payload.Slice(12, 11), "text");
         Check.Equal((byte)0, payload[139], "the text array ends zeroed");
 
-        // GSClientGroupStatus_t: two CSteamIDs and two bools - 18 bytes.
-        buffer = stackalloc byte[18];
+        // GSClientGroupStatus_t: two CSteamIDs and two bools - 18 bytes, independent of scratch buffer size.
+        buffer = stackalloc byte[32];
         writer = new PayloadWriter(buffer);
         writer.Write(1ul);
         writer.Write(2ul);
         writer.Write(true);
         writer.Write(false);
-        payload = writer.Finish();
-        Check.Equal(18, payload.Length, "GSClientGroupStatus_t size");
+        payload = writer.Finish(align4: false);
+        Check.Equal(18, payload.Length, "GSClientGroupStatus_t size without trailing alignment");
         Check.Equal((byte)1, payload[16], "member");
         Check.Equal((byte)0, payload[17], "officer");
 

@@ -67,6 +67,7 @@ internal sealed class SteamBackend : ClientMsgHandler
     private volatile bool _stopping;
     private volatile bool _wantLogOn;
     private volatile bool _retryRequested;
+    private string? _logOnToken;
 
     /// <summary>How many pieces of work wait for the pump thread. The offline checks watch it: a
     /// backend that was never started keeps what the session hands it.</summary>
@@ -125,12 +126,12 @@ internal sealed class SteamBackend : ClientMsgHandler
         _owner = owner;
         _appId = appId;
 
-        // TCP only: no websocket upgrade and therefore no TLS stack to depend on. The CM list is
-        // ours (CmServerList): SteamKit must not query the Web API itself, that would block the
-        // pump thread for as long as the request takes.
+        // TCP preferred with WebSocket fallback so the server keeps working even behind strict
+        // firewalls or if legacy netfilter CM listings shrink. The CM list is ours (CmServerList):
+        // SteamKit must not query the Web API itself on the pump thread.
         SteamConfiguration configuration = SteamConfiguration.Create(b => b
             .WithDirectoryFetch(false)
-            .WithProtocolTypes(ProtocolTypes.Tcp)
+            .WithProtocolTypes(CmServerList.SupportedProtocols)
             .WithConnectionTimeout(TimeSpan.FromSeconds(s_connectTimeoutSeconds))
             .WithServerListProvider(CmServerList.Instance));
 
@@ -183,8 +184,9 @@ internal sealed class SteamBackend : ClientMsgHandler
         TrySubmit(() => _client.Servers.ReplaceList(records, writeProvider: false, at));
     }
 
-    public void SetWantLogOn(bool value)
+    public void SetWantLogOn(bool value, string? token = null)
     {
+        Volatile.Write(ref _logOnToken, value ? token : null);
         _wantLogOn = value;
         if (value)
         {
@@ -198,6 +200,14 @@ internal sealed class SteamBackend : ClientMsgHandler
             TrySubmit(static () => { });
         }
     }
+
+    internal uint CurrentLogOnAppId()
+    {
+        uint appId = _owner.ResolveAppId();
+        return appId != 0 ? appId : _appId;
+    }
+
+    internal string? CurrentLogOnToken => Volatile.Read(ref _logOnToken);
 
     /// <summary>
     /// Queues work for the pump thread and reports whether it was queued. False once this backend
@@ -538,10 +548,20 @@ internal sealed class SteamBackend : ClientMsgHandler
 
     private void BeginLogOn(long now)
     {
-        Runtime.Log($"Steam: logging on anonymously for app {_appId}");
+        uint appId = CurrentLogOnAppId();
+        string? token = Volatile.Read(ref _logOnToken);
         _logOnPending = true;
         _phaseEnteredAt = now;
-        _gameServer.LogOnAnonymous(_appId);
+        if (!string.IsNullOrEmpty(token))
+        {
+            Runtime.Log($"Steam: logging on with login token for app {appId}");
+            _gameServer.LogOn(new SteamGameServer.LogOnDetails { AppID = appId, Token = token });
+        }
+        else
+        {
+            Runtime.Log($"Steam: logging on anonymously for app {appId}");
+            _gameServer.LogOnAnonymous(appId);
+        }
     }
 
     /// <summary>
@@ -620,6 +640,11 @@ internal sealed class SteamBackend : ClientMsgHandler
                 break;
 
             case SteamUser.LoggedOnCallback logOn:
+                if (logOn.Result == EResult.OK && logOn.CellID != 0)
+                {
+                    _serverList.SetCellId(logOn.CellID);
+                }
+
                 EResult result = RefusalOf(logOn.Result, logOn.ExtendedResult);
                 OnLoggedOn(now, result, logOn.ClientSteamID?.ConvertToUInt64() ?? 0, SteamProtocolMapper.ToUInt32(logOn.PublicIP), logOn.IPCountryCode ?? string.Empty);
                 break;

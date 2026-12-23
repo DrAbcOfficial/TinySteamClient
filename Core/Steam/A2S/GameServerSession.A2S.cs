@@ -72,7 +72,7 @@ internal sealed partial class GameServerSession
     {
         // The connectionless header, and the least the real client looks at. Byte by byte: a "\xFF"
         // in a C# string is U+00FF, which as a UTF-8 literal comes out as two bytes.
-        if (data.Length < MinQueryBytes || data.Length > MaxBlobBytes
+        if (data.Length < MinQueryBytes || data.Length > MaxIncomingPacketBytes
             || data[0] != 0xFF || data[1] != 0xFF || data[2] != 0xFF || data[3] != 0xFF)
         {
             return false;

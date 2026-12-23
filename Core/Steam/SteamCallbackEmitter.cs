@@ -79,6 +79,6 @@ internal sealed class SteamCallbackEmitter(CallbackQueue queue)
         writer.Write(group);
         writer.Write(member);
         writer.Write(officer);
-        queue.Post(CallbackId.GSClientGroupStatus, writer.Finish());
+        queue.Post(CallbackId.GSClientGroupStatus, writer.Finish(align4: false));
     }
 }

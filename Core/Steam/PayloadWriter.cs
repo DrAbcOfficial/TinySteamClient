@@ -72,13 +72,17 @@ internal ref struct PayloadWriter
     }
 
     /// <summary>
-    /// The bytes up to the end of the struct, trailing alignment included. A struct that ends
-    /// without padding (GSClientGroupStatus_t is two 8-byte IDs and two flags, 18 bytes) ends
-    /// where its last member does.
+    /// The bytes up to the end of the struct, optionally aligned to a 4-byte boundary. Structs
+    /// whose trailing alignment is 1 (such as 18-byte GSClientGroupStatus_t) pass
+    /// <paramref name="align4"/> = false rather than relying on buffer truncation.
     /// </summary>
-    public ReadOnlySpan<byte> Finish()
+    public ReadOnlySpan<byte> Finish(bool align4 = true)
     {
-        Align4();
+        if (align4)
+        {
+            Align4();
+        }
+
         return _buffer[..Math.Min(_offset, _buffer.Length)];
     }
 }

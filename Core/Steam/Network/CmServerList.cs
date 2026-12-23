@@ -57,6 +57,9 @@ internal sealed class CmServerList : IServerListProvider
         ServerRecord.CreateServer("162.254.195.71", 27017, ProtocolTypes.Tcp),
     ];
 
+    /// <summary>Protocols supported for CM connections: TCP preferred, WebSocket as fallback.</summary>
+    public const ProtocolTypes SupportedProtocols = ProtocolTypes.Tcp | ProtocolTypes.WebSocket;
+
     /// <summary>The list of this process.</summary>
     public static CmServerList Instance { get; } = new(DefaultPath());
 
@@ -69,6 +72,7 @@ internal sealed class CmServerList : IServerListProvider
 
     private readonly string _path;
     private volatile State _current;
+    private uint _cellId;
     private int _refreshing;
     private int _refreshWanted;
     private CancellationTokenSource? _cancellation;
@@ -101,6 +105,17 @@ internal sealed class CmServerList : IServerListProvider
     public DateTime LastServerListRefresh => _current.RefreshedAtUtc;
 
     public bool NeedsRefresh => DateTime.UtcNow - LastServerListRefresh > RefreshAfter;
+
+    /// <summary>Records the cell ID returned by Steam at logon so subsequent directory refreshes fetch nearby CMs.</summary>
+    public void SetCellId(uint cellId)
+    {
+        if (cellId != 0)
+        {
+            Volatile.Write(ref _cellId, cellId);
+        }
+    }
+
+    internal uint CellId => Volatile.Read(ref _cellId);
 
     // ---------------------------------------------------------------------------------------
     // IServerListProvider: what SteamKit asks for. Everything here is in memory already; SteamKit
@@ -166,7 +181,7 @@ internal sealed class CmServerList : IServerListProvider
             {
                 try
                 {
-                    IReadOnlyCollection<ServerRecord> list = await FetchAsync(attempt, source.Token).ConfigureAwait(false);
+                    IReadOnlyCollection<ServerRecord> list = await FetchAsync(attempt, CellId, source.Token).ConfigureAwait(false);
                     await ApplyAsync(list).ConfigureAwait(false);
                     Runtime.Log($"CM server list: refreshed from the Web API on attempt {attempt}: {list.Count} servers near this machine");
                     return;
@@ -209,38 +224,87 @@ internal sealed class CmServerList : IServerListProvider
     }
 
     /// <summary>
-    /// One request to the Web API: ISteamDirectory/GetCMList, the call the real client makes when it
-    /// has no CM cached, whose serverlist is the netfilter (TCP) CMs. SteamKit's own directory
-    /// request is not used: it asks GetCMListForConnect, which answers with websocket CMs only, as
-    /// does GetCMList once a launcher type is named.
+    /// One request to the Web API: ISteamDirectory/GetCMList returns both netfilter (TCP) and
+    /// WebSocket CMs. If that endpoint fails or returns no supported servers, falls back to
+    /// SteamKit's GetCMListForConnect (<see cref="SteamDirectory.LoadAsync(SteamConfiguration, CancellationToken)"/>)
+    /// so WebSocket CMs remain available even if legacy netfilter listings disappear.
     /// </summary>
-    private static async Task<IReadOnlyCollection<ServerRecord>> FetchAsync(int attempt, CancellationToken token)
+    private static async Task<IReadOnlyCollection<ServerRecord>> FetchAsync(int attempt, uint cellId, CancellationToken token)
     {
-        // SteamKit's Web API client, with an HttpClient that gives up quickly and starts with a
-        // different one of the host's addresses on every attempt.
+        // SteamKit's Web API client, with an HttpClient that gives up quickly, aborts immediately
+        // when cancelled, and rotates through DNS addresses on every attempt.
+        HttpClient? activeClient = null;
         SteamConfiguration configuration = SteamConfiguration.Create(b => b
-            .WithHttpClientFactory(_ => CreateHttpClient(attempt)));
+            .WithCellID(cellId)
+            .WithProtocolTypes(SupportedProtocols)
+            .WithHttpClientFactory(_ => activeClient = CreateHttpClient(attempt, token)));
 
-        using WebAPI.AsyncInterface directory = configuration.GetAsyncWebAPIInterface("ISteamDirectory");
-        // SteamKit hands the client out with a timeout of its own, a hundred seconds.
-        directory.Timeout = s_requestTimeout;
-
-        // Cell 0: a game server knows no cell. The real client sends the one it was told at logon.
-        Dictionary<string, object?> arguments = new() { ["cellid"] = 0u };
-        KeyValue response = await directory.CallAsync(HttpMethod.Get, "GetCMList", version: 1, arguments).ConfigureAwait(false);
-        // The call cannot be stopped; an answer nobody waits for any more is dropped here.
-        token.ThrowIfCancellationRequested();
-
-        if (response["result"].AsInteger(0) != 1)
+        using CancellationTokenRegistration cancelPending = token.Register(() =>
         {
-            throw new InvalidOperationException($"the Web API answered result {response["result"].AsInteger(0)}: {response["message"].AsString()}");
+            try
+            {
+                activeClient?.CancelPendingRequests();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+        });
+
+        try
+        {
+            using WebAPI.AsyncInterface directory = configuration.GetAsyncWebAPIInterface("ISteamDirectory");
+            // SteamKit hands the client out with a timeout of its own, a hundred seconds.
+            directory.Timeout = s_requestTimeout;
+
+            Dictionary<string, object?> arguments = new() { ["cellid"] = cellId };
+            KeyValue response = await directory.CallAsync(HttpMethod.Get, "GetCMList", version: 1, arguments).ConfigureAwait(false);
+            token.ThrowIfCancellationRequested();
+
+            if (response["result"].AsInteger(0) == 1)
+            {
+                List<ServerRecord> combined = ParseGetCmListResponse(response);
+                if (combined.Count > 0)
+                {
+                    return combined;
+                }
+            }
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception e)
+        {
+            Runtime.Log($"CM server list: GetCMList failed ({e.Message}), falling back to GetCMListForConnect");
         }
 
-        // The answer names the websocket CMs next to the netfilter ones; this core speaks TCP only.
-        List<ServerRecord> tcp = [.. response["serverlist"].Children
-            .Select(entry => TcpServerOf(entry.Value))
-            .OfType<ServerRecord>()];
-        return tcp.Count > 0 ? tcp : throw new InvalidOperationException("the Web API listed no TCP servers");
+        token.ThrowIfCancellationRequested();
+        IReadOnlyCollection<ServerRecord> fallback = await SteamDirectory.LoadAsync(configuration, token).ConfigureAwait(false);
+        List<ServerRecord> supported = [.. fallback.Where(IsSupportedRecord)];
+        return supported.Count > 0 ? supported : throw new InvalidOperationException("the Web API listed no supported TCP or WebSocket servers");
+    }
+
+    /// <summary>Extracts TCP netfilter CMs followed by WebSocket CMs from a GetCMList response.</summary>
+    internal static List<ServerRecord> ParseGetCmListResponse(KeyValue response)
+    {
+        List<ServerRecord> result = [];
+        foreach (KeyValue entry in response["serverlist"].Children)
+        {
+            if (TcpServerOf(entry.Value) is ServerRecord tcp)
+            {
+                result.Add(tcp);
+            }
+        }
+
+        foreach (KeyValue entry in response["serverlist_websockets"].Children)
+        {
+            if (WebSocketServerOf(entry.Value) is ServerRecord ws)
+            {
+                result.Add(ws);
+            }
+        }
+
+        return result;
     }
 
     /// <summary>An address of the Web API's server list, "ip:port", as a TCP record; null for anything else.</summary>
@@ -254,14 +318,47 @@ internal sealed class CmServerList : IServerListProvider
         return ServerRecord.CreateServer(parsed!.GetHost(), parsed.GetPort(), ProtocolTypes.Tcp);
     }
 
-    private static HttpClient CreateHttpClient(int attempt)
+    /// <summary>An address of the Web API's websocket list, "host:port", as a WebSocket record; null for anything else.</summary>
+    internal static ServerRecord? WebSocketServerOf(string? address)
+    {
+        if (string.IsNullOrWhiteSpace(address))
+        {
+            return null;
+        }
+
+        string trimmed = address.Trim();
+        int separator = trimmed.LastIndexOf(':');
+        if (separator <= 0 || separator == trimmed.Length - 1)
+        {
+            return null;
+        }
+
+        string host = trimmed[..separator];
+        if (!ushort.TryParse(trimmed[(separator + 1)..], System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out ushort port)
+            || port == 0
+            || host.Any(char.IsWhiteSpace))
+        {
+            return null;
+        }
+
+        return ServerRecord.CreateServer(host, port, ProtocolTypes.WebSocket);
+    }
+
+    private static bool IsSupportedRecord(ServerRecord record)
+    {
+        return (record.ProtocolTypes & SupportedProtocols) != 0
+            && !string.IsNullOrWhiteSpace(record.GetHost())
+            && record.GetPort() is > 0 and <= ushort.MaxValue;
+    }
+
+    private static HttpClient CreateHttpClient(int attempt, CancellationToken cancelToken)
     {
         // The client takes the handler over and disposes it with itself.
 #pragma warning disable CA2000
         SocketsHttpHandler handler = new()
         {
             ConnectTimeout = s_requestTimeout,
-            ConnectCallback = (context, token) => ConnectRotatedAsync(context, attempt, token),
+            ConnectCallback = (context, connectToken) => ConnectRotatedAsync(context, attempt, connectToken, cancelToken),
         };
         return new HttpClient(handler) { Timeout = s_requestTimeout };
 #pragma warning restore CA2000
@@ -271,8 +368,10 @@ internal sealed class CmServerList : IServerListProvider
     /// Connects to the host's addresses in turn, starting with a different one per attempt. A new
     /// request would otherwise always go to the first address, which may be the unreachable one.
     /// </summary>
-    private static async ValueTask<Stream> ConnectRotatedAsync(SocketsHttpConnectionContext context, int attempt, CancellationToken token)
+    private static async ValueTask<Stream> ConnectRotatedAsync(SocketsHttpConnectionContext context, int attempt, CancellationToken connectToken, CancellationToken cancelToken)
     {
+        using CancellationTokenSource linked = CancellationTokenSource.CreateLinkedTokenSource(connectToken, cancelToken);
+        CancellationToken token = linked.Token;
         IPAddress[] addresses = await Dns.GetHostAddressesAsync(context.DnsEndPoint.Host, token).ConfigureAwait(false);
         if (addresses.Length == 0)
         {
@@ -329,7 +428,10 @@ internal sealed class CmServerList : IServerListProvider
             using FileStream stream = File.OpenRead(path);
             return [.. SteamKitProtobuf.Model.Deserialize<BasicServerList>(stream)
                 .Servers
-                .Select(item => ServerRecord.CreateServer(item.Address, item.Port, item.Protocols))];
+                .Where(item => (item.Protocols & SupportedProtocols) != 0
+                    && !string.IsNullOrWhiteSpace(item.Address)
+                    && item.Port is > 0 and <= ushort.MaxValue)
+                .Select(item => ServerRecord.CreateServer(item.Address, item.Port, item.Protocols & SupportedProtocols))];
         }
         catch (Exception e)
         {
@@ -398,7 +500,8 @@ internal sealed class CmServerList : IServerListProvider
 
     /// <summary>
     /// TINYSTEAM_CMLIST names the cache file. The default is per user (%LOCALAPPDATA% on Windows,
-    /// ~/.local/share on Linux), so that servers under different accounts never share one file.
+    /// ~/.local/share on Linux), falling back to a per-user directory under temp when no profile
+    /// directory is configured (e.g., headless containers) so accounts never share one file.
     /// </summary>
     private static string DefaultPath()
     {
@@ -406,9 +509,48 @@ internal sealed class CmServerList : IServerListProvider
         if (string.IsNullOrWhiteSpace(path))
         {
             string root = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-            path = Path.Combine(string.IsNullOrEmpty(root) ? Path.GetTempPath() : root, "TinySteamClient", "cmlist.bin");
+            if (!string.IsNullOrEmpty(root))
+            {
+                return Path.Combine(root, "TinySteamClient", "cmlist.bin");
+            }
+
+            return FallbackCachePath(Path.GetTempPath(), Environment.UserName, Environment.ProcessId);
         }
 
         return path;
+    }
+
+    internal static string FallbackCachePath(string tempRoot, string? userName, int processId)
+    {
+        string sanitized = SanitizeSegment(userName);
+        string folder = string.IsNullOrEmpty(sanitized)
+            ? $"TinySteamClient-{processId}"
+            : $"TinySteamClient-{sanitized}";
+        return Path.Combine(tempRoot, folder, "cmlist.bin");
+    }
+
+    private static string SanitizeSegment(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value))
+        {
+            return string.Empty;
+        }
+
+        Span<char> buffer = stackalloc char[Math.Min(value.Length, 64)];
+        int length = 0;
+        foreach (char c in value)
+        {
+            if (length >= buffer.Length)
+            {
+                break;
+            }
+
+            if (char.IsAsciiLetterOrDigit(c) || c is '-' or '_')
+            {
+                buffer[length++] = c;
+            }
+        }
+
+        return new string(buffer[..length]);
     }
 }

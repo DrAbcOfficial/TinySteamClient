@@ -112,7 +112,7 @@ TINYSTEAM_API void TINYSTEAM_CONV TinySteam_GS_SetGameDescription(const char* ps
 TINYSTEAM_API void TINYSTEAM_CONV TinySteam_GS_SetModDir(const char* pszModDir);
 TINYSTEAM_API void TINYSTEAM_CONV TinySteam_GS_SetDedicatedServer(int32_t bDedicated);
 
-/* A login token cannot be redeemed by this core; both calls end in an anonymous logon. */
+/* Logs on with a Steam Game Server Login Token (GSLT), or anonymously when null/empty. */
 TINYSTEAM_API void TINYSTEAM_CONV TinySteam_GS_LogOn(const char* pszToken);
 TINYSTEAM_API void TINYSTEAM_CONV TinySteam_GS_LogOnAnonymous(void);
 TINYSTEAM_API void TINYSTEAM_CONV TinySteam_GS_LogOff(void);

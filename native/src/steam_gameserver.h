@@ -224,9 +224,10 @@ inline bool SetServerType(AppId_t nGameAppId, uint32 unServerFlags, uint32 unGam
     return true;
 }
 
-inline bool SetServerStatus(int, int, int cBotPlayers, const char* pchServerName, const char* pSpectatorServerName,
+inline bool SetServerStatus(int, int cPlayersMax, int cBotPlayers, const char* pchServerName, const char* pSpectatorServerName,
     const char* pchMapName)
 {
+    TinySteam_GS_SetMaxPlayerCount(cPlayersMax);
     TinySteam_GS_SetBotPlayerCount(cBotPlayers);
     TinySteam_GS_SetServerName(pchServerName);
     TinySteam_GS_SetSpectatorServerName(pSpectatorServerName);
