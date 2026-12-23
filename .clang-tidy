@@ -4,8 +4,11 @@
 #   cmake -S native -B <build> -G Ninja -DCMAKE_EXPORT_COMPILE_COMMANDS=ON   (in the compiler's environment)
 #   clang-tidy -p <build> --warnings-as-errors='.*' src/steamclient.cpp tests/layout_check.cpp
 #
-# The same from lab/ for lab.cpp. include/steamworks.h is Valve's declarations written out by
-# hand and is left alone: its enums, its macros and its C arrays are the SDK's ABI.
+# The same from lab/ for lab.cpp. native/include/steamworks.h is Valve's declarations written out
+# by hand and is left alone: its enums, its macros and its C arrays are the SDK's ABI.
+#
+# The headers checked are the ones under native, lab and include, whatever the directory of the
+# checkout is called.
 ---
 Checks:
   - clang-analyzer-*
@@ -48,6 +51,6 @@ Checks:
   - -readability-named-parameter
   # The lab is a program of one main thread that reads the environment and the clock.
   - -concurrency-mt-unsafe
-HeaderFilterRegex: 'TinySteamClient[\\/]+(native|lab|include)[\\/]'
+HeaderFilterRegex: '(^|[\\/])(native|lab|include)[\\/]'
 ExcludeHeaderFilterRegex: 'steamworks\.h$'
 ...

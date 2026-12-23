@@ -51,8 +51,10 @@ cmake -S . -B build-x86 -A Win32 -DTINYSTEAM_RID=win-x86 && cmake --build build-
 - The C++ is held to what [.clang-tidy](.clang-tidy) names, on the compilation database of the build:
   `cmake -S native -B <build> -G Ninja -DCMAKE_EXPORT_COMPILE_COMMANDS=ON`, then
   `clang-tidy -p <build> --warnings-as-errors='.*' src/steamclient.cpp tests/layout_check.cpp` in the
-  environment of the compiler, and the same from `lab/` for `lab.cpp`. The file says why each check
-  that is off is off.
+  environment of the compiler - `tests/steamworks_check.cpp` as well when the SDK's directory is
+  configured in - and the same from `lab/` for `lab.cpp`. The headers under `native/`, `lab/` and
+  `include/` are checked with them; `native/include/steamworks.h` alone is left out. The file says
+  why each check that is off is off.
 - [The online check](#online-check) runs the published library against the real Steam.
 
 ## Online check

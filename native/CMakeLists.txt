@@ -44,8 +44,9 @@ if(NOT WIN32)
 endif()
 
 # tinysteam.h belongs to the core: it is the contract between the two halves. The Steamworks
-# declarations the wrapper implements are written out in include/steamworks.h.
-target_include_directories(tinysteam_client SYSTEM PRIVATE "${TINYSTEAM_ROOT_DIR}/include")
+# declarations the wrapper implements are written out in include/steamworks.h. tinysteam.h is no
+# system header: the compiler's warnings and clang-tidy hold it as they hold the wrapper.
+target_include_directories(tinysteam_client PRIVATE "${TINYSTEAM_ROOT_DIR}/include")
 target_include_directories(tinysteam_client PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
 target_compile_features(tinysteam_client PRIVATE cxx_std_20)
 # The core is linked into the same library as the wrapper: its functions are neither imported
