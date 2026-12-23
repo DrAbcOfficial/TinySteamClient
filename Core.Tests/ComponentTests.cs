@@ -38,5 +38,16 @@ internal static class ComponentTests
         Check.True(guard.Verify(0x0A000001, 27015, challenge, nowMilliseconds: 45_000, out _), "next slice still accepts previous challenge");
         Check.False(guard.Verify(0x0A000001, 27015, challenge, nowMilliseconds: 60_000, out _), "expired slice rejected");
         Check.False(guard.Verify(0x0A000002, 27015, challenge, nowMilliseconds: 30_000, out _), "challenge is bound to sender IP");
+
+        // A2SRateLimiter: loopback exempt, per-IP spacing enforced, clock backwards tolerated, bounded table.
+        A2SRateLimiter limiter = new(sets: 4);
+        Check.True(limiter.Allow(0x7F000001, 1000, 200), "loopback first query allowed");
+        Check.True(limiter.Allow(0x7F000001, 1001, 200), "loopback bypasses rate limit");
+        Check.True(limiter.Allow(0x0A000001, 1000, 200), "remote first query allowed");
+        Check.False(limiter.Allow(0x0A000001, 1100, 200), "remote query within interval blocked");
+        Check.True(limiter.Allow(0x0A000002, 1100, 200), "different remote IP unaffected");
+        Check.True(limiter.Allow(0x0A000001, 1200, 200), "remote query allowed once interval elapsed");
+        Check.True(limiter.Allow(0x0A000001, 900, 200), "clock going backwards does not lock out sender");
+        Check.True(limiter.Allow(0x0A000001, 901, 0), "zero interval disables rate limiting");
     }
 }

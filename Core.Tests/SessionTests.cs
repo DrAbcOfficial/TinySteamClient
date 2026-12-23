@@ -247,6 +247,23 @@ internal static class SessionTests
             Check.True(session.HandleIncomingPacket(info, Local, SenderPort), "A2S_INFO from loopback");
             Check.Equal((byte)'I', Next(session, Local)[4], "is answered outright");
 
+            // Per-IP rate limiting blocks rapid repeats from one remote sender while allowing
+            // other senders and loopback through.
+            long rateNow = 2_000_000L;
+            session.Clock = () => rateNow;
+            session.RateLimitMilliseconds = 200;
+            Check.True(session.HandleIncomingPacket(info, Sender, SenderPort), "first query under rate limit accepted");
+            _ = Next(session);
+            Check.False(session.HandleIncomingPacket(info, Sender, SenderPort), "immediate repeat from same IP rate-limited");
+            Check.True(session.HandleIncomingPacket(info, Sender + 1, SenderPort), "distinct IP still answered under rate limit");
+            _ = Next(session, Sender + 1);
+            Check.True(session.HandleIncomingPacket(info, Local, SenderPort), "loopback bypasses rate limit");
+            _ = Next(session, Local);
+            rateNow += 200;
+            Check.True(session.HandleIncomingPacket(info, Sender, SenderPort), "sender accepted again after 200ms");
+            _ = Next(session);
+            session.RateLimitMilliseconds = 0;
+
             // What is not a query.
             Check.False(session.HandleIncomingPacket([0xFF, 0xFF, 0xFF, 0xFF], Sender, SenderPort), "four bytes");
             Check.False(session.HandleIncomingPacket([0xFF, 0xFF, 0xFF, 0xFF, (byte)'U', 0, 0, 0], Sender, SenderPort), "eight bytes: shorter than the real client's dispatcher looks at");

@@ -75,7 +75,12 @@ public:
 
         size_t length = pchInputMessage ? std::strlen(pchInputMessage) : 0;
         if (length >= nByteSizeOutFilteredText)
+        {
+            // Cut on a UTF-8 code-point boundary so a multi-byte character is never split.
             length = nByteSizeOutFilteredText - 1;
+            while (length > 0 && (static_cast<unsigned char>(pchInputMessage[length]) & 0xC0U) == 0x80U)
+                --length;
+        }
         if (length > 0)
             std::memmove(pchOutFilteredText, pchInputMessage, length);
         pchOutFilteredText[length] = '\0';

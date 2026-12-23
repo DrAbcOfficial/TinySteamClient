@@ -212,6 +212,17 @@ int runTests()
 
         utils->FilterText(k_ETextFilteringContextChat, CSteamID(), nullptr, out, sizeof out);
         check(out[0] == '\0', "FilterText handles nullptr input");
+
+        // Multi-byte UTF-8 truncation must land on a code-point boundary, never mid-character.
+        const char utf8Input[] = "\xE4\xB8\xAD\xE6\x96\x87\xE6\xB5\x8B"; // 3 x 3-byte chars (9 bytes)
+        char utf8Out[8] = {};                                            // holds at most 7 bytes -> 6 bytes (2 chars)
+        utils->FilterText(k_ETextFilteringContextChat, CSteamID(), utf8Input, utf8Out, sizeof utf8Out);
+        check(std::strlen(utf8Out) == 6 && std::memcmp(utf8Out, utf8Input, 6) == 0,
+            "FilterText truncates UTF-8 on code-point boundary");
+
+        char utf8Tiny[2] = {}; // 1 byte cannot fit a 3-byte char -> empty valid UTF-8 string
+        utils->FilterText(k_ETextFilteringContextChat, CSteamID(), utf8Input, utf8Tiny, sizeof utf8Tiny);
+        check(utf8Tiny[0] == '\0', "FilterText yields empty string when no whole UTF-8 char fits");
     }
 
     // Releasing pipe directly must also release the user session.

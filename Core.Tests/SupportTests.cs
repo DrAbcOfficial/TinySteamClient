@@ -1,5 +1,6 @@
 using SteamKit2;
 using SteamKit2.Discovery;
+using TinySteamClient.Diagnostics;
 using TinySteamClient.Native;
 using TinySteamClient.Steam;
 using TinySteamClient.Steam.Network;
@@ -168,6 +169,60 @@ internal static unsafe class SupportTests
             backend.Shutdown();
             Check.False(backend.RequestGroupStatus(1, 2), "a second Shutdown changes nothing");
         });
+
+        // RotatingLogSink: ISO UTC date-time prefix, line-break escaping, size rotation to .1,
+        // and reopening after external deletion (e.g. logrotate).
+        Check.Equal(FileLogger.DefaultMaxBytes, FileLogger.ParseMaxBytes(null), "default log max bytes");
+        Check.Equal(0L, FileLogger.ParseMaxBytes("0"), "0 disables log size rotation");
+        Check.Equal(65_536L, FileLogger.ParseMaxBytes("100"), "small positive max bytes clamped to 64 KiB");
+
+        string logDir = Path.Combine(Path.GetTempPath(), "tinysteam-log-test-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(logDir);
+        try
+        {
+            string logPath = Path.Combine(logDir, "server.log");
+            using (FileLogger.RotatingLogSink sink = new(logPath, maxBytes: 256, maxFailures: 3, externalCheckIntervalWrites: 2))
+            {
+                Check.True(sink.TryOpenInitial(), "initial log open");
+                sink.Write("line one\nforged");
+                string firstContent = ReadShared(logPath);
+                Check.True(firstContent.Contains("line one\\nforged", StringComparison.Ordinal), "embedded newline is escaped");
+                Check.True(firstContent.Contains(DateTimeOffset.UtcNow.ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture), StringComparison.Ordinal), "log line includes UTC date");
+
+                // Trigger size rotation into server.log.1.
+                for (int i = 0; i < 8; i++)
+                {
+                    sink.Write("payload-" + new string('x', 40) + "-" + i);
+                }
+
+                Check.True(File.Exists(logPath + ".1"), "size limit rotates previous log to .1");
+                Check.True(File.Exists(logPath), "new active log file exists after rotation");
+
+                // Simulate external rotation/removal and ensure the sink reopens cleanly.
+                File.Delete(logPath);
+                sink.Write("after-delete-1");
+                sink.Write("after-delete-2");
+                Check.True(File.Exists(logPath), "sink recreates active log after external deletion");
+                Check.True(ReadShared(logPath).Contains("after-delete-2", StringComparison.Ordinal), "post-recovery entry written");
+            }
+        }
+        finally
+        {
+            try
+            {
+                Directory.Delete(logDir, recursive: true);
+            }
+            catch (Exception)
+            {
+            }
+        }
+    }
+
+    private static string ReadShared(string path)
+    {
+        using FileStream stream = new(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        using StreamReader reader = new(stream);
+        return reader.ReadToEnd();
     }
 
     private static GameServerSession CurrentSession() => Runtime.GameServer ?? throw new Exception("no active session");

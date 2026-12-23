@@ -191,8 +191,6 @@ The exports an engine's shim resolves are there as well: `CreateInterface`, `Ste
 - Every server-browser reply is one datagram, as the real client's are: a list of rules or of players
   that does not fit its 2048 bytes is cut after a whole one. There is no GoldSrc `'m'` info reply
   unless `TINYSTEAM_A2S_LEGACY` is set.
-- The real client's optional `STEAM_GAMESERVER_RATE_LIMIT_200MS` is not implemented: nothing limits
-  a sender beyond the queue of replies.
 - The waits between two connection attempts are this shim's own (see [Connection](#connection)); the
   real client draws them at random from a table of its own.
 
@@ -300,6 +298,7 @@ What the engine hears is what the real client's callbacks say:
 | Variable | Purpose |
 | --- | --- |
 | `TINYSTEAM_LOG` | Log file path; no log is written when unset |
+| `TINYSTEAM_LOG_MAX_BYTES` | Rotate the log file to `.1` once it exceeds this size in bytes, default `16777216` (16 MiB; `0` disables rotation, otherwise 65536..1073741824) |
 | `TINYSTEAM_LOG_FAILURES` | Consecutive write failures after which the log file is given up on, default `3` (1..100) |
 | `TINYSTEAM_APPID` | Overrides the AppID (default: `steam_appid.txt`, `SteamAppId`, `SteamGameId`) |
 | `TINYSTEAM_CMLIST` | CM list cache file (default `…/TinySteamClient/cmlist.bin`); without a usable cache the eight CMs the real client carries built in serve until the Web API has named a list |
@@ -316,6 +315,8 @@ What the engine hears is what the real client's callbacks say:
 | `TINYSTEAM_A2S_ALWAYS` | Answer server browser queries even for a server the engine does not advertise |
 | `TINYSTEAM_A2S_LEGACY` | Use the GoldSrc `'m'` layout for A2S_INFO |
 | `STEAM_GAMESERVER_A2S_INFO_STRICT_LEGACY_PROTOCOL` | The real client's own switch: non-zero, an A2S_INFO is answered outright, without the challenge, and the heartbeats carry no revision |
+| `STEAM_GAMESERVER_RATE_LIMIT_200MS` | The real client's own switch: non-zero, limits each remote IPv4 sender to one A2S query per 200 ms (loopback exempt) |
+| `TINYSTEAM_A2S_RATE_LIMIT_MS` | Explicit per-IP A2S query spacing in milliseconds (0..60000; overrides `STEAM_GAMESERVER_RATE_LIMIT_200MS` when set) |
 | `TINYSTEAM_NOPIN` | Any non-empty value: do not pin the module in the process |
 
 Every variable is read once, when the code that uses it first runs. The ones with a range in

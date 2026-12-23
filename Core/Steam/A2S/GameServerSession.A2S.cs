@@ -41,6 +41,22 @@ internal sealed partial class GameServerSession
     internal static readonly bool StrictLegacyProtocol = Runtime.GetEnvInt("STEAM_GAMESERVER_A2S_INFO_STRICT_LEGACY_PROTOCOL", 0) != 0;
 
     /// <summary>
+    /// Per-IP query spacing in milliseconds: TINYSTEAM_A2S_RATE_LIMIT_MS (0..60000), or 200ms when
+    /// Valve's STEAM_GAMESERVER_RATE_LIMIT_200MS is non-zero; 0 disables per-IP rate limiting.
+    /// </summary>
+    private static readonly int s_defaultRateLimitMilliseconds = ResolveDefaultRateLimitMilliseconds();
+
+    private static int ResolveDefaultRateLimitMilliseconds()
+    {
+        if (Runtime.GetEnv("TINYSTEAM_A2S_RATE_LIMIT_MS") != null)
+        {
+            return Math.Clamp(Runtime.GetEnvInt("TINYSTEAM_A2S_RATE_LIMIT_MS", 0), 0, 60_000);
+        }
+
+        return Runtime.GetEnvInt("STEAM_GAMESERVER_RATE_LIMIT_200MS", 0) != 0 ? 200 : 0;
+    }
+
+    /// <summary>
     /// The least the real client's dispatcher looks at: the connectionless header, a type byte
     /// and a challenge. Anything shorter is not a query.
     /// </summary>
@@ -53,6 +69,12 @@ internal sealed partial class GameServerSession
 
     /// <summary>What A2S challenges are made of: nobody but this process can compute one for a sender.</summary>
     private readonly A2SChallengeGuard _challenges = new(ChallengeLifetimeMilliseconds);
+
+    /// <summary>Bounded per-IP rate limiter protecting the outgoing reply queue from single-source floods.</summary>
+    private readonly A2SRateLimiter _rateLimiter = new();
+
+    /// <summary>Per-IP minimum spacing between accepted queries in milliseconds; 0 disables rate limiting.</summary>
+    internal int RateLimitMilliseconds { get; set; } = s_defaultRateLimitMilliseconds;
 
     // ---------------------------------------------------------------------------------------
     // Server browser queries
@@ -86,6 +108,14 @@ internal sealed partial class GameServerSession
 
         // A cheap early-out for a flooded queue; EnqueueReply enforces the bound again.
         if (QueueIsFull())
+        {
+            return false;
+        }
+
+        // Optional per-IP spacing (STEAM_GAMESERVER_RATE_LIMIT_200MS / TINYSTEAM_A2S_RATE_LIMIT_MS)
+        // keeps a single sender from saturating the shared reply queue.
+        int rateLimit = RateLimitMilliseconds;
+        if (rateLimit > 0 && !_rateLimiter.Allow(srcIp, NowMilliseconds, rateLimit))
         {
             return false;
         }

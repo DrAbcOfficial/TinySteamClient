@@ -220,6 +220,48 @@ void ReleaseSessionUser(HSteamPipe hSteamPipe, HSteamUser hUser)
 
 } // namespace tinysteam::detail
 
+namespace
+{
+// The SDK shim FreeLibrary()s / dlclose()s steamclient when the game server shuts down and loads it
+// again on the next start. The .NET runtime cannot be unloaded, so this module stays mapped for the
+// life of the process instead; the next load simply returns the same module. Pinning happens lazily
+// on the first exported API call rather than inside DllMain / static constructors so Windows never
+// calls GetModuleHandleExW under the OS loader lock, and POSIX uses RTLD_NOLOAD so a relative path
+// is never re-resolved or loaded a second time.
+std::atomic<bool> g_modulePinAttempted{false};
+
+bool PinningDisabled() noexcept
+{
+#ifdef _WIN32
+    char value[2];
+    return GetEnvironmentVariableA("TINYSTEAM_NOPIN", value, sizeof value) != 0;
+#else
+    const char* value = std::getenv("TINYSTEAM_NOPIN");
+    return value != nullptr && value[0] != '\0';
+#endif
+}
+
+void PinModuleOnce() noexcept
+{
+    if (g_modulePinAttempted.load(std::memory_order_relaxed))
+        return;
+    if (g_modulePinAttempted.exchange(true, std::memory_order_acq_rel))
+        return;
+    if (PinningDisabled())
+        return;
+
+#ifdef _WIN32
+    HMODULE self = nullptr;
+    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+        reinterpret_cast<LPCWSTR>(&g_modulePinAttempted), &self);
+#else
+    Dl_info info = {};
+    if (dladdr(reinterpret_cast<void*>(&g_modulePinAttempted), &info) != 0 && info.dli_fname != nullptr)
+        (void)dlopen(info.dli_fname, RTLD_NOW | RTLD_NOLOAD | RTLD_NODELETE);
+#endif
+}
+} // namespace
+
 // ---------------------------------------------------------------------------------------
 // The exports steam_api64.dll / libsteam_api.so resolve from steamclient
 // ---------------------------------------------------------------------------------------
@@ -232,6 +274,8 @@ void ReleaseSessionUser(HSteamPipe hSteamPipe, HSteamUser hUser)
 
 TINYSTEAM_EXPORT void* CreateInterface(const char* pchVersion, int* pReturnCode)
 {
+    PinModuleOnce();
+
     void* result = nullptr;
     if (TinySteam_AbiVersion() == TINYSTEAM_ABI_VERSION)
     {
@@ -250,6 +294,8 @@ TINYSTEAM_EXPORT void* CreateInterface(const char* pchVersion, int* pReturnCode)
 
 TINYSTEAM_EXPORT int Steam_BGetCallback(HSteamPipe hSteamPipe, CallbackMsg_t* pCallbackMsg)
 {
+    PinModuleOnce();
+
     if (pCallbackMsg == nullptr)
         return 0;
 
@@ -266,6 +312,7 @@ TINYSTEAM_EXPORT int Steam_BGetCallback(HSteamPipe hSteamPipe, CallbackMsg_t* pC
 
 TINYSTEAM_EXPORT int Steam_FreeLastCallback(HSteamPipe hSteamPipe)
 {
+    PinModuleOnce();
     TinySteam_FreeLastCallback(hSteamPipe);
     return 1;
 }
@@ -284,6 +331,7 @@ TINYSTEAM_EXPORT void Steam_ReleaseThreadLocalMemory() {}
 // The SDK shim reports through this what it asked an interface for and did not get.
 TINYSTEAM_EXPORT void Steam_NotifyMissingInterface(HSteamPipe hSteamPipe, const char* pchVersionToService)
 {
+    PinModuleOnce();
     char line[160];
     (void)std::snprintf(line, sizeof line, "shim reports \"%s\" missing on pipe %d",
         pchVersionToService != nullptr ? pchVersionToService : "(null)", hSteamPipe);
@@ -295,42 +343,4 @@ TINYSTEAM_EXPORT int Steam_IsKnownInterface(const char* pchVersion)
 {
     return tinysteam::detail::IsSteamClientVersion(pchVersion)
         || tinysteam::detail::IsMasterServerUpdaterVersion(pchVersion) ? 1 : 0;
-}
-
-namespace
-{
-// The SDK shim FreeLibrary()s / dlclose()s steamclient when the game server shuts down and loads it
-// again on the next start. The .NET runtime cannot be unloaded, so this module stays mapped for the
-// life of the process instead; the next load simply returns the same module.
-struct ModulePin
-{
-    ModulePin() noexcept
-    {
-        if (PinningDisabled())
-            return;
-
-#ifdef _WIN32
-        HMODULE self = nullptr;
-        GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
-            reinterpret_cast<LPCWSTR>(this), &self);
-#else
-        Dl_info info = {};
-        if (dladdr(reinterpret_cast<void*>(this), &info) != 0 && info.dli_fname != nullptr)
-            dlopen(info.dli_fname, RTLD_NOW | RTLD_NODELETE);
-#endif
-    }
-
-    static bool PinningDisabled()
-    {
-#ifdef _WIN32
-        char value[2];
-        return GetEnvironmentVariableA("TINYSTEAM_NOPIN", value, sizeof value) != 0;
-#else
-        const char* value = std::getenv("TINYSTEAM_NOPIN");
-        return value != nullptr && value[0] != '\0';
-#endif
-    }
-};
-
-const ModulePin g_modulePin;
 }
