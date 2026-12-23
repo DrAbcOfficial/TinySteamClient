@@ -120,7 +120,7 @@ internal static unsafe class CoreApi
         try
         {
             GameServerSession? session = Runtime.GameServer;
-            if (session == null || pipe != Runtime.HSteamPipe
+            if (session == null || pipe != session.Pipe
                 || !session.Callbacks.TryGet(out int user, out int id, out nint payload, out int size))
             {
                 return 0;
@@ -144,12 +144,8 @@ internal static unsafe class CoreApi
         try
         {
             // A session that was released between BGetCallback and this call still owns the payload
-            // the shim was handed: the queue of the latest session stays reachable for it.
-            CallbackQueue? callbacks = Runtime.GameServer?.Callbacks ?? Runtime.LastCallbacks;
-            if (callbacks != null && pipe == Runtime.HSteamPipe)
-            {
-                callbacks.Release();
-            }
+            // the shim was handed: Runtime tracks retired queues by pipe until freed.
+            Runtime.FreeLastCallback(pipe);
         }
         catch (Exception e)
         {

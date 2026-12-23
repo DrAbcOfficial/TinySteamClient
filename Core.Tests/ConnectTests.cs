@@ -204,7 +204,9 @@ internal static class ConnectTests
 
     /// <summary>
     /// The verdict of a BeginAuthSession ticket: ValidateAuthTicketResponse_t, with the owner,
-    /// once Steam's state for the ticket is past its pending ones - and never a second time.
+    /// once Steam's state for the ticket is past its pending ones. After an initial OK, subsequent
+    /// mid-session revocations (VACBanned, AuthTicketCanceled, disconnect) still reach the engine
+    /// until EndAuthSession; a terminal non-OK verdict closes further reports.
     /// </summary>
     public static void TicketVerdicts()
     {
@@ -214,7 +216,10 @@ internal static class ConnectTests
             // answer is the test's to give.
             SteamBackend backend = new(session, AppId);
             session.UseBackend(backend);
-            session.OnLogOnSucceeded(1ul << 56, 0x0A000001, "DE");
+            long now = 1_700_000_000_000L;
+            backend.BeginAttempt();
+            backend.OnConnected(now);
+            backend.OnLoggedOn(now, EResult.OK, 1ul << 56, 0x0A000001, "DE");
             Check.Equal(101, Next(session)!.Value.id, "SteamServersConnected_t");
             Check.Equal(0, session.BeginAuthSession([1, 2, 3], Player), "BeginAuthSession");
 
@@ -224,24 +229,77 @@ internal static class ConnectTests
             Check.True(Next(session) == null, "nothing is reported while the session is pending");
 
             const ulong Owner = 0x0110000100000009;
-            session.OnTicketVerdict(Player, EAuthSessionResponse.VACBanned, state: 3, Owner);
+            // Initial OK verdict keeps the session subscribed so mid-session revocations arrive.
+            session.OnTicketVerdict(Player, EAuthSessionResponse.OK, state: 3, Owner);
             (int id, byte[] payload)? callback = Next(session);
-            Check.Equal(143, callback!.Value.id, "ValidateAuthTicketResponse_t");
+            Check.Equal(143, callback!.Value.id, "ValidateAuthTicketResponse_t (OK)");
+            Check.Bytes(
+                [.. BitConverter.GetBytes(Player), .. BitConverter.GetBytes((int)EAuthSessionResponse.OK), .. BitConverter.GetBytes(Owner)],
+                callback.Value.payload,
+                "initial OK verdict carries user, OK, and owner");
+
+            // Mid-session revocation arrives while the session is open, and closes further verdicts.
+            session.OnTicketVerdict(Player, EAuthSessionResponse.VACBanned, state: 3, Owner);
+            callback = Next(session);
+            Check.Equal(143, callback!.Value.id, "ValidateAuthTicketResponse_t (revocation)");
             Check.Bytes(
                 [.. BitConverter.GetBytes(Player), .. BitConverter.GetBytes((int)EAuthSessionResponse.VACBanned), .. BitConverter.GetBytes(Owner)],
                 callback.Value.payload,
-                "the user, the response and the owner");
+                "mid-session VACBanned revocation reaches the engine");
 
             session.OnTicketVerdict(Player, EAuthSessionResponse.OK, state: 4, Owner);
-            Check.True(Next(session) == null, "and the session is closed to further verdicts");
+            Check.True(Next(session) == null, "and a terminal non-OK verdict closes further reports");
 
-            // A ticket nobody will ask Steam about: UserNotConnectedToSteam.
-            Check.Equal(0, session.BeginAuthSession([4, 5, 6], Player + 1), "BeginAuthSession");
-            session.OnTicketDropped(Player + 1);
+            // ClientAuthList is a full snapshot of active tickets: adding player 2 keeps player 1,
+            // continuous joins do not starve the 1s batch timer, and EndAuthSession removes tickets.
+            backend.QueueAuthTicket(Player + 10, [10, 11], AppId, now);
+            long scheduledAt = backend.AuthListDueAt;
+            Check.Equal(now + 1000, scheduledAt, "first ticket schedules ClientAuthList 1s out");
+            backend.QueueAuthTicket(Player + 11, [12, 13], AppId, now + 500);
+            Check.Equal(scheduledAt, backend.AuthListDueAt, "subsequent tickets do not push back the batch deadline");
+
+            SteamKit2.Internal.CMsgClientAuthList firstList = backend.BuildAuthList();
+            Check.Equal(0u, firstList.tokens_left, "tokens_left is 0 for game servers");
+            Check.Equal(2, firstList.tickets.Count, "first snapshot has both active tickets");
+            Check.Equal((uint)session.Pipe, firstList.tickets[0].h_steam_pipe, "ticket carries the session pipe");
+
+            // A third player arriving after the first snapshot keeps the existing two in the next snapshot.
+            backend.QueueAuthTicket(Player + 12, [14, 15], AppId, now + 2000);
+            SteamKit2.Internal.CMsgClientAuthList secondList = backend.BuildAuthList();
+            Check.Equal(3, secondList.tickets.Count, "subsequent snapshot preserves earlier active tickets");
+
+            // Cancelling a ticket removes it from the active snapshot and schedules an update.
+            backend.CancelAuthTicket(Player + 10, now + 2500);
+            SteamKit2.Internal.CMsgClientAuthList thirdList = backend.BuildAuthList();
+            Check.Equal(2, thirdList.tickets.Count, "cancelled ticket is removed from snapshot");
+            Check.True(thirdList.tickets.All(t => t.steamid != Player + 10), "removed player no longer listed");
+
+            // Disconnecting drops active tickets and notifies waiting subscribers.
+            Check.Equal(0, session.BeginAuthSession([4, 5, 6], Player + 1), "BeginAuthSession before disconnect");
+            backend.QueueAuthTicket(Player + 1, [4, 5, 6], AppId, now + 2600);
+            backend.OnDisconnected(now + 2700, userInitiated: false);
+            List<(int id, byte[] payload)> afterDisconnect = [];
+            while (Next(session) is (int cbId, byte[] cbData))
+            {
+                afterDisconnect.Add((cbId, cbData));
+            }
+
+            Check.True(
+                afterDisconnect.Any(cb => cb.id == 143
+                    && BinaryPrimitives.ReadUInt64LittleEndian(cb.payload) == Player + 1
+                    && BinaryPrimitives.ReadInt32LittleEndian(cb.payload.AsSpan(8)) == (int)EAuthSessionResponse.UserNotConnectedToSteam),
+                "disconnect notifies active BeginAuthSession ticket with UserNotConnectedToSteam");
+            Check.Equal(0, backend.BuildAuthList().tickets.Count, "disconnect clears active tickets");
+
+            // Queueing a ticket after disconnect notifies immediately rather than stranding it.
+            session.OnLogOnSucceeded(1ul << 56, 0x0A000001, "DE");
+            _ = Next(session);
+            Check.Equal(0, session.BeginAuthSession([7, 8, 9], Player + 2), "BeginAuthSession");
+            backend.QueueAuthTicket(Player + 2, [7, 8, 9], AppId, now + 2800);
             callback = Next(session);
-            Check.Equal(143, callback!.Value.id, "ValidateAuthTicketResponse_t");
+            Check.Equal(143, callback!.Value.id, "offline QueueAuthTicket drops immediately");
             Check.Bytes(
-                [.. BitConverter.GetBytes(Player + 1), .. BitConverter.GetBytes((int)EAuthSessionResponse.UserNotConnectedToSteam), .. new byte[8]],
+                [.. BitConverter.GetBytes(Player + 2), .. BitConverter.GetBytes((int)EAuthSessionResponse.UserNotConnectedToSteam), .. new byte[8]],
                 callback.Value.payload,
                 "UserNotConnectedToSteam, no owner");
             backend.Shutdown();
@@ -347,7 +405,7 @@ internal static class ConnectTests
             return null;
         }
 
-        Check.Equal(Runtime.HSteamUser, user, "the callback belongs to the engine's user");
+        Check.Equal(session.User, user, "the callback belongs to the engine's user");
         byte[] bytes = new byte[size];
         Marshal.Copy(payload, bytes, 0, size);
         session.Callbacks.Release();

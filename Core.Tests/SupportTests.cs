@@ -59,20 +59,44 @@ internal static unsafe class SupportTests
             Check.False(bounded.TryGet(out _, out _, out _, out _), "posts after Close are ignored");
         }
 
-        // The session latch: one game server session at a time.
+        // The session latch: one game server session at a time, with monotonic handles and safe
+        // retired-queue lifetime across restarts so an in-flight callback is never freed early.
         Check.Equal(0, Runtime.CreateLocalUser(out int pipe, 1), "an account type that is no game server");
         Check.Equal(0, pipe, "no pipe");
-        Check.Equal(1, Runtime.CreateLocalUser(out pipe, 4), "the anonymous game server");
-        Check.Equal(Runtime.HSteamPipe, pipe, "the pipe");
-        Check.Equal(0, Runtime.CreateLocalUser(out _, 3), "a second session");
-        Check.True(Runtime.HasGameServer(Runtime.HSteamPipe, Runtime.HSteamUser), "HasGameServer");
-        Check.False(Runtime.HasGameServer(Runtime.HSteamPipe, 2), "HasGameServer with another user");
-        CallbackQueue last = Runtime.LastCallbacks ?? throw new Exception("no callback queue");
-        Runtime.ReleaseUser(Runtime.HSteamPipe, Runtime.HSteamUser);
-        Check.True(Runtime.GameServer == null, "the session is gone");
-        Check.False(Runtime.HasGameServer(Runtime.HSteamPipe, Runtime.HSteamUser), "HasGameServer after ReleaseUser");
-        Check.True(ReferenceEquals(last, Runtime.LastCallbacks), "the queue stays reachable for a late FreeLastCallback");
-        Runtime.ReleaseUser(Runtime.HSteamPipe, Runtime.HSteamUser);
+        int user1 = Runtime.CreateLocalUser(out int pipe1, 4);
+        Check.True(user1 > 0 && pipe1 == user1, "the anonymous game server gets a positive handle");
+        Check.Equal(0, Runtime.CreateLocalUser(out _, 3), "a second session is refused while active");
+        Check.True(Runtime.HasGameServer(pipe1, user1), "HasGameServer");
+        Check.False(Runtime.HasGameServer(pipe1, user1 + 1), "HasGameServer with another user");
+
+        // Hand out a callback from session 1, release session 1, AND start session 2 before
+        // FreeLastCallback(pipe1) arrives: the payload must remain valid and session 2 must get a
+        // distinct handle unaffected by stale calls for pipe1.
+        CallbackQueue session1Callbacks = CurrentSession().Callbacks;
+        session1Callbacks.Post(CallbackId.GSPolicyResponse, [42]);
+        Check.True(session1Callbacks.TryGet(out _, out _, out nint heldPayload, out _), "fetched callback from session 1");
+        Runtime.ReleaseUser(pipe1, user1);
+        Check.True(Runtime.GameServer == null, "session 1 is gone");
+        Check.False(Runtime.HasGameServer(pipe1, user1), "HasGameServer after ReleaseUser");
+        Check.True(Runtime.HasRetiredCallbacks(pipe1), "retired queue stays alive while a payload is still checked out");
+
+        int user2 = Runtime.CreateLocalUser(out int pipe2, 3);
+        Check.True(user2 > user1 && pipe2 == user2, "new session gets a monotonically higher handle");
+        Check.Equal((byte)42, *(byte*)heldPayload, "in-flight payload from session 1 stays valid across session 2 creation");
+
+        CallbackQueue session2Callbacks = CurrentSession().Callbacks;
+        session2Callbacks.Post(CallbackId.GSPolicyResponse, [99]);
+        Check.True(session2Callbacks.TryGet(out _, out _, out nint session2Payload, out _), "fetched callback from session 2");
+
+        // Stale ReleaseUser and FreeLastCallback for pipe1 must release pipe1 only, leaving session 2 intact.
+        Runtime.ReleaseUser(pipe1, user1);
+        Check.True(Runtime.HasGameServer(pipe2, user2), "stale ReleaseUser(pipe1) cannot touch session 2");
+        Runtime.FreeLastCallback(pipe1);
+        Check.False(Runtime.HasRetiredCallbacks(pipe1), "FreeLastCallback(pipe1) frees and cleans up retired queue");
+        Check.Equal((byte)99, *(byte*)session2Payload, "session 2 payload is untouched by FreeLastCallback(pipe1)");
+        Runtime.FreeLastCallback(pipe2);
+        Runtime.ReleaseUser(pipe2, user2);
+        Check.False(Runtime.HasRetiredCallbacks(pipe2), "idle retired queue is pruned immediately on ReleaseUser");
 
         // Log interpolation skips argument evaluation entirely when logging is disabled.
         if (!Runtime.LoggingEnabled)
@@ -140,4 +164,6 @@ internal static unsafe class SupportTests
             Check.False(backend.RequestGroupStatus(1, 2), "a second Shutdown changes nothing");
         });
     }
+
+    private static GameServerSession CurrentSession() => Runtime.GameServer ?? throw new Exception("no active session");
 }

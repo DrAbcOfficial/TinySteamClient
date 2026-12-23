@@ -94,6 +94,7 @@ internal sealed partial class GameServerSession
         lock (_sync)
         {
             _loggedOn = true;
+            _disconnectCallbackPending = true;
             _steamID = newSteamId;
             _publicIP = newPublicIp;
         }
@@ -115,22 +116,23 @@ internal sealed partial class GameServerSession
 
     /// <summary>
     /// The logon ended: SteamServersDisconnected_t with the reason, for a logon that was on. One the
-    /// engine ends with LogOff is told the same way, with OK - the real client reports it when the
-    /// connection is gone, and LogOff has cleared the logon by then, so the backend says when it is
-    /// the one ending it.
+    /// engine ends with LogOff is told the same way, with OK - LogOff clears BLoggedOn() immediately
+    /// while leaving <see cref="_disconnectCallbackPending"/> set until the disconnect callback is
+    /// emitted once, even if a transport disconnect races with BeginLogOff().
     /// </summary>
-    public void OnLoggedOff(EResult result, bool engineAsked = false)
+    public void OnLoggedOff(EResult result)
     {
-        bool wasLoggedOn;
+        bool report;
         lock (_sync)
         {
-            wasLoggedOn = _loggedOn || engineAsked;
+            report = _disconnectCallbackPending;
+            _disconnectCallbackPending = false;
             _loggedOn = false;
             _steamID = 0;
             _secure = false;
         }
 
-        if (!wasLoggedOn)
+        if (!report)
         {
             return;
         }
@@ -225,7 +227,17 @@ internal sealed partial class GameServerSession
     {
         lock (_sync)
         {
-            if (!_verdictSubscribers.Remove(clientSteamId))
+            if (response == EAuthSessionResponse.OK)
+            {
+                // Keep the subscription open after an initial OK so subsequent mid-session
+                // revocations (VACBanned, LoggedInElsewhere, AuthTicketCanceled, disconnect) still
+                // reach the engine until EndAuthSession.
+                if (!_verdictSubscribers.Contains(clientSteamId))
+                {
+                    return;
+                }
+            }
+            else if (!_verdictSubscribers.Remove(clientSteamId))
             {
                 return;
             }
@@ -261,6 +273,7 @@ internal sealed partial class GameServerSession
 
             _disposed = true;
             _loggedOn = false;
+            _disconnectCallbackPending = false;
             _steamID = 0;
         }
 

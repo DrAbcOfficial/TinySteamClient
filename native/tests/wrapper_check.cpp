@@ -27,6 +27,7 @@ namespace
 {
 
 std::atomic<int> g_activeSession{0};
+std::atomic<int> g_nextHandle{0};
 std::atomic<int> g_createCalls{0};
 std::atomic<int> g_releaseCalls{0};
 std::atomic<int> g_freeCallbackCalls{0};
@@ -60,28 +61,30 @@ int32_t TINYSTEAM_CONV TinySteam_CreateLocalUser(int32_t* outPipe, int32_t accou
     if (accountType != TINYSTEAM_ACCOUNT_GAME_SERVER && accountType != TINYSTEAM_ACCOUNT_ANON_GAME_SERVER)
         return 0;
 
+    const int handle = g_nextHandle.fetch_add(1, std::memory_order_relaxed) + 1;
     int expected = 0;
-    if (!g_activeSession.compare_exchange_strong(expected, 1, std::memory_order_acq_rel))
+    if (!g_activeSession.compare_exchange_strong(expected, handle, std::memory_order_acq_rel))
         return 0;
 
     g_createCalls.fetch_add(1, std::memory_order_relaxed);
     if (outPipe != nullptr)
-        *outPipe = 1;
-    return 1;
+        *outPipe = handle;
+    return handle;
 }
 
 void TINYSTEAM_CONV TinySteam_ReleaseUser(int32_t pipe, int32_t user)
 {
-    if (pipe != 1 || user != 1)
+    if (pipe <= 0 || pipe != user)
         return;
 
-    if (g_activeSession.exchange(0, std::memory_order_acq_rel) == 1)
+    int expected = pipe;
+    if (g_activeSession.compare_exchange_strong(expected, 0, std::memory_order_acq_rel))
         g_releaseCalls.fetch_add(1, std::memory_order_relaxed);
 }
 
 int32_t TINYSTEAM_CONV TinySteam_HasGameServer(int32_t pipe, int32_t user)
 {
-    return pipe == 1 && user == 1 && g_activeSession.load(std::memory_order_acquire) == 1 ? 1 : 0;
+    return pipe > 0 && pipe == user && g_activeSession.load(std::memory_order_acquire) == pipe ? 1 : 0;
 }
 
 int32_t TINYSTEAM_CONV TinySteam_BGetCallback(int32_t pipe, TinySteamCallbackMsg* message)
@@ -215,6 +218,19 @@ int runTests()
     check(client->BReleaseSteamPipe(pipe), "BReleaseSteamPipe releases active session");
     check(g_activeSession.load(std::memory_order_acquire) == 0, "active session cleared by BReleaseSteamPipe");
     check(!client->BReleaseSteamPipe(pipe), "second BReleaseSteamPipe returns false");
+
+    // Monotonic handles prevent ABA: a stale BReleaseSteamPipe(oldPipe) after a new session
+    // starts must not disturb the new session.
+    HSteamPipe pipeA = 0;
+    const HSteamUser userA = client->CreateLocalUser(&pipeA, k_EAccountTypeGameServer);
+    check(userA > user && pipeA == userA, "next session gets a distinct monotonic handle");
+    client->ReleaseUser(pipeA, userA);
+    HSteamPipe pipeB = 0;
+    const HSteamUser userB = client->CreateLocalUser(&pipeB, k_EAccountTypeGameServer);
+    check(userB > userA && pipeB == userB, "session B starts with a higher handle before pipe A is released");
+    check(!client->BReleaseSteamPipe(pipeA), "stale BReleaseSteamPipe(pipeA) is ignored");
+    check(client->GetISteamGameServer(userB, pipeB, STEAMGAMESERVER_INTERFACE_VERSION) != nullptr, "session B remains intact");
+    check(client->BReleaseSteamPipe(pipeB), "BReleaseSteamPipe(pipeB) closes session B");
 
     // Concurrent create/release stress test: creates and releases stay balanced with no torn state.
     g_createCalls.store(0, std::memory_order_relaxed);

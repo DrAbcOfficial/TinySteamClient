@@ -44,7 +44,7 @@ internal static unsafe class CoreApiTests
         s_log(0);
 
         // Exports answer neutrally without an active session and tolerate null pointers.
-        Check.Equal(0, s_hasGameServer(Runtime.HSteamPipe, Runtime.HSteamUser), "HasGameServer without session");
+        Check.Equal(0, s_hasGameServer(1, 1), "HasGameServer without session");
         Check.Equal(0, s_loggedOn(), "BLoggedOn without session");
         Check.Equal(0, s_secure(), "BSecure without session");
         Check.Equal(0ul, s_steamId(), "GetSteamID without session");

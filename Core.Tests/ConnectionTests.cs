@@ -122,6 +122,36 @@ internal static class ConnectionTests
             Check.Equal((byte)0, ConnectTests.Next(session)!.Value.payload[4], "the second is not");
             backend.Shutdown();
         });
+
+        // Connect and logon budget timeouts must report at most one failure across repeated ticks
+        // while waiting for SteamKit's DisconnectedCallback.
+        SessionTests.WithSession(session =>
+        {
+            SteamBackend backend = new(session, AppId);
+            session.UseBackend(backend);
+            backend.SetWantLogOn(true);
+            long now = 1_000_000L;
+
+            backend.BeginConnectingForTest(now);
+            backend.TickAt(now + 60_000);
+            backend.TickAt(now + 60_020);
+            backend.TickAt(now + 60_040);
+            (int id, byte[] payload)? first = ConnectTests.Next(session);
+            Check.True(first != null && first.Value.id == 102, "connect budget timeout emits one SteamServerConnectFailure_t");
+            Check.True(ConnectTests.Next(session) == null, "repeated ticks do not flood connect timeout failures");
+
+            // Same for logon budget timeout while connected.
+            backend.OnDisconnected(now + 60_060, userInitiated: true);
+            backend.BeginAttempt();
+            backend.OnConnected(now + 70_000);
+            backend.TickAt(now + 130_000);
+            backend.TickAt(now + 130_020);
+            backend.TickAt(now + 130_040);
+            (int id, byte[] payload)? second = ConnectTests.Next(session);
+            Check.True(second != null && second.Value.id == 102, "logon budget timeout emits one SteamServerConnectFailure_t");
+            Check.True(ConnectTests.Next(session) == null, "repeated ticks do not flood logon timeout failures");
+            backend.Shutdown();
+        });
     }
 
     /// <summary>
@@ -188,6 +218,37 @@ internal static class ConnectionTests
             Check.Bytes(BitConverter.GetBytes((int)EResult.OK), callback.Value.payload, "with OK");
             backend.OnDisconnected(now, userInitiated: true);
             Check.True(ConnectTests.Next(session) == null, "and nothing more when the connection is gone");
+
+            // Race: engine calls LogOff(), and the transport disconnects BEFORE BeginLogOff runs.
+            // SteamServersDisconnected_t(OK) must still be emitted once and not lost.
+            backend.SetWantLogOn(true);
+            backend.BeginAttempt();
+            backend.OnConnected(now);
+            backend.OnLoggedOn(now, EResult.OK, 1ul << 56, 0x0A000001, "DE");
+            Check.Equal(101, ConnectTests.Next(session)!.Value.id, "SteamServersConnected_t before race");
+            session.LogOff();
+            backend.OnDisconnected(now, userInitiated: false);
+            callback = ConnectTests.Next(session);
+            Check.True(callback != null && callback.Value.id == 103, "SteamServersDisconnected_t is not lost when disconnect races LogOff");
+            Check.Bytes(BitConverter.GetBytes((int)EResult.OK), callback!.Value.payload, "and reports OK");
+            Check.True(ConnectTests.Next(session) == null, "once only");
+
+            // Server-initiated close during LoggingOff with an immediate LogOn behind it must not
+            // mark the CM bad or impose a retry backoff.
+            SteamKit2.Discovery.ServerRecord cm1 = SteamKit2.Discovery.ServerRecord.CreateServer("198.51.100.10", 27017, ProtocolTypes.Tcp);
+            SteamKit2.Discovery.ServerRecord cm2 = SteamKit2.Discovery.ServerRecord.CreateServer("198.51.100.11", 27017, ProtocolTypes.Tcp);
+            backend.SetWantLogOn(true);
+            backend.BeginConnectingForTest(now, cm1);
+            backend.OnConnected(now);
+            backend.OnLoggedOn(now, EResult.OK, 1ul << 56, 0x0A000001, "DE");
+            _ = ConnectTests.Next(session);
+            session.LogOff();
+            backend.BeginLogOff();
+            _ = ConnectTests.Next(session);
+            backend.SetWantLogOn(true);
+            backend.OnDisconnected(now + 50, userInitiated: false);
+            Check.Equal(0L, backend.RetryAt, "server-closed LoggingOff imposes no retry backoff for immediate LogOn");
+            Check.True(ReferenceEquals(cm1, TinySteamClient.Steam.Network.ServerMemory.Pick([cm1, cm2])), "healthy CM is not marked bad after clean LogOff");
             backend.Shutdown();
         });
     }

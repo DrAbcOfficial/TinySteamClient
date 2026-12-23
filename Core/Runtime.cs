@@ -13,34 +13,30 @@ internal static class Runtime
     /// <summary>Set to a file path to append a trace of everything the core does.</summary>
     public const string LogEnv = FileLogger.LogEnv;
 
-    /// <summary>The pipe and user handed to the SDK shim for the game server session.</summary>
-    public const int HSteamPipe = 1;
-    public const int HSteamUser = 1;
+    /// <summary>Upper bound on retired queues retained for late FreeLastCallback calls from leaky callers.</summary>
+    private const int MaxRetiredCallbacks = 16;
 
     private static readonly Lock s_initLock = new();
+    private static readonly Lock s_retiredLock = new();
+    private static readonly OrderedDictionary<int, CallbackQueue> s_retiredCallbacks = [];
     private static GameServerSession? s_gameServer;
-    private static CallbackQueue? s_lastCallbacks;
+    private static int s_nextHandle;
     private static volatile bool s_initialized;
 
     /// <summary>The game server session, while one exists.</summary>
     public static GameServerSession? GameServer => Volatile.Read(ref s_gameServer);
 
     /// <summary>
-    /// The callback queue of the latest session, kept after the session is released: a
-    /// FreeLastCallback that arrives then still reaches the payload the shim was handed.
-    /// </summary>
-    public static CallbackQueue? LastCallbacks => Volatile.Read(ref s_lastCallbacks);
-
-    /// <summary>
     /// Starts the game server session and reports its pipe. Returns the user handle, or 0 for an
-    /// account type that is not a game server or while a session already exists.
+    /// account type that is not a game server or while a session already exists. Handles increase
+    /// monotonically across restarts so stale ReleaseUser / BReleaseSteamPipe / FreeLastCallback
+    /// calls from a previous session cannot affect a newly created one.
     /// </summary>
     public static int CreateLocalUser(out int pipe, int accountType)
     {
         EnsureInitialized();
 
-        GameServerSession session;
-        CallbackQueue? previousCallbacks;
+        int handle;
         lock (s_initLock)
         {
             if (accountType is not ((int)EAccountType.GameServer or (int)EAccountType.AnonGameServer) || s_gameServer != null)
@@ -49,16 +45,13 @@ internal static class Runtime
                 return 0;
             }
 
-            session = s_gameServer = new GameServerSession();
-            previousCallbacks = Interlocked.Exchange(ref s_lastCallbacks, session.Callbacks);
+            handle = NextHandleLocked();
+            Volatile.Write(ref s_gameServer, new GameServerSession(handle, handle));
         }
 
-        // The previous session is gone and no FreeLastCallback can reach its queue any more.
-        previousCallbacks?.Dispose();
-
-        Log("CreateLocalUser: game server session started");
-        pipe = HSteamPipe;
-        return HSteamUser;
+        Log($"CreateLocalUser: game server session started (pipe={handle}, user={handle})");
+        pipe = handle;
+        return handle;
     }
 
     /// <summary>Ends the session: logs off from Steam and forgets everything the engine told us.</summary>
@@ -67,22 +60,126 @@ internal static class Runtime
         GameServerSession? session;
         lock (s_initLock)
         {
-            if (pipe != HSteamPipe || user != HSteamUser || s_gameServer == null)
+            if (s_gameServer == null || s_gameServer.Pipe != pipe || s_gameServer.User != user)
             {
                 return;
             }
 
             session = s_gameServer;
-            s_gameServer = null;
+            // Register the queue before clearing s_gameServer so a concurrent FreeLastCallback
+            // always finds it without racing session teardown or freeing an in-flight payload.
+            RetireCallbacks(pipe, session.Callbacks);
+            Volatile.Write(ref s_gameServer, null);
         }
 
-        Log("ReleaseUser: shutting down the game server session");
+        Log($"ReleaseUser: shutting down the game server session (pipe={pipe}, user={user})");
         session.Shutdown();
+        PruneRetiredIfIdle(pipe, session.Callbacks);
     }
 
     public static bool HasGameServer(int pipe, int user)
     {
-        return pipe == HSteamPipe && user == HSteamUser && GameServer != null;
+        GameServerSession? session = GameServer;
+        return session != null && session.Pipe == pipe && session.User == user;
+    }
+
+    /// <summary>
+    /// Releases the last handed-out callback payload for <paramref name="pipe"/>, whether the
+    /// session is still active or has already been retired while the shim finished dispatching.
+    /// </summary>
+    public static void FreeLastCallback(int pipe)
+    {
+        GameServerSession? active = GameServer;
+        if (active != null && active.Pipe == pipe)
+        {
+            active.Callbacks.Release();
+            return;
+        }
+
+        CallbackQueue? retired;
+        lock (s_retiredLock)
+        {
+            s_retiredCallbacks.TryGetValue(pipe, out retired);
+        }
+
+        if (retired == null)
+        {
+            return;
+        }
+
+        if (retired.ReleaseAndCheckClosed())
+        {
+            bool removed = false;
+            lock (s_retiredLock)
+            {
+                if (s_retiredCallbacks.TryGetValue(pipe, out CallbackQueue? current) && ReferenceEquals(current, retired))
+                {
+                    s_retiredCallbacks.Remove(pipe);
+                    removed = true;
+                }
+            }
+
+            if (removed)
+            {
+                retired.Dispose();
+            }
+        }
+    }
+
+    internal static bool HasRetiredCallbacks(int pipe)
+    {
+        lock (s_retiredLock)
+        {
+            return s_retiredCallbacks.ContainsKey(pipe);
+        }
+    }
+
+    private static int NextHandleLocked()
+    {
+        s_nextHandle = s_nextHandle == int.MaxValue ? 1 : s_nextHandle + 1;
+        return s_nextHandle;
+    }
+
+    private static void RetireCallbacks(int pipe, CallbackQueue callbacks)
+    {
+        CallbackQueue? evicted = null;
+        lock (s_retiredLock)
+        {
+            s_retiredCallbacks[pipe] = callbacks;
+            if (s_retiredCallbacks.Count > MaxRetiredCallbacks)
+            {
+                KeyValuePair<int, CallbackQueue> oldest = s_retiredCallbacks.GetAt(0);
+                s_retiredCallbacks.RemoveAt(0);
+                evicted = oldest.Value;
+            }
+        }
+
+        evicted?.Dispose();
+    }
+
+    private static void PruneRetiredIfIdle(int pipe, CallbackQueue callbacks)
+    {
+        if (callbacks.HasPendingRelease)
+        {
+            return;
+        }
+
+        bool removed = false;
+        lock (s_retiredLock)
+        {
+            if (s_retiredCallbacks.TryGetValue(pipe, out CallbackQueue? current)
+                && ReferenceEquals(current, callbacks)
+                && !callbacks.HasPendingRelease)
+            {
+                s_retiredCallbacks.Remove(pipe);
+                removed = true;
+            }
+        }
+
+        if (removed)
+        {
+            callbacks.Dispose();
+        }
     }
 
     private static void EnsureInitialized()

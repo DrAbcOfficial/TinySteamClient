@@ -87,12 +87,24 @@ internal sealed unsafe class CallbackQueue(int userHandle, int maxQueued = Callb
         }
     }
 
+    /// <summary>Whether a payload handed out by <see cref="TryGet"/> is still awaiting <see cref="Release"/>.</summary>
+    public bool HasPendingRelease
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _last.Payload != 0;
+            }
+        }
+    }
+
     public bool TryGet(out int user, out int id, out nint payload, out int size)
     {
         lock (_gate)
         {
             // The previous callback has to be released before the next one is fetched.
-            if (_last.Payload != 0 || !_queue.TryDequeue(out Entry entry))
+            if (_closed || _last.Payload != 0 || !_queue.TryDequeue(out Entry entry))
             {
                 user = 0;
                 id = 0;
@@ -123,9 +135,27 @@ internal sealed unsafe class CallbackQueue(int userHandle, int maxQueued = Callb
     }
 
     /// <summary>
+    /// Releases the last handed-out payload (if any) and reports whether this queue is already
+    /// closed with nothing left to free.
+    /// </summary>
+    public bool ReleaseAndCheckClosed()
+    {
+        lock (_gate)
+        {
+            if (_last.Payload != 0)
+            {
+                NativeMemory.Free((void*)_last.Payload);
+                _last = default;
+            }
+
+            return _closed;
+        }
+    }
+
+    /// <summary>
     /// Drops everything that was queued but never delivered, e.g. after a logoff. The callback the
     /// shim was handed last stays: its payload is valid until the matching FreeLastCallback, which
-    /// Runtime.LastCallbacks lets reach this queue after the session is gone.
+    /// Runtime keeps reachable by pipe after the session is gone.
     /// </summary>
     public void Clear()
     {

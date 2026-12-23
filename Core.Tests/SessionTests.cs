@@ -16,8 +16,9 @@ internal static class SessionTests
     /// <summary>The one session the core hands out, advertised, for the duration of a check.</summary>
     public static void WithSession(Action<GameServerSession> body)
     {
-        Check.Equal(1, Runtime.CreateLocalUser(out int pipe, 3), "CreateLocalUser");
-        Check.Equal(Runtime.HSteamPipe, pipe, "the pipe handed out");
+        int user = Runtime.CreateLocalUser(out int pipe, 3);
+        Check.True(user > 0, "CreateLocalUser returns a positive user handle");
+        Check.Equal(user, pipe, "the pipe handed out matches the session handle");
         try
         {
             GameServerSession session = Runtime.GameServer ?? throw new Exception("no session");
@@ -26,7 +27,7 @@ internal static class SessionTests
         }
         finally
         {
-            Runtime.ReleaseUser(Runtime.HSteamPipe, Runtime.HSteamUser);
+            Runtime.ReleaseUser(pipe, user);
         }
     }
 

@@ -93,14 +93,19 @@ internal sealed partial class GameServerSession
         public ConnectVerdict Verdict;
     }
 
-    public CallbackQueue Callbacks { get; } = new(Runtime.HSteamUser);
+    public int Pipe { get; }
+    public int User { get; }
+    public CallbackQueue Callbacks { get; }
 
     private readonly SteamCallbackEmitter _emitter;
     private readonly HeartbeatScheduler _heartbeats = new();
     private readonly ReplayTokenCache _replayTokens = new(TokenMemoryMilliseconds, MaxRememberedTokens);
 
-    public GameServerSession()
+    public GameServerSession(int pipe = 1, int user = 1)
     {
+        Pipe = pipe;
+        User = user;
+        Callbacks = new CallbackQueue(user);
         _emitter = new SteamCallbackEmitter(Callbacks);
     }
 
@@ -122,6 +127,13 @@ internal sealed partial class GameServerSession
 
     // Steam session state
     private volatile bool _loggedOn;
+
+    /// <summary>
+    /// True from OnLogOnSucceeded until SteamServersDisconnected_t has been emitted (or Shutdown).
+    /// Separate from <see cref="_loggedOn"/> because LogOff() clears BLoggedOn() immediately while
+    /// the pump thread still owes the engine one SteamServersDisconnected_t callback.
+    /// </summary>
+    private bool _disconnectCallbackPending;
 
     /// <summary>Written under <see cref="_sync"/>, read without it by <see cref="Secure"/>.</summary>
     private volatile bool _secure;
@@ -566,10 +578,16 @@ internal sealed partial class GameServerSession
 
     public void EndAuthSession(ulong steamId)
     {
+        bool hadSession;
         lock (_sync)
         {
-            _authSessions.Remove(steamId);
+            hadSession = _authSessions.Remove(steamId);
             _verdictSubscribers.Remove(steamId);
+        }
+
+        if (hadSession)
+        {
+            Volatile.Read(ref _backend)?.SubmitCancelAuthTicket(steamId);
         }
 
         // An anonymous game server account is a bot, and for a bot the real client's EndAuthSession is its SendUserDisconnect.
@@ -730,17 +748,24 @@ internal sealed partial class GameServerSession
     /// </summary>
     public void SendUserDisconnect(ulong steamId)
     {
+        bool hadSession;
         bool wasUser;
         lock (_sync)
         {
-            _authSessions.Remove(steamId);
+            hadSession = _authSessions.Remove(steamId);
             _verdictSubscribers.Remove(steamId);
             wasUser = _players.Remove(steamId, out Player? player) && player.Token.Length != 0;
         }
 
+        SteamBackend? target = Volatile.Read(ref _backend);
+        if (hadSession)
+        {
+            target?.SubmitCancelAuthTicket(steamId);
+        }
+
         if (wasUser)
         {
-            Volatile.Read(ref _backend)?.SubmitDisconnect(steamId);
+            target?.SubmitDisconnect(steamId);
         }
     }
 
