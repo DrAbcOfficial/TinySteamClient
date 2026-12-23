@@ -1,6 +1,5 @@
 using SteamKit2;
 using System.Diagnostics;
-using System.Security.Cryptography;
 using System.Text;
 using TinySteamClient.Native;
 using TinySteamClient.Steam.A2S;
@@ -32,14 +31,8 @@ namespace TinySteamClient.Steam;
 /// </remarks>
 internal sealed partial class GameServerSession
 {
-    /// <summary>
-    /// How long after the first change of the description a heartbeat reports it. The real client's
-    /// master server updater waits this long (10 s) for the rest of a burst.
-    /// </summary>
-    private const int StatusSettleMilliseconds = 10_000;
-
     /// <summary>The heartbeat interval until the engine sets another: the one the real client starts with.</summary>
-    public const int DefaultHeartbeatSeconds = 300;
+    public const int DefaultHeartbeatSeconds = HeartbeatScheduler.DefaultIntervalSeconds;
 
     // What the real client keeps each part of the description in, and so how much of it it keeps:
     // a string copied into a buffer of this many bytes loses everything past the byte before the
@@ -102,6 +95,15 @@ internal sealed partial class GameServerSession
 
     public CallbackQueue Callbacks { get; } = new(Runtime.HSteamUser);
 
+    private readonly SteamCallbackEmitter _emitter;
+    private readonly HeartbeatScheduler _heartbeats = new();
+    private readonly ReplayTokenCache _replayTokens = new(TokenMemoryMilliseconds, MaxRememberedTokens);
+
+    public GameServerSession()
+    {
+        _emitter = new SteamCallbackEmitter(Callbacks);
+    }
+
     /// <summary>The server description, the players, the key/values, the ticket and auth-session
     /// bookkeeping and the heartbeat schedule. See the remarks on the class for what may happen
     /// under it.</summary>
@@ -112,8 +114,6 @@ internal sealed partial class GameServerSession
 
     private readonly Dictionary<ulong, Player> _players = [];
     private readonly OrderedDictionary<string, string> _keyValues = new(StringComparer.Ordinal);
-    private readonly HashSet<(ulong Nonce, ulong SteamId)> _usedTokens = [];
-    private readonly Queue<((ulong Nonce, ulong SteamId) Token, long UsedAt)> _usedTokenOrder = new();
 
     private SteamBackend? _backend;
 
@@ -129,27 +129,6 @@ internal sealed partial class GameServerSession
 
     /// <summary>Written under <see cref="_sync"/>, read without it by <see cref="PublicIP"/>.</summary>
     private volatile uint _publicIP;
-
-    // The heartbeat schedule, as the real client keeps it
-    /// <summary>Seconds between two heartbeats. Requires <see cref="_sync"/>.</summary>
-    private int _heartbeatIntervalSeconds = DefaultHeartbeatSeconds;
-
-    /// <summary>When the last heartbeat went out, 0 while none has since the server was last taken
-    /// off the list. Requires <see cref="_sync"/>.</summary>
-    private long _lastHeartbeatAt;
-
-    /// <summary>Whether at least one heartbeat has announced the server since advertising last
-    /// turned off. ForceMasterServerHeartbeat backdates <see cref="_lastHeartbeatAt"/> without
-    /// announcing the server. Requires <see cref="_sync"/>.</summary>
-    private bool _announcedOnMasterServer;
-
-    /// <summary>When the description changed for the first time since it was last reported, -1
-    /// while it is up to date. Requires <see cref="_sync"/>.</summary>
-    private long _statusDirtySince = -1;
-
-    /// <summary>What the heartbeat reports as its revision. Every burst of description changes
-    /// bumps it. Requires <see cref="_sync"/>.</summary>
-    private uint _revision = (uint)RandomNumberGenerator.GetInt32(1 << 24) + 2;
 
     // Identity and description as the engine reports them
     private uint _appId;
@@ -478,12 +457,7 @@ internal sealed partial class GameServerSession
             _advertiseActive = value;
 
             // The real client forgets the heartbeat that is on the list, and sends AMGameServerRemove for it.
-            remove = !value && _announcedOnMasterServer;
-            if (!value)
-            {
-                _lastHeartbeatAt = 0;
-                _announcedOnMasterServer = false;
-            }
+            remove = !value && _heartbeats.OnAdvertisingStopped();
         }
 
         // Outside the lock: a log line is a write to the file.
@@ -497,43 +471,17 @@ internal sealed partial class GameServerSession
     /// <summary>
     /// True when a heartbeat is due, and it is the caller's to send. This is the real client's
     /// check, which runs all the while the engine advertises the server: it sends when one
-    /// interval has passed since the last heartbeat, or when the description changed and
-    /// <see cref="StatusSettleMilliseconds"/> have passed since the first of those changes - a
-    /// burst of changes is reported once, and changes that keep coming every ten seconds. It
-    /// needs the engine to advertise the server and the server to have a name: a heartbeat is
-    /// what puts a server on the master server's list.
+    /// interval has passed since the last heartbeat, or when the description changed and ten
+    /// seconds have passed since the first of those changes - a burst of changes is reported once,
+    /// and changes that keep coming every ten seconds. It needs the engine to advertise the server
+    /// and the server to have a name: a heartbeat is what puts a server on the master server's list.
     /// </summary>
     public bool TakeHeartbeatRequest()
     {
         long now = NowMilliseconds;
         lock (_sync)
         {
-            if (!_advertiseActive || !_loggedOn || _serverName.Length == 0)
-            {
-                return false;
-            }
-
-            long sinceLast = now - _lastHeartbeatAt;
-            if (sinceLast < 0)
-            {
-                // The clock went backwards. Start counting from now rather than send at once.
-                _lastHeartbeatAt = now;
-                return false;
-            }
-
-            bool due = sinceLast >= _heartbeatIntervalSeconds * 1000L
-                || (_statusDirtySince >= 0 && now - _statusDirtySince >= StatusSettleMilliseconds);
-            if (!due)
-            {
-                return false;
-            }
-
-            // Whether or not the send comes to anything, as in the real client: the next one is
-            // due after an interval.
-            _lastHeartbeatAt = now;
-            _announcedOnMasterServer = true;
-            _statusDirtySince = -1;
-            return true;
+            return _heartbeats.TakeDue(now, _advertiseActive, _loggedOn, _serverName.Length != 0);
         }
     }
 
@@ -546,7 +494,7 @@ internal sealed partial class GameServerSession
     {
         lock (_sync)
         {
-            _lastHeartbeatAt = NowMilliseconds - (_heartbeatIntervalSeconds * 1000L);
+            _heartbeats.Force(NowMilliseconds);
         }
     }
 
@@ -558,20 +506,13 @@ internal sealed partial class GameServerSession
     {
         lock (_sync)
         {
-            _heartbeatIntervalSeconds = seconds >= 0 ? seconds : DefaultHeartbeatSeconds;
+            _heartbeats.SetInterval(seconds);
         }
     }
 
     /// <summary>Requires <see cref="_sync"/>: the first change of a burst is what starts the settle
     /// time, and what bumps the revision the next heartbeat reports.</summary>
-    private void MarkStatusDirty()
-    {
-        if (_statusDirtySince < 0)
-        {
-            _revision++;
-            _statusDirtySince = NowMilliseconds;
-        }
-    }
+    private void MarkStatusDirty() => _heartbeats.MarkDirty(NowMilliseconds);
 
     // ---------------------------------------------------------------------------------------
     // Tickets
@@ -896,31 +837,12 @@ internal sealed partial class GameServerSession
     }
 
     /// <summary>Tokens are issued once: a second connection presenting the same one is a replay.
-    /// Takes <see cref="_sync"/> itself; nothing in it touches anything but the two containers.</summary>
+    /// Takes <see cref="_sync"/> itself; nothing in it touches anything but the replay cache.</summary>
     private bool IsReplayedToken(ulong nonce, ulong steamId)
     {
-        (ulong, ulong) key = (nonce, steamId);
         lock (_sync)
         {
-            long cutoff = NowMilliseconds - TokenMemoryMilliseconds;
-            while (_usedTokenOrder.TryPeek(out ((ulong Nonce, ulong SteamId) Token, long UsedAt) oldest) && oldest.UsedAt < cutoff)
-            {
-                _usedTokens.Remove(_usedTokenOrder.Dequeue().Token);
-            }
-
-            if (_usedTokens.Contains(key))
-            {
-                return true;
-            }
-
-            while (_usedTokenOrder.Count >= MaxRememberedTokens)
-            {
-                _usedTokens.Remove(_usedTokenOrder.Dequeue().Token);
-            }
-
-            _usedTokens.Add(key);
-            _usedTokenOrder.Enqueue((key, NowMilliseconds));
-            return false;
+            return _replayTokens.TryMarkUsed(nonce, steamId, NowMilliseconds);
         }
     }
 }

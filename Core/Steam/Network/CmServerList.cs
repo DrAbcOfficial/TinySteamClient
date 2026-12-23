@@ -73,7 +73,7 @@ internal sealed class CmServerList : IServerListProvider
     private int _refreshWanted;
     private CancellationTokenSource? _cancellation;
 
-    private CmServerList(string path)
+    internal CmServerList(string path)
     {
         _path = path;
         ServerRecord[] cached = Load(path);
@@ -244,7 +244,7 @@ internal sealed class CmServerList : IServerListProvider
     }
 
     /// <summary>An address of the Web API's server list, "ip:port", as a TCP record; null for anything else.</summary>
-    private static ServerRecord? TcpServerOf(string? address)
+    internal static ServerRecord? TcpServerOf(string? address)
     {
         if (!ServerRecord.TryCreateSocketServer(address ?? string.Empty, out ServerRecord? parsed))
         {

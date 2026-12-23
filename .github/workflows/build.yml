@@ -50,11 +50,26 @@ jobs:
       - name: Toolchain (Linux)
         if: runner.os == 'Linux'
         shell: bash
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq clang zlib1g-dev
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq clang clang-tidy ninja-build zlib1g-dev
+
+      - name: Format check
+        shell: bash
+        run: |
+          dotnet format Core/TinySteamClient.csproj --verify-no-changes
+          dotnet format Core.Tests/TinySteamCore.Tests.csproj --verify-no-changes
 
       - name: Test
         shell: bash
         run: dotnet run --project Core.Tests -c Release
+
+      - name: Clang-tidy (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          cmake -S native -B build-tidy-native -G Ninja -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+          clang-tidy -p build-tidy-native --warnings-as-errors='.*' native/src/steamclient.cpp native/tests/layout_check.cpp native/tests/wrapper_check.cpp
+          cmake -S lab -B build-tidy-lab -G Ninja -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+          clang-tidy -p build-tidy-lab --warnings-as-errors='.*' lab/lab.cpp
 
       - name: Configure
         shell: bash
@@ -70,7 +85,8 @@ jobs:
         shell: bash
         run: cmake --build build --config Release --parallel
 
-      # The compilers of the three targets name vtable slots two different ways; both are read.
-      - name: Layout check
+      # The compilers of the three targets name vtable slots two different ways; both are read,
+      # and wrapper_check verifies the C++ shim's runtime behaviour against in-process stubs.
+      - name: Native checks
         shell: bash
         run: ctest --test-dir build -C Release --output-on-failure

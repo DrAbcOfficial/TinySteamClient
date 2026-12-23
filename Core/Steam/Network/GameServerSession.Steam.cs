@@ -1,6 +1,4 @@
 using SteamKit2;
-using System.Buffers.Binary;
-using TinySteamClient.Native;
 using TinySteamClient.Steam.Network;
 
 namespace TinySteamClient.Steam;
@@ -45,7 +43,7 @@ internal sealed partial class GameServerSession
 
             return new HeartbeatStatus
             {
-                Revision = _revision,
+                Revision = _heartbeats.Revision,
                 GamePort = _gamePort,
                 QueryPort = _queryPort,
                 SpectatorPort = _spectatorPort,
@@ -101,7 +99,7 @@ internal sealed partial class GameServerSession
         }
 
         Utils.IpCountryCode = country;
-        Callbacks.PostEmpty(CallbackId.SteamServersConnected);
+        _emitter.PostServersConnected();
     }
 
     /// <summary>
@@ -112,12 +110,7 @@ internal sealed partial class GameServerSession
     /// </summary>
     public void OnLogOnAttemptFailed(EResult result, bool stillRetrying)
     {
-        // SteamServerConnectFailure_t: EResult, then the byte and its padding.
-        Span<byte> payload = stackalloc byte[8];
-        PayloadWriter writer = new(payload);
-        writer.Write((int)result);
-        writer.Write(stillRetrying);
-        Callbacks.Post(CallbackId.SteamServerConnectFailure, writer.Finish());
+        _emitter.PostConnectFailure(result, stillRetrying);
     }
 
     /// <summary>
@@ -142,7 +135,7 @@ internal sealed partial class GameServerSession
             return;
         }
 
-        PostResult(CallbackId.SteamServersDisconnected, (int)result); // SteamServersDisconnected_t
+        _emitter.PostServersDisconnected(result);
     }
 
     /// <summary>
@@ -153,9 +146,7 @@ internal sealed partial class GameServerSession
     public void OnPolicyResponse(bool isSecure)
     {
         _secure = isSecure;
-
-        Span<byte> payload = [isSecure ? (byte)1 : (byte)0]; // GSPolicyResponse_t
-        Callbacks.Post(CallbackId.GSPolicyResponse, payload);
+        _emitter.PostPolicyResponse(isSecure);
     }
 
     /// <summary>
@@ -173,11 +164,7 @@ internal sealed partial class GameServerSession
             }
         }
 
-        Span<byte> payload = stackalloc byte[16];
-        PayloadWriter writer = new(payload);
-        writer.Write(clientSteamId);
-        writer.Write(ownerSteamId);
-        Callbacks.Post(CallbackId.GSClientApprove, writer.Finish());
+        _emitter.PostClientApprove(clientSteamId, ownerSteamId);
     }
 
     /// <summary>
@@ -199,22 +186,15 @@ internal sealed partial class GameServerSession
         }
     }
 
-    /// <summary>GSClientDeny_t: SteamID, reason, then m_rgchOptionalText[128], which the engine logs.</summary>
     private void PostDeny(ulong clientSteamId, EDenyReason reason, string text)
     {
-        Span<byte> payload = stackalloc byte[144];
-        PayloadWriter writer = new(payload);
-        writer.Write(clientSteamId);
-        writer.Write((int)reason);
-        writer.WriteText(text, 128);
-        Callbacks.Post(CallbackId.GSClientDeny, writer.Finish());
+        _emitter.PostClientDeny(clientSteamId, reason, text);
     }
 
     /// <summary>
     /// Nobody will ask Steam about this ticket, a game server session without a logon: the one
     /// that handed it over gets the verdict a ticket has while Steam is off the line,
-    /// UserNotConnectedToSteam. The real client has nothing to report there, it simply sends
-    /// nothing when the time comes; a game left waiting for its verdict would wait for good.
+    /// UserNotConnectedToSteam.
     /// </summary>
     public void OnTicketDropped(ulong clientSteamId)
     {
@@ -238,12 +218,7 @@ internal sealed partial class GameServerSession
 
     public void OnClientKicked(ulong clientSteamId, EDenyReason reason)
     {
-        // GSClientKick_t
-        Span<byte> payload = stackalloc byte[12];
-        PayloadWriter writer = new(payload);
-        writer.Write(clientSteamId);
-        writer.Write((int)reason);
-        Callbacks.Post(CallbackId.GSClientKick, writer.Finish());
+        _emitter.PostClientKick(clientSteamId, reason);
     }
 
     private void PostVerdict(ulong clientSteamId, EAuthSessionResponse response, ulong ownerSteamId)
@@ -259,41 +234,20 @@ internal sealed partial class GameServerSession
         PostValidateAuthTicket(clientSteamId, response, ownerSteamId);
     }
 
-    /// <summary>ValidateAuthTicketResponse_t</summary>
     private void PostValidateAuthTicket(ulong clientSteamId, EAuthSessionResponse response, ulong ownerSteamId)
     {
-        Span<byte> payload = stackalloc byte[20];
-        PayloadWriter writer = new(payload);
-        writer.Write(clientSteamId);
-        writer.Write((int)response);
-        writer.Write(ownerSteamId);
-        Callbacks.Post(CallbackId.ValidateAuthTicketResponse, writer.Finish());
+        _emitter.PostValidateAuthTicket(clientSteamId, response, ownerSteamId);
     }
 
     public void OnGroupStatus(ulong user, ulong group, bool member, bool officer)
     {
-        // GSClientGroupStatus_t
-        Span<byte> payload = stackalloc byte[18];
-        PayloadWriter writer = new(payload);
-        writer.Write(user);
-        writer.Write(group);
-        writer.Write(member);
-        writer.Write(officer);
-        Callbacks.Post(CallbackId.GSClientGroupStatus, writer.Finish());
-    }
-
-    /// <summary>A callback that is just an EResult: SteamServersDisconnected_t.</summary>
-    private void PostResult(CallbackId id, int result)
-    {
-        Span<byte> payload = stackalloc byte[4];
-        BinaryPrimitives.WriteInt32LittleEndian(payload, result);
-        Callbacks.Post(id, payload);
+        _emitter.PostGroupStatus(user, group, member, officer);
     }
 
     public void OnRestartRequested(string message)
     {
         _restartRequested = true;
-        Runtime.Log("Steam wants a restart: " + message);
+        Runtime.Log($"Steam wants a restart: {message}");
     }
 
     public void Shutdown()

@@ -3,7 +3,6 @@ using SteamKit2.Discovery;
 using SteamKit2.Internal;
 using System.Collections.Concurrent;
 using System.IO.Hashing;
-using System.Net;
 using TinySteamClient.Steam.Network;
 
 namespace TinySteamClient.Steam;
@@ -42,11 +41,6 @@ internal sealed class SteamBackend : ClientMsgHandler
 
     /// <summary>TINYSTEAM_CONNECT_TIMEOUT: how long SteamKit may take to connect to a CM.</summary>
     private static readonly int s_connectTimeoutSeconds = Math.Clamp(Runtime.GetEnvInt("TINYSTEAM_CONNECT_TIMEOUT", 10), 1, 120);
-
-    private static readonly int[] s_retryDelaySeconds = [2, 5, 15, 30, 60, 120, 300];
-
-    /// <summary>TINYSTEAM_RETRY_MAX: the longest wait between two attempts; the sequence above is cut off there.</summary>
-    private static readonly int s_retryMaxSeconds = Math.Clamp(Runtime.GetEnvInt("TINYSTEAM_RETRY_MAX", 300), 1, 3600);
 
     /// <summary>
     /// How long the real client holds a ClientAuthList back after BeginAuthSession handed it a
@@ -146,7 +140,7 @@ internal sealed class SteamBackend : ClientMsgHandler
             DebugLog.AddListener(_logListener);
         }
 
-        Runtime.Log($"Steam: connect timeout {s_connectTimeoutSeconds}s, connect budget {s_connectBudgetMilliseconds / 1000}s, logon budget {s_logOnBudgetMilliseconds / 1000}s, retry cap {s_retryMaxSeconds}s");
+        Runtime.Log($"Steam: connect timeout {s_connectTimeoutSeconds}s, connect budget {s_connectBudgetMilliseconds / 1000}s, logon budget {s_logOnBudgetMilliseconds / 1000}s, retry cap {SteamProtocolMapper.RetryMaxSeconds}s");
     }
 
     // ---------------------------------------------------------------------------------------
@@ -542,16 +536,8 @@ internal sealed class SteamBackend : ClientMsgHandler
         }
     }
 
-    /// <summary>
-    /// How long to wait before the next attempt: the backoff for the failures so far, the one just
-    /// reported included - two seconds after the first, five after the second, and so on - cut off
-    /// at TINYSTEAM_RETRY_MAX.
-    /// </summary>
-    /// <param name="failures">How many attempts have failed by now, the one being reported included.</param>
-    internal static long RetryDelayMilliseconds(int failures)
-    {
-        return Math.Min(s_retryDelaySeconds[Math.Clamp(failures - 1, 0, s_retryDelaySeconds.Length - 1)], s_retryMaxSeconds) * 1000L;
-    }
+    /// <summary>Forwards to <see cref="SteamProtocolMapper.RetryDelayMilliseconds"/>.</summary>
+    internal static long RetryDelayMilliseconds(int failures) => SteamProtocolMapper.RetryDelayMilliseconds(failures);
 
     /// <param name="refused">Steam answered the logon with an error, so the server itself is fine.</param>
     private void ReportFailure(EResult result, bool refused = false)
@@ -573,46 +559,11 @@ internal sealed class SteamBackend : ClientMsgHandler
         Runtime.Log($"Steam: attempt {_failures} failed with {Describe(result)}{(_gaveUp ? "; not trying again until the engine logs on" : string.Empty)}");
     }
 
-    /// <summary>
-    /// Whether the real client gives up after this: it reconnects after any logon Steam refused
-    /// and any logoff by Steam, but not after a result on its list - the refusals of an account
-    /// and of a game server login token, RateLimitExceeded, and a few more besides. One entry
-    /// comes with a condition, InvalidName, which it takes back once and never again. The last
-    /// three have no name in SteamKit's EResult; the real client calls them Must agree to SSA,
-    /// Client no longer supported and Signature check failed.
-    /// </summary>
-    /// <param name="attempts">How many attempts failed before this one.</param>
-    internal static bool IsFinalRefusal(EResult result, int attempts) => result switch
-    {
-        EResult.InvalidName => attempts > 0,
-        EResult.InvalidPassword or EResult.LoggedInElsewhere or EResult.InvalidProtocolVer or EResult.InvalidParam
-            or EResult.AccessDenied or EResult.AccountNotFound or EResult.Revoked or EResult.Expired
-            or EResult.IPNotFound or EResult.LogonSessionReplaced or EResult.AccountDisabled
-            or EResult.PasswordRequiredToKickSession or EResult.AlreadyLoggedInElsewhere or EResult.PasswordUnset
-            or EResult.ExternalAccountUnlinked or EResult.PSNTicketInvalid or EResult.ExternalAccountAlreadyLinked
-            or EResult.AccountLogonDenied or EResult.InvalidLoginAuthCode or EResult.AccountLogonDeniedNoMail
-            or EResult.ParentalControlRestricted or EResult.ExpiredLoginAuthCode or EResult.IPLoginRestrictionFailed
-            or EResult.RateLimitExceeded or EResult.AccountLoginDeniedNeedTwoFactor or EResult.ItemDeleted
-            or EResult.TwoFactorCodeMismatch or EResult.TimeNotSynced or EResult.GSLTDenied or EResult.GSOwnerDenied
-            or EResult.GSLTExpired or (EResult)118 or (EResult)119 or (EResult)121 => true,
-        _ => false,
-    };
+    internal static bool IsFinalRefusal(EResult result, int attempts) => SteamProtocolMapper.IsFinalRefusal(result, attempts);
 
-    /// <summary>
-    /// What a logon comes to, the real client's way: it decides by the result, and a failure is
-    /// reported with the extended result when the answer carries one. SteamKit leaves that at
-    /// none when the answer does not.
-    /// </summary>
-    internal static EResult RefusalOf(EResult result, EResult extended)
-    {
-        return result != EResult.OK && (int)extended != 0 ? extended : result;
-    }
+    internal static EResult RefusalOf(EResult result, EResult extended) => SteamProtocolMapper.RefusalOf(result, extended);
 
-    /// <summary>An EResult for the log: its name, and the number for a log read without the enum.</summary>
-    internal static string Describe(EResult result)
-    {
-        return $"{result} ({(int)result})";
-    }
+    internal static string Describe(EResult result) => SteamProtocolMapper.Describe(result);
 
     private void HandleCallback(CallbackMsg callback)
     {
@@ -629,7 +580,7 @@ internal sealed class SteamBackend : ClientMsgHandler
 
             case SteamUser.LoggedOnCallback logOn:
                 EResult result = RefusalOf(logOn.Result, logOn.ExtendedResult);
-                OnLoggedOn(now, result, logOn.ClientSteamID?.ConvertToUInt64() ?? 0, ToUInt32(logOn.PublicIP), logOn.IPCountryCode ?? string.Empty);
+                OnLoggedOn(now, result, logOn.ClientSteamID?.ConvertToUInt64() ?? 0, SteamProtocolMapper.ToUInt32(logOn.PublicIP), logOn.IPCountryCode ?? string.Empty);
                 break;
 
             case SteamUser.LoggedOffCallback loggedOff:
@@ -756,17 +707,6 @@ internal sealed class SteamBackend : ClientMsgHandler
         _client.Disconnect();
     }
 
-    private static uint ToUInt32(IPAddress? address)
-    {
-        if (address == null || address.AddressFamily != System.Net.Sockets.AddressFamily.InterNetwork)
-        {
-            return 0;
-        }
-
-        byte[] b = address.GetAddressBytes();
-        return (uint)((b[0] << 24) | (b[1] << 16) | (b[2] << 8) | b[3]);
-    }
-
     /// <summary>
     /// The logon status, GSServerType: what the real client sends from its SteamServersConnected
     /// handler, once per logon and from nowhere else. It tells Steam what kind of server this is;
@@ -834,119 +774,14 @@ internal sealed class SteamBackend : ClientMsgHandler
             + $"game port {update.Body.game_port}, query port {update.Body.query_port}");
     }
 
-    /// <summary>MASTERSERVERUPDATERPORT_USEGAMESOCKETSHARE of the SDK: server browser queries arrive on the game socket.</summary>
-    private const ushort SharedQueryPort = 0xFFFF;
-
-    /// <summary>
-    /// The port server browsers are sent to: the query port the engine named, if it is one of the
-    /// server's own. 0 and the shared-socket marker are answered with the game port, or with the
-    /// spectator port of a server that has none: as it is, the marker would have every server
-    /// browser query port 65535, and a server that never answers is never shown. The real client's
-    /// own rule for a server without a FakeIP, which goes into the logon status and the heartbeat alike.
-    /// </summary>
     internal static uint AdvertisedQueryPort(ushort gamePort, ushort queryPort, ushort spectatorPort)
-    {
-        return queryPort is >= 1 and <= SharedQueryPort - 1 ? queryPort : gamePort != 0 ? gamePort : spectatorPort;
-    }
+        => SteamProtocolMapper.AdvertisedQueryPort(gamePort, queryPort, spectatorPort);
 
-    /// <summary>
-    /// What the logon status tells Steam, laid out the way the real client lays out its GSServerType.
-    /// The server browser knows a server by nothing but the heartbeats and this: the master
-    /// server hands out what they said, and a server browser shows only what answers it.
-    /// </summary>
-    /// <remarks>
-    /// <list type="bullet">
-    /// <item><description>The flags are the ones the engine handed InitGameServer - the real
-    /// client stores them as they are - with the bits its own setters own: Dedicated,
-    /// Passworded, and Linux on that platform. Nothing stands in for the advertising state:
-    /// 0x20 (Private) is the LAN flag in the real client, which sends nothing at all until
-    /// SetAdvertiseServerActive(true) (see <see cref="GameServerSession.TakeHeartbeatRequest"/>).</description></item>
-    /// <item><description>The query port is <see cref="AdvertisedQueryPort"/>.</description></item>
-    /// <item><description>No address. The field exists but is deprecated, and the real client
-    /// leaves it out, so Steam lists the server under the address its connection comes from.
-    /// The IP the engine names is the address of one of its own interfaces - behind NAT a LAN
-    /// address - and is not where anyone on the internet would find the server.</description></item>
-    /// </list>
-    /// </remarks>
     internal static SteamGameServer.StatusDetails DescribeStatus(in ServerStatus status, bool linux)
-    {
-        EServerFlags flags = unchecked((EServerFlags)status.EngineFlags);
-        if (status.Dedicated)
-        {
-            flags |= EServerFlags.Dedicated;
-        }
+        => SteamProtocolMapper.DescribeStatus(in status, linux);
 
-        if (status.Passworded)
-        {
-            flags |= EServerFlags.Passworded;
-        }
-
-        if (linux)
-        {
-            flags |= EServerFlags.Linux;
-        }
-
-        return new SteamGameServer.StatusDetails
-        {
-            AppID = status.AppId,
-            ServerFlags = flags,
-            GameDirectory = status.GameDirectory,
-            Port = status.GamePort,
-            QueryPort = AdvertisedQueryPort(status.GamePort, status.QueryPort, status.SpectatorPort),
-            Version = status.Version,
-        };
-    }
-
-    /// <summary>
-    /// What one heartbeat tells Steam, field for field as the real client fills CMsgGameServerData:
-    /// everything the server browser shows of a server, with the players by SteamID, and the revision
-    /// the description has reached.
-    /// </summary>
-    /// <remarks>
-    /// The password and dedicated flags come off the same word the logon status sends as its
-    /// flags, and the secure one is the BSecure() of the moment. The spectator server's name goes
-    /// with its port or not at all. Left out are the fields of a server behind SDR and a FakeIP,
-    /// which this module has neither of: fake_ip, sdr_ping_location.
-    /// </remarks>
     internal static void DescribeHeartbeat(CMsgGameServerData data, HeartbeatStatus status, string os)
-    {
-        // The revision is what tells a server browser of a change at a glance; the real client leaves
-        // it out for a game that asked for the strict legacy protocol.
-        if (!GameServerSession.StrictLegacyProtocol)
-        {
-            data.revision = status.Revision;
-        }
-
-        data.query_port = AdvertisedQueryPort(status.GamePort, status.QueryPort, status.SpectatorPort);
-        data.game_port = status.GamePort;
-        data.spectator_port = status.SpectatorPort;
-        data.server_name = status.ServerName;
-        data.game_description = status.GameDescription;
-        data.app_id = status.AppId;
-        data.gamedir = status.GameDirectory;
-        data.version = status.Version;
-        data.product = status.Product;
-        data.region = status.Region;
-        data.max_players = unchecked((uint)status.MaxPlayers);
-        data.bot_count = unchecked((uint)status.BotCount);
-        data.password = status.Passworded;
-        data.secure = status.Secure;
-        data.dedicated = status.Dedicated;
-        data.os = os;
-        data.game_data = status.GameData;
-        data.game_type = status.GameType;
-        data.map = status.Map;
-
-        if (status.SpectatorPort != 0)
-        {
-            data.spectator_server_name = status.SpectatorServerName;
-        }
-
-        foreach (ulong steamId in status.Players)
-        {
-            data.players.Add(new CMsgGameServerData.Player { steam_id = steamId });
-        }
-    }
+        => SteamProtocolMapper.DescribeHeartbeat(data, status, os);
 
     private void SendGameServerRemove()
     {

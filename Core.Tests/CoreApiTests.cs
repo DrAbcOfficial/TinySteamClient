@@ -11,6 +11,12 @@ internal static unsafe class CoreApiTests
     // are reached through their function pointers here, the way the wrapper reaches them.
     private static readonly delegate* unmanaged<uint> s_abiVersion = &CoreApi.GetAbiVersion;
     private static readonly delegate* unmanaged<nint, void> s_log = &CoreApi.Log;
+    private static readonly delegate* unmanaged<int, int, int> s_hasGameServer = &CoreApi.HasGameServer;
+    private static readonly delegate* unmanaged<int> s_loggedOn = &CoreApi.BLoggedOn;
+    private static readonly delegate* unmanaged<int> s_secure = &CoreApi.BSecure;
+    private static readonly delegate* unmanaged<ulong> s_steamId = &CoreApi.GetSteamID;
+    private static readonly delegate* unmanaged<CoreApi.IPAddress*, void> s_getPublicIp = &CoreApi.GetPublicIP;
+    private static readonly delegate* unmanaged<nint, int, ulong, int> s_beginAuthSession = &CoreApi.BeginAuthSession;
     private static readonly delegate* unmanaged<nint, int, uint, ushort, int> s_handleIncomingPacket = &CoreApi.HandleIncomingPacket;
     private static readonly delegate* unmanaged<nint, int, uint*, ushort*, int> s_getNextOutgoingPacket = &CoreApi.GetNextOutgoingPacket;
 
@@ -20,6 +26,7 @@ internal static unsafe class CoreApiTests
         // tinysteam.h TinySteamIPAddress: 16 bytes of address, then the type. With the default
         // packing the two 8-byte members would round this up to 24 and write past the caller's 20.
         Check.Equal(20, Unsafe.SizeOf<CoreApi.IPAddress>(), "sizeof(IPAddress)");
+        Check.Equal(0, Marshal.OffsetOf<CoreApi.IPAddress>(nameof(CoreApi.IPAddress.IPv4)).ToInt32(), "IPAddress.IPv4");
         Check.Equal(0, Marshal.OffsetOf<CoreApi.IPAddress>(nameof(CoreApi.IPAddress.Low)).ToInt32(), "IPAddress.Low");
         Check.Equal(8, Marshal.OffsetOf<CoreApi.IPAddress>(nameof(CoreApi.IPAddress.High)).ToInt32(), "IPAddress.High");
         Check.Equal(16, Marshal.OffsetOf<CoreApi.IPAddress>(nameof(CoreApi.IPAddress.Type)).ToInt32(), "IPAddress.Type");
@@ -35,6 +42,18 @@ internal static unsafe class CoreApiTests
     {
         Check.Equal(3u, s_abiVersion(), "ABI version");
         s_log(0);
+
+        // Exports answer neutrally without an active session and tolerate null pointers.
+        Check.Equal(0, s_hasGameServer(Runtime.HSteamPipe, Runtime.HSteamUser), "HasGameServer without session");
+        Check.Equal(0, s_loggedOn(), "BLoggedOn without session");
+        Check.Equal(0, s_secure(), "BSecure without session");
+        Check.Equal(0ul, s_steamId(), "GetSteamID without session");
+        Check.Equal(1, s_beginAuthSession(0, 0, 0), "BeginAuthSession rejects null ticket");
+        s_getPublicIp(null);
+        CoreApi.IPAddress addr = new() { IPv4 = 0x12345678, Type = 99 };
+        s_getPublicIp(&addr);
+        Check.Equal(0u, addr.IPv4, "GetPublicIP zeroes address without session");
+        Check.Equal(0, addr.Type, "GetPublicIP zeroes type without session");
 
         SessionTests.WithSession(session =>
         {

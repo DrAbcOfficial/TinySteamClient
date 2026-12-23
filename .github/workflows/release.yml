@@ -85,6 +85,12 @@ jobs:
         shell: bash
         run: sudo apt-get update -qq && sudo apt-get install -y -qq clang zlib1g-dev
 
+      - name: Format check
+        shell: bash
+        run: |
+          dotnet format Core/TinySteamClient.csproj --verify-no-changes
+          dotnet format Core.Tests/TinySteamCore.Tests.csproj --verify-no-changes
+
       - name: Test
         shell: bash
         run: dotnet run --project Core.Tests -c Release
@@ -103,6 +109,11 @@ jobs:
       - name: Build
         shell: bash
         run: cmake --build build --config Release --parallel
+
+      - name: Native checks
+        if: matrix.rid != 'win-arm64'
+        shell: bash
+        run: ctest --test-dir build -C Release --output-on-failure
 
       - name: Collect
         shell: bash

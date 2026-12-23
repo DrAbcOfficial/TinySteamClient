@@ -1,6 +1,5 @@
 using System.Buffers.Binary;
 using System.Diagnostics;
-using System.Security.Cryptography;
 using System.Text;
 using TinySteamClient.Steam.A2S;
 
@@ -53,7 +52,7 @@ internal sealed partial class GameServerSession
     private readonly Queue<(byte[] Data, uint Ip, ushort Port)> _outgoing = new();
 
     /// <summary>What A2S challenges are made of: nobody but this process can compute one for a sender.</summary>
-    private readonly byte[] _challengeKey = RandomNumberGenerator.GetBytes(32);
+    private readonly A2SChallengeGuard _challenges = new(ChallengeLifetimeMilliseconds);
 
     // ---------------------------------------------------------------------------------------
     // Server browser queries
@@ -253,45 +252,13 @@ internal sealed partial class GameServerSession
     /// </summary>
     private bool CheckChallenge(in Packet request, uint offered)
     {
-        if ((request.Ip >> 24) == 127)
-        {
-            return true;
-        }
-
-        long slice = NowMilliseconds / ChallengeLifetimeMilliseconds;
-        uint current = ChallengeFor(request.Ip, request.Port, slice);
-        if (SameChallenge(offered, current) || SameChallenge(offered, ChallengeFor(request.Ip, request.Port, slice - 1)))
+        if (_challenges.Verify(request.Ip, request.Port, offered, NowMilliseconds, out uint current))
         {
             return true;
         }
 
         EnqueueReply(ServerQuery.ChallengeReply(current), request.Ip, request.Port);
         return false;
-    }
-
-    /// <summary>The challenge of a sender in a time slice: it takes the key of this process to compute it.</summary>
-    private uint ChallengeFor(uint ip, ushort port, long slice)
-    {
-        Span<byte> input = stackalloc byte[16];
-        BinaryPrimitives.WriteUInt32LittleEndian(input, ip);
-        BinaryPrimitives.WriteUInt16LittleEndian(input[4..], port);
-        BinaryPrimitives.WriteInt64LittleEndian(input[8..], slice);
-
-        Span<byte> hash = stackalloc byte[32];
-        HMACSHA256.HashData(_challengeKey, input, hash);
-        uint challenge = BinaryPrimitives.ReadUInt32LittleEndian(hash);
-
-        // 0xFFFFFFFF is the protocol's "no challenge yet", and never one that is handed out.
-        return challenge == ServerQuery.NoChallenge ? challenge - 1 : challenge;
-    }
-
-    private static bool SameChallenge(uint offered, uint expected)
-    {
-        Span<byte> left = stackalloc byte[4];
-        Span<byte> right = stackalloc byte[4];
-        BinaryPrimitives.WriteUInt32LittleEndian(left, offered);
-        BinaryPrimitives.WriteUInt32LittleEndian(right, expected);
-        return CryptographicOperations.FixedTimeEquals(left, right);
     }
 
     /// <summary>Queues a reply for GetNextOutgoingPacket. This bound is the authoritative one.</summary>

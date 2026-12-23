@@ -78,6 +78,23 @@ target_include_directories(tinysteam_layout_check PRIVATE "${CMAKE_CURRENT_SOURC
 enable_testing()
 add_test(NAME layout_check COMMAND tinysteam_layout_check)
 
+# Exercise the wrapper's runtime behaviour (exports, interface lookup, FilterText, CheckFileSignature,
+# atomic session lifecycle) against in-process stubs of the C ABI.
+add_executable(tinysteam_wrapper_check tests/wrapper_check.cpp $<TARGET_OBJECTS:tinysteam_client>)
+target_compile_features(tinysteam_wrapper_check PRIVATE cxx_std_20)
+target_include_directories(tinysteam_wrapper_check PRIVATE "${TINYSTEAM_ROOT_DIR}/include" "${CMAKE_CURRENT_SOURCE_DIR}/include")
+target_compile_definitions(tinysteam_wrapper_check PRIVATE TINYSTEAM_STATIC)
+if(WIN32)
+  set_property(TARGET tinysteam_wrapper_check PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded")
+  target_compile_definitions(tinysteam_wrapper_check PRIVATE _CRT_SECURE_NO_WARNINGS NOMINMAX WIN32_LEAN_AND_MEAN)
+  target_compile_options(tinysteam_wrapper_check PRIVATE /W4)
+else()
+  find_package(Threads REQUIRED)
+  target_link_libraries(tinysteam_wrapper_check PRIVATE ${CMAKE_DL_LIBS} Threads::Threads)
+  target_compile_options(tinysteam_wrapper_check PRIVATE -Wall -Wextra -fno-rtti)
+endif()
+add_test(NAME wrapper_check COMMAND tinysteam_wrapper_check)
+
 # Given the real SDK, prove that include/steamworks.h states the SDK's declarations.
 if(TINYSTEAM_SDK_DIR)
   add_executable(tinysteam_steamworks_check tests/steamworks_check.cpp)

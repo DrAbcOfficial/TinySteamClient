@@ -404,18 +404,22 @@ public:
         return m_module != nullptr;
     }
 
-    void* symbol(const char* name) const
+    [[nodiscard]] bool hasSymbol(const char* name) const
     {
 #ifdef _WIN32
-        // A procedure address is a function pointer; an object pointer is what is asked for.
-        static_assert(sizeof(FARPROC) == sizeof(void*), "FARPROC and void* must have the same size");
-        FARPROC procedure = GetProcAddress(m_module, name);
-        void* address = nullptr;
-        if (procedure != nullptr)
-            std::memcpy(&address, &procedure, sizeof address);
-        return address;
+        return GetProcAddress(m_module, name) != nullptr;
 #else
-        return dlsym(m_module, name);
+        return dlsym(m_module, name) != nullptr;
+#endif
+    }
+
+    template<class Fn>
+    [[nodiscard]] Fn symbol(const char* name) const
+    {
+#ifdef _WIN32
+        return reinterpret_cast<Fn>(GetProcAddress(m_module, name));
+#else
+        return reinterpret_cast<Fn>(dlsym(m_module, name));
 #endif
     }
 
@@ -1980,9 +1984,9 @@ void play(Client* client, HSteamUser user, HSteamPipe pipe, const char* gameServ
 template<class Client>
 int runClientVersion(Library& library, const Options& options, const std::string& logPath)
 {
-    auto createInterface = reinterpret_cast<CreateInterfaceFn>(library.symbol("CreateInterface"));
-    auto getCallback = reinterpret_cast<BGetCallbackFn>(library.symbol("Steam_BGetCallback"));
-    auto freeCallback = reinterpret_cast<FreeLastCallbackFn>(library.symbol("Steam_FreeLastCallback"));
+    auto createInterface = library.symbol<CreateInterfaceFn>("CreateInterface");
+    auto getCallback = library.symbol<BGetCallbackFn>("Steam_BGetCallback");
+    auto freeCallback = library.symbol<FreeLastCallbackFn>("Steam_FreeLastCallback");
     const char* version = g_clientVersions[options.clientNumber - 6];
     const char* gameServerVersion = g_gameServerVersions[options.interfaceNumber - 2];
 
@@ -2047,8 +2051,8 @@ int run(const Options& options)
     }
     line("loaded %s", options.library.c_str());
 
-    if (library.symbol("CreateInterface") == nullptr || library.symbol("Steam_BGetCallback") == nullptr
-        || library.symbol("Steam_FreeLastCallback") == nullptr)
+    if (!library.hasSymbol("CreateInterface") || !library.hasSymbol("Steam_BGetCallback")
+        || !library.hasSymbol("Steam_FreeLastCallback"))
     {
         line("the entry points an engine's shim resolves are not all there");
         return 2;
@@ -2056,7 +2060,7 @@ int run(const Options& options)
 
     // What every client version hands out, one pipe and user after the other, before the run of the
     // version asked for.
-#define ONE(Interface, Name) sweep<Interface>(Name, reinterpret_cast<CreateInterfaceFn>(library.symbol("CreateInterface")));
+#define ONE(Interface, Name) sweep<Interface>(Name, library.symbol<CreateInterfaceFn>("CreateInterface"));
     TINYSTEAM_CLIENT_VERSIONS(ONE)
 #undef ONE
 
@@ -2126,7 +2130,7 @@ public:
         if (!m_library.open(path, error))
             return false;
 
-        if (m_library.symbol("SteamInternal_GameServer_Init_V2") != nullptr)
+        if (m_library.hasSymbol("SteamInternal_GameServer_Init_V2"))
         {
             m_flat = true;
             m_gameServerNumber = accessorNumber("SteamAPI_SteamGameServer_v");
@@ -2135,7 +2139,7 @@ public:
                 error = "its accessors name game server version " + threeDigits(m_gameServerNumber) + " and utils version "
                     + threeDigits(m_utilsNumber) + ", which this program does not declare";
         }
-        else if (m_library.symbol("SteamGameServer_Init") == nullptr)
+        else if (!m_library.hasSymbol("SteamGameServer_Init"))
         {
             error = "neither SteamInternal_GameServer_Init_V2 nor SteamGameServer_Init is in it";
         }
@@ -2153,15 +2157,15 @@ public:
         if (m_flat)
         {
             std::array<char, 1024> message = {};
-            auto init = reinterpret_cast<int (*)(uint32_t, uint16_t, uint16_t, int, const char*, const char*, char*, int)>(
-                m_library.symbol("SteamInternal_GameServer_Init_V2"));
+            auto init = m_library.symbol<int (*)(uint32_t, uint16_t, uint16_t, int, const char*, const char*, char*, int)>(
+                "SteamInternal_GameServer_Init_V2");
             const std::string version = std::string("SteamGameServer") + threeDigits(m_gameServerNumber);
             const int result = init(0, gamePort, queryPort, 2, version.c_str(), nullptr, message.data(), static_cast<int>(message.size()));
             error = "result " + std::to_string(result) + ": " + message.data();
             return result == 0;
         }
 
-        auto init = reinterpret_cast<bool (*)(uint32_t, uint16_t, uint16_t, uint16_t, int, const char*)>(m_library.symbol("SteamGameServer_Init"));
+        auto init = m_library.symbol<bool (*)(uint32_t, uint16_t, uint16_t, uint16_t, int, const char*)>("SteamGameServer_Init");
         const bool started = init(0, gamePort, gamePort, queryPort, 2, STEAMGAMESERVER011_INTERFACE_VERSION);
         error = "it returned false";
         return started;
@@ -2183,33 +2187,34 @@ public:
     }
 
     // A flat function of the later generation: a jump into a slot of the game server's vtable.
-    void* flat(const char* method) const
+    template<class Fn>
+    [[nodiscard]] Fn flat(const char* method) const
     {
-        return m_library.symbol((std::string("SteamAPI_ISteamGameServer_") + method).c_str());
+        return m_library.symbol<Fn>((std::string("SteamAPI_ISteamGameServer_") + method).c_str());
     }
 
     void registerCallback(SdkCallback* callback)
     {
-        if (void* fn = m_library.symbol("SteamAPI_RegisterCallback"); fn != nullptr)
-            reinterpret_cast<void (*)(SdkCallback*, int)>(fn)(callback, callback->m_iCallback);
+        if (auto fn = m_library.symbol<void (*)(SdkCallback*, int)>("SteamAPI_RegisterCallback"); fn != nullptr)
+            fn(callback, callback->m_iCallback);
     }
 
     void runCallbacks()
     {
-        if (void* fn = m_library.symbol("SteamGameServer_RunCallbacks"); fn != nullptr)
-            reinterpret_cast<void (*)()>(fn)();
+        if (auto fn = m_library.symbol<void (*)()>("SteamGameServer_RunCallbacks"); fn != nullptr)
+            fn();
     }
 
     void shutdown()
     {
-        if (void* fn = m_library.symbol("SteamGameServer_Shutdown"); fn != nullptr)
-            reinterpret_cast<void (*)()>(fn)();
+        if (auto fn = m_library.symbol<void (*)()>("SteamGameServer_Shutdown"); fn != nullptr)
+            fn();
     }
 
 private:
     [[nodiscard]] void* accessor(const std::string& name) const
     {
-        const auto get = reinterpret_cast<void* (*)()>(m_library.symbol(name.c_str()));
+        const auto get = m_library.symbol<void* (*)()>(name.c_str());
         return get != nullptr ? get() : nullptr;
     }
 
@@ -2218,7 +2223,7 @@ private:
     {
         for (int number = 20; number >= 1; number--)
         {
-            if (m_library.symbol((prefix + threeDigits(number)).c_str()) != nullptr)
+            if (m_library.hasSymbol((prefix + threeDigits(number)).c_str()))
                 return number;
         }
         return 0;
@@ -2357,8 +2362,8 @@ void throughSdk(Sdk& sdk, const Options& options)
         // of the game port. What a method returns through a hidden pointer - a CSteamID, a
         // SteamIPAddress_t - a flat function hands back by value, as a number or a struct: the two
         // are held against each other once the server is on the line.
-        auto handle = reinterpret_cast<bool (*)(void*, const void*, int, uint32_t, uint16_t)>(sdk.flat("HandleIncomingPacket"));
-        auto next = reinterpret_cast<int (*)(void*, void*, int, uint32_t*, uint16_t*)>(sdk.flat("GetNextOutgoingPacket"));
+        auto handle = sdk.flat<bool (*)(void*, const void*, int, uint32_t, uint16_t)>("HandleIncomingPacket");
+        auto next = sdk.flat<int (*)(void*, void*, int, uint32_t*, uint16_t*)>("GetNextOutgoingPacket");
         check(handle != nullptr && next != nullptr, "the flat functions of the socket sharing are there");
         host.route(
             [handle, gameServer](const void* data, int length, uint32_t address, uint16_t port)
@@ -2370,8 +2375,8 @@ void throughSdk(Sdk& sdk, const Options& options)
                 return next(gameServer, out, capacity, address, port);
             });
 
-        auto steamId = reinterpret_cast<uint64_t (*)(void*)>(sdk.flat("GetSteamID"));
-        auto publicIp = reinterpret_cast<SteamIPAddress_t (*)(void*)>(sdk.flat("GetPublicIP"));
+        auto steamId = sdk.flat<uint64_t (*)(void*)>("GetSteamID");
+        auto publicIp = sdk.flat<SteamIPAddress_t (*)(void*)>("GetPublicIP");
         afterLogon = [gameServer, steamId, publicIp]
         {
             check(steamId(gameServer) == gameServer->GetSteamID().ConvertToUint64(), "SteamAPI_ISteamGameServer_GetSteamID agrees with the method");
