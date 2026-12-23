@@ -65,9 +65,18 @@ inline size_t slot(const Encoding& encoding)
     }
     return noSlot;
 #elif defined(__GNUG__) || defined(__clang__)
+#if defined(__aarch64__) || defined(__arm__)
+    // ARM / AArch64 C++ ABI: the low bit of word[1] marks a virtual member function and word[0]
+    // holds the exact byte offset into the vtable.
+    if ((encoding.word[1] & 1U) == 0 || encoding.word[0] % sizeof(void*) != 0)
+        return noSlot;
+    return encoding.word[0] / sizeof(void*);
+#else
+    // Generic Itanium C++ ABI (x86 / x64): word[0] holds the byte offset into the vtable plus 1.
     if (encoding.word[0] % sizeof(void*) != 1)
         return noSlot;
     return (encoding.word[0] - 1) / sizeof(void*);
+#endif
 #else
     return noSlot;
 #endif

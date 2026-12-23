@@ -60,12 +60,10 @@ if(WIN32)
   target_compile_definitions(tinysteam_client PRIVATE _CRT_SECURE_NO_WARNINGS NOMINMAX WIN32_LEAN_AND_MEAN)
   target_compile_options(tinysteam_client PRIVATE /W4)
 else()
-  # No RTTI: nothing here dynamic_casts or asks for typeid. With it on, the typeinfo of every
-  # interface class is emitted into the object file as an undefined reference to the C++ ABI's
-  # type_info vtables (__cxxabiv1::__class_type_info), which live in the C++ runtime library. The
-  # publish links no C++ runtime, so on macOS that reference has nothing to resolve against and the
-  # final link fails; Linux happens to tolerate it.
-  target_compile_options(tinysteam_client PRIVATE -Wall -Wextra -fno-rtti)
+  # No RTTI or C++ exceptions: nothing here dynamic_casts, asks for typeid, or throws. With either
+  # on, the object file emits references to C++ runtime symbols (__cxxabiv1::__class_type_info,
+  # __gxx_personality_v0, std::terminate) that the Native AOT link does not link on macOS.
+  target_compile_options(tinysteam_client PRIVATE -Wall -Wextra -fno-rtti -fno-exceptions)
 endif()
 
 # Prove that every interface class of include/steamworks.h has each method in the vtable slot

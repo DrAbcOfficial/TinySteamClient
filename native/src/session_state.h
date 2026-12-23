@@ -66,11 +66,11 @@ constexpr int InterfaceNumber(const char* version, std::string_view name) noexce
     if (version == nullptr)
         return -1;
 
-    const std::string_view view(version);
-    if (view.size() != name.size() + 3 || !view.starts_with(name))
+    std::string_view digits(version);
+    if (digits.size() != name.size() + 3 || !digits.starts_with(name))
         return -1;
 
-    const std::string_view digits = view.substr(name.size());
+    digits.remove_prefix(name.size());
     if (digits[0] < '0' || digits[0] > '9' || digits[1] < '0' || digits[1] > '9'
         || digits[2] < '0' || digits[2] > '9')
         return -1;
