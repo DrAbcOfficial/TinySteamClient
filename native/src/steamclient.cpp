@@ -28,8 +28,25 @@
 namespace
 {
 
-std::atomic<int32_t> g_pipe{0};
-std::atomic<int32_t> g_user{0};
+// The (pipe, user) pair of the one game server session this module owns, packed into one 64-bit
+// atomic so concurrent creates, lookups and releases never observe a torn pair.
+std::atomic<uint64_t> g_session{0};
+
+constexpr uint64_t PackSession(HSteamPipe pipe, HSteamUser user) noexcept
+{
+    return (static_cast<uint64_t>(static_cast<uint32_t>(pipe)) << 32)
+        | static_cast<uint64_t>(static_cast<uint32_t>(user));
+}
+
+constexpr HSteamPipe SessionPipe(uint64_t packed) noexcept
+{
+    return static_cast<HSteamPipe>(static_cast<uint32_t>(packed >> 32));
+}
+
+constexpr HSteamUser SessionUser(uint64_t packed) noexcept
+{
+    return static_cast<HSteamUser>(static_cast<uint32_t>(packed & 0xFFFFFFFFU));
+}
 
 // The SDK's uint64 is unsigned long long with GCC, not the uint64_t of the C ABI. Setting the bits
 // explicitly is the same on every compiler.
@@ -43,8 +60,8 @@ CSteamID SteamIDFrom(uint64_t value)
 // True for the (user, pipe) pair of the one game server session this module handed out.
 bool OwnsSession(HSteamUser user, HSteamPipe pipe)
 {
-    return user != 0 && user == g_user.load(std::memory_order_acquire)
-        && pipe == g_pipe.load(std::memory_order_acquire);
+    return user != 0 && pipe != 0
+        && g_session.load(std::memory_order_acquire) == PackSession(pipe, user);
 }
 
 // The struct the core fills in for a callback lines up with the one the shim gets.
@@ -159,7 +176,7 @@ public:
     // Everything from here on belongs to a Steam client that runs beside the game.
     bool IsOverlayEnabled() override { return false; }
     bool BOverlayNeedsPresent() override { return false; }
-    SteamAPICall_t CheckFileSignature(const char*)override { return k_ECheckFileSignatureNoSignaturesFoundForThisFile; }
+    SteamAPICall_t CheckFileSignature(const char*)override { return k_uAPICallInvalid; }
     bool ShowGamepadTextInput(EGamepadTextInputMode, EGamepadTextInputLineMode, const char*, uint32, const char*)override { return false; }
     uint32 GetEnteredGamepadTextLength() override { return 0; }
     bool GetEnteredGamepadTextInput(char*, uint32)override { return false; }
@@ -181,7 +198,8 @@ public:
         size_t length = pchInputMessage ? strlen(pchInputMessage) : 0;
         if (length >= nByteSizeOutFilteredText)
             length = nByteSizeOutFilteredText - 1;
-        memcpy(pchOutFilteredText, pchInputMessage ? pchInputMessage : "", length);
+        if (length > 0)
+            std::memmove(pchOutFilteredText, pchInputMessage, length);
         pchOutFilteredText[length] = '\0';
         return 0;
     }
@@ -741,7 +759,7 @@ public:
 class CSteamUser016 final : public ISteamUser016
 {
 public:
-    HSteamUser GetHSteamUser() override { return g_user.load(std::memory_order_acquire); }
+    HSteamUser GetHSteamUser() override { return SessionUser(g_session.load(std::memory_order_acquire)); }
     bool BLoggedOn() override { return TinySteam_GS_BLoggedOn() != 0; }
     CSteamID GetSteamID() override { return SteamIDFrom(TinySteam_GS_GetSteamID()); }
 
@@ -1051,7 +1069,7 @@ ISteamGameServer* GameServerFor(HSteamUser hSteamUser, HSteamPipe hSteamPipe, co
 ISteamUtils* UtilsFor(HSteamPipe hSteamPipe, const char* pchVersion)
 {
     // Pipe 0 is never a pipe, and is what the session leaves behind when it is released.
-    if (hSteamPipe == 0 || hSteamPipe != g_pipe.load())
+    if (hSteamPipe == 0 || hSteamPipe != SessionPipe(g_session.load(std::memory_order_acquire)))
         return nullptr;
 
     const int number = InterfaceNumber(pchVersion, "SteamUtils");
@@ -1086,17 +1104,23 @@ void* FixedInterface(HSteamUser hSteamUser, HSteamPipe hSteamPipe, const char* p
 // The pipe and the user of the session: what the methods of those names do in every client object.
 bool ReleasePipe(HSteamPipe hSteamPipe)
 {
-    if (hSteamPipe == 0 || hSteamPipe != g_pipe.load())
+    if (hSteamPipe == 0)
         return false;
 
-    // The pipe is the session. A shim that lets go of the pipe without releasing its user
-    // still gets the session ended, or the next CreateLocalUser would find it taken.
-    const int32_t user = g_user.exchange(0);
-    if (user != 0)
-        TinySteam_ReleaseUser(hSteamPipe, user);
-
-    g_pipe.store(0);
-    return true;
+    uint64_t current = g_session.load(std::memory_order_acquire);
+    while (SessionPipe(current) == hSteamPipe)
+    {
+        if (g_session.compare_exchange_weak(current, 0, std::memory_order_acq_rel, std::memory_order_acquire))
+        {
+            // The pipe is the session. A shim that lets go of the pipe without releasing its user
+            // still gets the session ended, or the next CreateLocalUser would find it taken.
+            const HSteamUser user = SessionUser(current);
+            if (user != 0)
+                TinySteam_ReleaseUser(hSteamPipe, user);
+            return true;
+        }
+    }
+    return false;
 }
 
 HSteamUser CreateSessionUser(HSteamPipe* phSteamPipe, EAccountType eAccountType)
@@ -1112,18 +1136,21 @@ HSteamUser CreateSessionUser(HSteamPipe* phSteamPipe, EAccountType eAccountType)
     if (user == 0)
         return 0;
 
-    g_pipe.store(pipe);
-    g_user.store(user);
+    g_session.store(PackSession(pipe, user), std::memory_order_release);
     *phSteamPipe = pipe;
     return user;
 }
 
 void ReleaseSessionUser(HSteamPipe hSteamPipe, HSteamUser hUser)
 {
-    if (!OwnsSession(hUser, hSteamPipe))
+    if (hSteamPipe == 0 || hUser == 0)
         return;
+
+    uint64_t expected = PackSession(hSteamPipe, hUser);
+    if (!g_session.compare_exchange_strong(expected, PackSession(hSteamPipe, 0), std::memory_order_acq_rel, std::memory_order_acquire))
+        return;
+
     TinySteam_ReleaseUser(hSteamPipe, hUser);
-    g_user.store(0);
 }
 
 // What SteamClient008 to 023 declare alike, written once for each of their classes: the pipe and

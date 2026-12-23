@@ -51,10 +51,16 @@ internal static unsafe class CoreApi
     [UnmanagedCallersOnly(EntryPoint = "TinySteam_Log")]
     public static void Log(nint message)
     {
-        string? text = NativeText.Read(message);
-        if (text != null)
+        try
         {
-            Runtime.Log(text);
+            string? text = NativeText.Read(message);
+            if (text != null)
+            {
+                Runtime.Log(text);
+            }
+        }
+        catch (Exception)
+        {
         }
     }
 

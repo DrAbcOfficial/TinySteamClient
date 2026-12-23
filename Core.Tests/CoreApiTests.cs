@@ -10,6 +10,7 @@ internal static unsafe class CoreApiTests
     // The exports cannot be called like methods: they are entry points for native callers, and
     // are reached through their function pointers here, the way the wrapper reaches them.
     private static readonly delegate* unmanaged<uint> s_abiVersion = &CoreApi.GetAbiVersion;
+    private static readonly delegate* unmanaged<nint, void> s_log = &CoreApi.Log;
     private static readonly delegate* unmanaged<nint, int, uint, ushort, int> s_handleIncomingPacket = &CoreApi.HandleIncomingPacket;
     private static readonly delegate* unmanaged<nint, int, uint*, ushort*, int> s_getNextOutgoingPacket = &CoreApi.GetNextOutgoingPacket;
 
@@ -33,6 +34,7 @@ internal static unsafe class CoreApiTests
     public static void Exports()
     {
         Check.Equal(3u, s_abiVersion(), "ABI version");
+        s_log(0);
 
         SessionTests.WithSession(session =>
         {

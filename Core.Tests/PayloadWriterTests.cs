@@ -68,5 +68,18 @@ internal static class PayloadWriterTests
         writer = new PayloadWriter(buffer);
         writer.WriteText("abcdefgh", 4);
         Check.Bytes("abc\0"u8, writer.Finish(), "cut text");
+
+        // Multi-byte UTF-8 text is cut on a code-point boundary, never mid-character.
+        buffer = stackalloc byte[8];
+        writer = new PayloadWriter(buffer);
+        writer.WriteText("中文测试", 8);
+        Check.Bytes([0xE4, 0xB8, 0xAD, 0xE6, 0x96, 0x87, 0, 0], writer.Finish(), "UTF-8 cut on code-point boundary");
+
+        Check.Throws<ArgumentOutOfRangeException>(() =>
+        {
+            Span<byte> tiny = stackalloc byte[4];
+            PayloadWriter bad = new(tiny);
+            bad.WriteText("x", 0);
+        }, "zero capacity rejected");
     }
 }

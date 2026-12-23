@@ -47,6 +47,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <charconv>
 #include <chrono>
 #include <cstdarg>
@@ -79,6 +80,7 @@
 #include <arpa/inet.h>
 #include <dlfcn.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <sys/types.h>
 #include <unistd.h>
@@ -288,14 +290,22 @@ public:
     // One datagram, if one arrives within the time: its length, or 0 when none did.
     int receive(uint8_t* buffer, int capacity, uint32_t& fromAddress, uint16_t& fromPort, int timeoutMilliseconds) const
     {
+#ifdef _WIN32
         fd_set readers;
         FD_ZERO(&readers);
         FD_SET(m_socket, &readers);
         timeval timeout = {};
         timeout.tv_sec = timeoutMilliseconds / 1000;
         timeout.tv_usec = static_cast<decltype(timeout.tv_usec)>(timeoutMilliseconds % 1000) * 1000;
-        if (::select(static_cast<int>(m_socket + 1), &readers, nullptr, nullptr, &timeout) <= 0)
+        if (::select(0, &readers, nullptr, nullptr, &timeout) <= 0)
             return 0;
+#else
+        pollfd reader = {};
+        reader.fd = m_socket;
+        reader.events = POLLIN;
+        if (::poll(&reader, 1, timeoutMilliseconds) <= 0 || (reader.revents & POLLIN) == 0)
+            return 0;
+#endif
 
         sockaddr_in peer = {};
         socklen_t length = sizeof peer;
@@ -397,8 +407,12 @@ public:
     {
 #ifdef _WIN32
         // A procedure address is a function pointer; an object pointer is what is asked for.
+        static_assert(sizeof(FARPROC) == sizeof(void*), "FARPROC and void* must have the same size");
         FARPROC procedure = GetProcAddress(m_module, name);
-        return procedure != nullptr ? *reinterpret_cast<void**>(&procedure) : nullptr;
+        void* address = nullptr;
+        if (procedure != nullptr)
+            std::memcpy(&address, &procedure, sizeof address);
+        return address;
 #else
         return dlsym(m_module, name);
 #endif
@@ -2141,14 +2155,14 @@ public:
     // port, the socket the game shares.
     bool init(uint16_t gamePort, uint16_t queryPort, std::string& error)
     {
-        m_error.assign(1024, '\0');
         if (m_flat)
         {
+            std::array<char, 1024> message = {};
             auto init = reinterpret_cast<int (*)(uint32_t, uint16_t, uint16_t, int, const char*, const char*, char*, int)>(
                 m_library.symbol("SteamInternal_GameServer_Init_V2"));
             const std::string version = std::string("SteamGameServer") + threeDigits(m_gameServerNumber);
-            const int result = init(0, gamePort, queryPort, 2, version.c_str(), nullptr, m_error.data(), static_cast<int>(m_error.size()));
-            error = "result " + std::to_string(result) + ": " + m_error;
+            const int result = init(0, gamePort, queryPort, 2, version.c_str(), nullptr, message.data(), static_cast<int>(message.size()));
+            error = "result " + std::to_string(result) + ": " + message.data();
             return result == 0;
         }
 
@@ -2181,17 +2195,20 @@ public:
 
     void registerCallback(SdkCallback* callback)
     {
-        reinterpret_cast<void (*)(SdkCallback*, int)>(m_library.symbol("SteamAPI_RegisterCallback"))(callback, callback->m_iCallback);
+        if (void* fn = m_library.symbol("SteamAPI_RegisterCallback"); fn != nullptr)
+            reinterpret_cast<void (*)(SdkCallback*, int)>(fn)(callback, callback->m_iCallback);
     }
 
     void runCallbacks()
     {
-        reinterpret_cast<void (*)()>(m_library.symbol("SteamGameServer_RunCallbacks"))();
+        if (void* fn = m_library.symbol("SteamGameServer_RunCallbacks"); fn != nullptr)
+            reinterpret_cast<void (*)()>(fn)();
     }
 
     void shutdown()
     {
-        reinterpret_cast<void (*)()>(m_library.symbol("SteamGameServer_Shutdown"))();
+        if (void* fn = m_library.symbol("SteamGameServer_Shutdown"); fn != nullptr)
+            reinterpret_cast<void (*)()>(fn)();
     }
 
 private:
@@ -2216,7 +2233,6 @@ private:
     bool m_flat = false;
     int m_gameServerNumber = 11;    // the 1.34 generation: SteamGameServer011 and SteamUtils005
     int m_utilsNumber = 5;
-    std::string m_error;
 };
 
 #ifdef _WIN32
@@ -2298,7 +2314,10 @@ void reportAsks(const std::string& logPath)
                 const bool served = entry.find(": served", found) != std::string::npos;
                 const bool asked = std::strcmp(needle, "shim asks for \"") == 0;
                 if (!served || !asked)
-                    missing.push_back(entry.substr(found, entry.find('"', found + strlen(needle)) - found + 1));
+                {
+                    const size_t quote = entry.find('"', found + strlen(needle));
+                    missing.push_back(quote != std::string::npos ? entry.substr(found, quote - found + 1) : entry.substr(found));
+                }
             }
         }
         at += entry.size() + 1;
@@ -2317,10 +2336,15 @@ void throughSdk(Sdk& sdk, const Options& options)
 
     // GetAppID is where the version asked for has it: the slot after GetCurrentBatteryPower in
     // SteamUtils011, one on before.
-    const uint32_t appId = sdk.utilsNumber() <= 10 ? reinterpret_cast<ISteamUtils010*>(sdk.utils())->GetAppID()
-                                                   : static_cast<ISteamUtils*>(sdk.utils())->GetAppID();
-    check(appId == options.appId, "GetAppID through SteamUtils" + threeDigits(sdk.utilsNumber()) + " is " + std::to_string(options.appId),
-        std::to_string(appId));
+    void* utils = sdk.utils();
+    check(utils != nullptr, "the SDK's shim hands out SteamUtils");
+    if (utils != nullptr)
+    {
+        const uint32_t appId = sdk.utilsNumber() <= 10 ? reinterpret_cast<ISteamUtils010*>(utils)->GetAppID()
+                                                       : static_cast<ISteamUtils*>(utils)->GetAppID();
+        check(appId == options.appId, "GetAppID through SteamUtils" + threeDigits(sdk.utilsNumber()) + " is " + std::to_string(options.appId),
+            std::to_string(appId));
+    }
 
     Host<GameServer> host(gameServer, [&] { sdk.runCallbacks(); }, options);
     Sink connected(101, 1, host.heard());

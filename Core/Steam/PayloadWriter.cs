@@ -42,9 +42,32 @@ internal ref struct PayloadWriter
     /// <summary>A fixed-size char array holding a NUL-terminated UTF-8 string, zero filled behind it.</summary>
     public void WriteText(string text, int capacity)
     {
-        _buffer.Slice(_offset, capacity).Clear();
-        byte[] bytes = Encoding.UTF8.GetBytes(text);
-        bytes.AsSpan(0, Math.Min(bytes.Length, capacity - 1)).CopyTo(_buffer[_offset..]);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(capacity);
+
+        Span<byte> destination = _buffer.Slice(_offset, capacity);
+        destination.Clear();
+        if (capacity > 1 && !string.IsNullOrEmpty(text))
+        {
+            int maxBytes = capacity - 1;
+            int byteCount = Encoding.UTF8.GetByteCount(text);
+            if (byteCount <= maxBytes)
+            {
+                Encoding.UTF8.GetBytes(text, destination);
+            }
+            else
+            {
+                // Cut on a UTF-8 code-point boundary so a multi-byte character is never split.
+                byte[] bytes = Encoding.UTF8.GetBytes(text);
+                int length = maxBytes;
+                while (length > 0 && (bytes[length] & 0xC0) == 0x80)
+                {
+                    length--;
+                }
+
+                bytes.AsSpan(0, length).CopyTo(destination);
+            }
+        }
+
         _offset += capacity;
     }
 

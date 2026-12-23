@@ -318,6 +318,6 @@ internal sealed partial class GameServerSession
         }
 
         target?.Shutdown();
-        Callbacks.Clear();
+        Callbacks.Close();
     }
 }

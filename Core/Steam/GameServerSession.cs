@@ -138,6 +138,11 @@ internal sealed partial class GameServerSession
     /// off the list. Requires <see cref="_sync"/>.</summary>
     private long _lastHeartbeatAt;
 
+    /// <summary>Whether at least one heartbeat has announced the server since advertising last
+    /// turned off. ForceMasterServerHeartbeat backdates <see cref="_lastHeartbeatAt"/> without
+    /// announcing the server. Requires <see cref="_sync"/>.</summary>
+    private bool _announcedOnMasterServer;
+
     /// <summary>When the description changed for the first time since it was last reported, -1
     /// while it is up to date. Requires <see cref="_sync"/>.</summary>
     private long _statusDirtySince = -1;
@@ -212,9 +217,14 @@ internal sealed partial class GameServerSession
         AppIdentity.Set(resolved);
         Runtime.Log($"InitGameServer: appid={resolved} game={FormatAddress(ip)}:{port} query={(query == 0xFFFF ? "shared" : query)} flags=0x{flags:X} version={versionText ?? string.Empty}");
 
-        SteamBackend created;
+        SteamBackend? created;
         lock (_backendLock)
         {
+            if (_disposed)
+            {
+                return false;
+            }
+
             // Constructing a backend touches SteamKit, the CM list cache and the log: under its
             // own lock, never under sync.
             _backend ??= new SteamBackend(this, resolved);
@@ -453,10 +463,11 @@ internal sealed partial class GameServerSession
             _advertiseActive = value;
 
             // The real client forgets the heartbeat that is on the list, and sends AMGameServerRemove for it.
-            remove = !value && _lastHeartbeatAt != 0;
+            remove = !value && _announcedOnMasterServer;
             if (!value)
             {
                 _lastHeartbeatAt = 0;
+                _announcedOnMasterServer = false;
             }
         }
 
@@ -505,6 +516,7 @@ internal sealed partial class GameServerSession
             // Whether or not the send comes to anything, as in the real client: the next one is
             // due after an interval.
             _lastHeartbeatAt = now;
+            _announcedOnMasterServer = true;
             _statusDirtySince = -1;
             return true;
         }
@@ -581,7 +593,7 @@ internal sealed partial class GameServerSession
         {
             // The SDK has no "not connected" result here; the verdict callback carries it instead
             // (UserNotConnectedToSteam).
-            OnTicketDropped(steamId);
+            PostValidateAuthTicket(steamId, EAuthSessionResponse.UserNotConnectedToSteam, 0);
             return EBeginAuthSessionResultOK;
         }
 
@@ -809,6 +821,11 @@ internal sealed partial class GameServerSession
         SteamBackend? target;
         lock (_backendLock)
         {
+            if (_disposed)
+            {
+                return null;
+            }
+
             // Constructing a backend touches SteamKit, the CM list cache and the log: under its
             // own lock, never under sync.
             _backend ??= new SteamBackend(this, app);

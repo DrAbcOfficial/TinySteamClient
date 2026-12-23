@@ -64,7 +64,7 @@ internal sealed class SteamBackend : ClientMsgHandler
     private readonly SteamClient _client;
     private readonly SteamGameServer _gameServer;
     private readonly CmServerList _serverList = CmServerList.Instance;
-    private readonly Action<string, string>? _logListener;
+    private Action<string, string>? _logListener;
     private readonly BlockingCollection<Action> _inbox = [];
     private readonly Lock _startLock = new();
     private Thread? _thread;
@@ -156,12 +156,11 @@ internal sealed class SteamBackend : ClientMsgHandler
     {
         lock (_startLock)
         {
-            if (_thread != null)
+            if (_stopping || _thread != null)
             {
                 return;
             }
 
-            _stopping = false;
             _thread = new Thread(Run) { IsBackground = true, Name = "TinySteamClient pump" };
             _thread.Start();
         }
@@ -269,13 +268,19 @@ internal sealed class SteamBackend : ClientMsgHandler
         _inbox.CompleteAdding();
         _serverList.Updated -= OnServerListUpdated;
 
-        Thread? worker = _thread;
+        Thread? worker;
+        lock (_startLock)
+        {
+            _stopping = true;
+            worker = _thread;
+        }
+
         if (worker == null)
         {
+            RemoveLogListener();
             return;
         }
 
-        _stopping = true;
         _serverList.CancelRefresh();
         if (worker == Thread.CurrentThread)
         {
@@ -290,6 +295,15 @@ internal sealed class SteamBackend : ClientMsgHandler
         lock (_startLock)
         {
             _thread = null;
+        }
+    }
+
+    private void RemoveLogListener()
+    {
+        Action<string, string>? listener = Interlocked.Exchange(ref _logListener, null);
+        if (listener != null)
+        {
+            DebugLog.RemoveListener(listener);
         }
     }
 
@@ -362,10 +376,7 @@ internal sealed class SteamBackend : ClientMsgHandler
             }
 
             _client.Disconnect();
-            if (_logListener != null)
-            {
-                DebugLog.RemoveListener(_logListener);
-            }
+            RemoveLogListener();
 
             Runtime.Log("Steam pump stopped");
         }
@@ -1028,7 +1039,7 @@ internal sealed class SteamBackend : ClientMsgHandler
 
         ClientMsgProtobuf<CMsgClientAuthList> auth = new(EMsg.ClientAuthList, SteamKitProtobuf.Model);
         auth.Body.tokens_left = (uint)_pendingTickets.Count;
-        auth.Body.last_request_seq_from_server = _lastAuthSequenceFromServer;
+        auth.Body.last_request_seq_from_server = Volatile.Read(ref _lastAuthSequenceFromServer);
         auth.Body.message_sequence = ++_authListSequence;
         auth.Body.tickets.AddRange(_pendingTickets);
         auth.Body.app_ids.AddRange(_authApps);
@@ -1057,7 +1068,7 @@ internal sealed class SteamBackend : ClientMsgHandler
                     // has left its pending states, and keeps the highest sequence it has seen.
                     CMsgClientTicketAuthComplete body = new ClientMsgProtobuf<CMsgClientTicketAuthComplete>(packetMsg, SteamKitProtobuf.Model).Body;
                     Runtime.Log($"Steam: ticket auth complete for {body.steam_id}: {(EAuthSessionResponse)body.eauth_session_response} (state {body.estate}, sequence {body.ticket_sequence})");
-                    _lastAuthSequenceFromServer = Math.Max(_lastAuthSequenceFromServer, body.ticket_sequence);
+                    UpdateLastAuthSequence(body.ticket_sequence);
                     _owner.OnTicketVerdict(body.steam_id, (EAuthSessionResponse)body.eauth_session_response, body.estate, body.owner_steam_id);
                     break;
                 }
@@ -1114,6 +1125,21 @@ internal sealed class SteamBackend : ClientMsgHandler
                     _owner.OnGroupStatus(body.SteamIdUser.ConvertToUInt64(), body.SteamIdGroup.ConvertToUInt64(), body.ClanRelationship == EClanRelationship.Member, body.ClanRank is EClanRank.Owner or EClanRank.Officer);
                     break;
                 }
+        }
+    }
+
+    private void UpdateLastAuthSequence(uint sequence)
+    {
+        uint current = Volatile.Read(ref _lastAuthSequenceFromServer);
+        while (sequence > current)
+        {
+            uint previous = Interlocked.CompareExchange(ref _lastAuthSequenceFromServer, sequence, current);
+            if (previous == current)
+            {
+                break;
+            }
+
+            current = previous;
         }
     }
 }

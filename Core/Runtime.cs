@@ -25,7 +25,7 @@ internal static class Runtime
     private static CallbackQueue? s_lastCallbacks;
     private static volatile bool s_initialized;
     private static volatile bool s_logConfigured;
-    private static string? s_logPath;
+    private static volatile string? s_logPath;
     private static StreamWriter? s_logWriter;
     private static int s_logFailures;
 
@@ -47,6 +47,7 @@ internal static class Runtime
         EnsureInitialized();
 
         GameServerSession session;
+        CallbackQueue? previousCallbacks;
         lock (s_initLock)
         {
             if (accountType is not ((int)EAccountType.GameServer or (int)EAccountType.AnonGameServer) || s_gameServer != null)
@@ -56,8 +57,11 @@ internal static class Runtime
             }
 
             session = s_gameServer = new GameServerSession();
-            Volatile.Write(ref s_lastCallbacks, session.Callbacks);
+            previousCallbacks = Interlocked.Exchange(ref s_lastCallbacks, session.Callbacks);
         }
+
+        // The previous session is gone and no FreeLastCallback can reach its queue any more.
+        previousCallbacks?.Dispose();
 
         Log("CreateLocalUser: game server session started");
         pipe = HSteamPipe;
@@ -114,7 +118,18 @@ internal static class Runtime
     public static string? GetEnv(string name) => Environment.GetEnvironmentVariable(name);
 
     /// <summary>Whether a log file is configured (TINYSTEAM_LOG).</summary>
-    public static bool LoggingEnabled => s_logPath != null;
+    public static bool LoggingEnabled
+    {
+        get
+        {
+            if (!s_logConfigured)
+            {
+                ConfigureLog();
+            }
+
+            return s_logPath != null;
+        }
+    }
 
     public static int GetEnvInt(string name, int fallback)
     {

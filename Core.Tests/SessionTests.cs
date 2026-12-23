@@ -1,3 +1,4 @@
+using SteamKit2;
 using System.Buffers.Binary;
 using System.Text;
 using TinySteamClient.Steam;
@@ -46,6 +47,13 @@ internal static class SessionTests
             // BeginAuthSession: while not logged on the verdict is the callback's; a second session
             // of the same user is refused until EndAuthSession.
             Check.Equal(0, session.BeginAuthSession([1, 2, 3], Player), "BeginAuthSession while not logged on");
+            (int id, byte[] payload)? offlineVerdict = ConnectTests.Next(session);
+            Check.True(offlineVerdict != null, "offline BeginAuthSession posts ValidateAuthTicketResponse_t");
+            Check.Equal(143, offlineVerdict!.Value.id, "ValidateAuthTicketResponse_t id");
+            Check.Bytes(
+                [.. BitConverter.GetBytes(Player), .. BitConverter.GetBytes((int)EAuthSessionResponse.UserNotConnectedToSteam), .. new byte[8]],
+                offlineVerdict.Value.payload,
+                "offline BeginAuthSession carries UserNotConnectedToSteam");
             session.OnLogOnSucceeded(1ul << 56, 0x0A000001, "DE");
             Check.True(session.LoggedOn, "logged on");
             Check.Equal(0, session.BeginAuthSession([1, 2, 3], Player), "BeginAuthSession");

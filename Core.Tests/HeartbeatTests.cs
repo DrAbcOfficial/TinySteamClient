@@ -226,8 +226,9 @@ internal static class HeartbeatTests
             try
             {
                 session.OnLogOnSucceeded(1ul << 56, 0x0A000001, "DE");
+                session.ForceMasterServerHeartbeat();
                 session.SetAdvertiseServerActive(false);
-                Check.Equal(0, backend.PendingWork, "no removal for a server that no heartbeat has announced");
+                Check.Equal(0, backend.PendingWork, "no removal for a server that no heartbeat has announced, even after ForceMasterServerHeartbeat");
 
                 session.SetAdvertiseServerActive(true);
                 session.SetServerName("Tiny");

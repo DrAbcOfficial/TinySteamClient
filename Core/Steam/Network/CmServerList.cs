@@ -221,7 +221,7 @@ internal sealed class CmServerList : IServerListProvider
         SteamConfiguration configuration = SteamConfiguration.Create(b => b
             .WithHttpClientFactory(_ => CreateHttpClient(attempt)));
 
-        WebAPI.AsyncInterface directory = configuration.GetAsyncWebAPIInterface("ISteamDirectory");
+        using WebAPI.AsyncInterface directory = configuration.GetAsyncWebAPIInterface("ISteamDirectory");
         // SteamKit hands the client out with a timeout of its own, a hundred seconds.
         directory.Timeout = s_requestTimeout;
 
@@ -346,6 +346,7 @@ internal sealed class CmServerList : IServerListProvider
     {
         return Task.Run(() =>
         {
+            string? temporary = null;
             try
             {
                 // A bare file name has no directory to create.
@@ -355,7 +356,7 @@ internal sealed class CmServerList : IServerListProvider
                     Directory.CreateDirectory(directory);
                 }
 
-                string temporary = _path + ".tmp";
+                temporary = $"{_path}.{Environment.ProcessId}.{Guid.NewGuid():N}.tmp";
                 BasicServerList list = new();
                 foreach (ServerRecord endpoint in endpoints)
                 {
@@ -373,10 +374,24 @@ internal sealed class CmServerList : IServerListProvider
                 }
 
                 File.Move(temporary, _path, overwrite: true);
+                temporary = null;
             }
             catch (Exception e)
             {
                 Runtime.Log("CM server list cache: " + e.Message);
+            }
+            finally
+            {
+                if (temporary != null)
+                {
+                    try
+                    {
+                        File.Delete(temporary);
+                    }
+                    catch (Exception)
+                    {
+                    }
+                }
             }
         });
     }

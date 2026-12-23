@@ -48,6 +48,8 @@
     <IlcArg Include="--export-dynamic-symbol:Steam_FreeLastCallback" />
     <IlcArg Include="--export-dynamic-symbol:Steam_GetAPICallResult" />
     <IlcArg Include="--export-dynamic-symbol:Steam_ReleaseThreadLocalMemory" />
+    <IlcArg Include="--export-dynamic-symbol:Steam_NotifyMissingInterface" />
+    <IlcArg Include="--export-dynamic-symbol:Steam_IsKnownInterface" />
   </ItemGroup>
 
   <ItemGroup>

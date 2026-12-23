@@ -17,7 +17,7 @@ internal static unsafe class SupportTests
         Check.Equal(null, NativeText.Read(0), "null is null");
 
         // The callback queue: one callback at a time, freed by the matching release.
-        CallbackQueue queue = new(7);
+        using CallbackQueue queue = new(7);
         queue.Post(CallbackId.GSPolicyResponse, [1]);
         queue.PostEmpty(CallbackId.SteamServersConnected);
         Check.True(queue.TryGet(out int user, out int id, out nint payload, out int size), "the first callback");
@@ -32,6 +32,32 @@ internal static unsafe class SupportTests
         queue.Release();
         Check.False(queue.TryGet(out _, out _, out _, out _), "the empty queue");
         queue.Release();
+
+        // Bounded capacity and Close(): posts beyond the cap or after Close() are discarded safely.
+        using (CallbackQueue bounded = new(7, maxQueued: 64))
+        {
+            for (int i = 0; i < 96; i++)
+            {
+                bounded.PostEmpty(CallbackId.SteamServersConnected);
+            }
+
+            int drained = 0;
+            while (bounded.TryGet(out _, out _, out _, out _))
+            {
+                bounded.Release();
+                drained++;
+            }
+
+            Check.Equal(64, drained, "callback queue stops at its bound");
+
+            bounded.Post(CallbackId.GSPolicyResponse, [1]);
+            Check.True(bounded.TryGet(out _, out _, out nint held, out _), "a callback handed out before Close");
+            bounded.Close();
+            Check.Equal((byte)1, *(byte*)held, "the handed-out payload survives Close until Release");
+            bounded.PostEmpty(CallbackId.SteamServersConnected);
+            bounded.Release();
+            Check.False(bounded.TryGet(out _, out _, out _, out _), "posts after Close are ignored");
+        }
 
         // The session latch: one game server session at a time.
         Check.Equal(0, Runtime.CreateLocalUser(out int pipe, 1), "an account type that is no game server");

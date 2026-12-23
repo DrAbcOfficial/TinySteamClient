@@ -38,6 +38,7 @@ internal static class Program
         Run("Concurrency: queries, setters and the pump path", ConcurrencyTests.Queries);
         Run("Concurrency: the reply queue's bound", ConcurrencyTests.ReplyQueueBound);
         Run("Concurrency: the callback queue", ConcurrencyTests.Callbacks);
+        Run("Concurrency: shutdown lifecycle", ConcurrencyTests.ShutdownLifecycle);
         Run("NativeText, CallbackQueue, Runtime, AppIdentity, Utils, ServerMemory", SupportTests.Run);
 
         Console.WriteLine($"{s_passed} passed, {s_failed} failed");

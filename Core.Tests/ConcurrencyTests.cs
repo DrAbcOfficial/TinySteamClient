@@ -219,7 +219,7 @@ internal static unsafe class ConcurrencyTests
     {
         const int Count = 20_000;
 
-        CallbackQueue queue = new(7);
+        using CallbackQueue queue = new(7, maxQueued: Count);
         ConcurrentQueue<Exception> failures = new();
         int posted = 0;
 
@@ -284,6 +284,63 @@ internal static unsafe class ConcurrencyTests
         queue.PostEmpty(CallbackId.SteamServersConnected);
         queue.Clear();
         Check.False(queue.TryGet(out _, out _, out _, out _), "nothing survives a clear");
+    }
+
+    /// <summary>
+    /// Concurrent callbacks and shutdown: once Shutdown() closes the session's callback queue,
+    /// concurrent posters cannot leak native payloads and Init() cannot revive the session.
+    /// </summary>
+    public static void ShutdownLifecycle()
+    {
+        for (int round = 0; round < 32; round++)
+        {
+            GameServerSession session = new();
+            using ManualResetEventSlim start = new(false);
+            ConcurrentQueue<Exception> failures = new();
+
+            Thread poster = Background(() =>
+            {
+                try
+                {
+                    start.Wait();
+                    for (int i = 0; i < 500; i++)
+                    {
+                        session.OnPolicyResponse((i & 1) == 0);
+                        session.Init(0, 27015, 0xFFFF, 0, 480, "1.0");
+                    }
+                }
+                catch (Exception e)
+                {
+                    failures.Enqueue(e);
+                }
+            }, "shutdown poster");
+
+            Thread closer = Background(() =>
+            {
+                try
+                {
+                    start.Wait();
+                    session.Shutdown();
+                }
+                catch (Exception e)
+                {
+                    failures.Enqueue(e);
+                }
+            }, "shutdown closer");
+
+            poster.Start();
+            closer.Start();
+            start.Set();
+            Check.True(poster.Join(s_budget), "poster finished");
+            Check.True(closer.Join(s_budget), "closer finished");
+            if (failures.TryPeek(out Exception? failure))
+            {
+                throw new Exception("a thread failed: " + failure);
+            }
+
+            Check.False(session.Init(0, 27015, 0xFFFF, 0, 480, "1.0"), "a shut-down session refuses Init");
+            session.Callbacks.Dispose();
+        }
     }
 
     /// <summary>A queued reply is whole: the connectionless header, a type we answer with, a body.</summary>

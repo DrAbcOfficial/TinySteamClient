@@ -27,36 +27,63 @@ internal enum CallbackId
 /// and SteamKit's connection thread. <see cref="_gate"/> is what keeps those apart, and the critical
 /// sections are a queue operation and a free. The payload is copied before the lock is taken.
 /// </remarks>
-internal sealed unsafe class CallbackQueue(int userHandle)
+internal sealed unsafe class CallbackQueue(int userHandle, int maxQueued = CallbackQueue.DefaultMaxQueuedCallbacks) : IDisposable
 {
+    /// <summary>Upper bound on queued callbacks so a stalled consumer cannot exhaust native memory.</summary>
+    public const int DefaultMaxQueuedCallbacks = 4096;
+
     private readonly record struct Entry(int User, int Id, nint Payload, int Size);
 
-    /// <summary>Guards <see cref="_queue"/> and <see cref="_last"/>, which together are the
-    /// "one callback handed out at a time" protocol the shim relies on.</summary>
+    /// <summary>Guards <see cref="_queue"/>, <see cref="_last"/> and <see cref="_closed"/>, which
+    /// together are the "one callback handed out at a time" protocol the shim relies on.</summary>
     private readonly Lock _gate = new();
 
     private readonly Queue<Entry> _queue = new();
     private Entry _last;
+    private volatile bool _closed;
+
+    ~CallbackQueue()
+    {
+        DisposeCore();
+    }
 
     /// <summary>Queues a copy of <paramref name="payload"/>, which may live on the caller's stack.</summary>
     public void Post(CallbackId id, ReadOnlySpan<byte> payload)
     {
+        if (_closed)
+        {
+            return;
+        }
+
         nint memory = (nint)NativeMemory.AllocZeroed((nuint)Math.Max(payload.Length, 1));
         payload.CopyTo(new Span<byte>((void*)memory, payload.Length));
-        lock (_gate)
-        {
-            _queue.Enqueue(new Entry(userHandle, (int)id, memory, payload.Length));
-        }
+        Enqueue(id, memory, payload.Length);
     }
 
     /// <summary>Queues a callback without a payload (SteamServersConnected_t).</summary>
     public void PostEmpty(CallbackId id)
     {
+        if (_closed)
+        {
+            return;
+        }
+
         // The empty struct is still one byte wide.
         nint memory = (nint)NativeMemory.AllocZeroed(1);
+        Enqueue(id, memory, 1);
+    }
+
+    private void Enqueue(CallbackId id, nint memory, int size)
+    {
         lock (_gate)
         {
-            _queue.Enqueue(new Entry(userHandle, (int)id, memory, 1));
+            if (_closed || _queue.Count >= maxQueued)
+            {
+                NativeMemory.Free((void*)memory);
+                return;
+            }
+
+            _queue.Enqueue(new Entry(userHandle, (int)id, memory, size));
         }
     }
 
@@ -104,10 +131,49 @@ internal sealed unsafe class CallbackQueue(int userHandle)
     {
         lock (_gate)
         {
-            while (_queue.TryDequeue(out Entry entry))
+            DrainLocked();
+        }
+    }
+
+    /// <summary>
+    /// Closes the queue to any further posts and frees everything still queued, while leaving the
+    /// last handed-out payload valid until the matching FreeLastCallback or <see cref="Dispose"/>.
+    /// </summary>
+    public void Close()
+    {
+        lock (_gate)
+        {
+            _closed = true;
+            DrainLocked();
+        }
+    }
+
+    /// <summary>Closes the queue and frees every remaining payload, including any unreleased last callback.</summary>
+    public void Dispose()
+    {
+        DisposeCore();
+        GC.SuppressFinalize(this);
+    }
+
+    private void DisposeCore()
+    {
+        lock (_gate)
+        {
+            _closed = true;
+            DrainLocked();
+            if (_last.Payload != 0)
             {
-                NativeMemory.Free((void*)entry.Payload);
+                NativeMemory.Free((void*)_last.Payload);
+                _last = default;
             }
+        }
+    }
+
+    private void DrainLocked()
+    {
+        while (_queue.TryDequeue(out Entry entry))
+        {
+            NativeMemory.Free((void*)entry.Payload);
         }
     }
 }
