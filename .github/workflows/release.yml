@@ -161,10 +161,13 @@ jobs:
           so="build/core/libsteamclient.so"
           readelf="$ANDROID_NDK_RESOLVED/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
           test -f "$so"
-          "$readelf" -h "$so" | grep -q "Class:[[:space:]]*ELF64"
-          "$readelf" -h "$so" | grep -q "Machine:[[:space:]]*${{ matrix.elf_machine }}"
-          "$readelf" -d "$so" | grep -q "SONAME.*\[libsteamclient\.so\]"
-          needed=$("$readelf" -d "$so" | awk -F'[][]' '/\(NEEDED\)/ {print $2}')
+          hdr=$("$readelf" -h "$so")
+          dyn=$("$readelf" -d "$so")
+          dynsyms=$("$readelf" --dyn-syms -W "$so")
+          grep -q "Class:[[:space:]]*ELF64" <<< "$hdr"
+          grep -q "Machine:[[:space:]]*${{ matrix.elf_machine }}" <<< "$hdr"
+          grep -q "SONAME.*\[libsteamclient\.so\]" <<< "$dyn"
+          needed=$(awk -F'[][]' '/\(NEEDED\)/ {print $2}' <<< "$dyn")
           echo "DT_NEEDED: $needed"
           for lib in $needed; do
             case "$lib" in
@@ -172,9 +175,8 @@ jobs:
               *) echo "Unexpected DT_NEEDED for Android libsteamclient.so: $lib" >&2; exit 1 ;;
             esac
           done
-          dynsyms=$("$readelf" --dyn-syms -W "$so")
           for sym in CreateInterface Steam_BGetCallback Steam_FreeLastCallback Steam_GetAPICallResult Steam_ReleaseThreadLocalMemory Steam_NotifyMissingInterface Steam_IsKnownInterface; do
-            echo "$dynsyms" | grep -Eq " ${sym}(@|\$)" || { echo "Missing export: $sym" >&2; exit 1; }
+            grep -Eq " ${sym}(@|\$)" <<< "$dynsyms" || { echo "Missing export: $sym" >&2; exit 1; }
           done
 
       - name: Collect
