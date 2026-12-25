@@ -1,29 +1,37 @@
 # TinySteamClient
 
-A minimal `steamclient64.dll` / `steamclient.dll` / `steamclient.so` / `steamclient.dylib` for GoldSrc dedicated
+A minimal `steamclient64.dll` / `steamclient.dll` / `steamclient.so` / `libsteamclient.so` / `steamclient.dylib` for GoldSrc dedicated
 servers, built on
 [SteamKit2](https://github.com/SteamRE/SteamKit).
 
 ## Build
 
-Needs the .NET 10 SDK, CMake and a C++ compiler.
+Needs the .NET 10 SDK, CMake and a C++ compiler (plus Android NDK for Android targets).
 
 ```
 build.cmd          ; Windows → dist\win-x64\steamclient64.dll
 ./build.sh         ; Linux   → dist/linux-x64/steamclient.so
+./build.sh android ; Android → dist/linux-bionic-arm64/libsteamclient.so
 ```
 
 CMake takes the target from the platform and architecture it is configured for. `TINYSTEAM_RID` names it
-explicitly and has to match: `win-x64`, `win-x86`, `win-arm64`, `linux-x64`, `linux-arm64`, `osx-x64`,
-`osx-arm64`. `TINYSTEAM_VERSION` is stamped into the Windows file version resource. The protocol sizes
-and the hard bounds of the core are cache variables as well; see [Build-time constants](#build-time-constants).
+explicitly and has to match: `win-x64`, `win-x86`, `win-arm64`, `linux-x64`, `linux-arm64`,
+`linux-bionic-arm64`, `linux-bionic-x64`, `osx-x64`, `osx-arm64`. `TINYSTEAM_VERSION` is stamped into the
+Windows file version resource. The protocol sizes and the hard bounds of the core are cache variables as
+well; see [Build-time constants](#build-time-constants).
 
 | Target | File |
 | --- | --- |
 | Windows x64, Windows ARM64 | `steamclient64.dll` |
 | Windows x86 | `steamclient.dll` |
 | Linux x64, Linux ARM64 | `steamclient.so` |
+| Android ARM64 (`arm64-v8a`), Android x64 (`x86_64`) | `libsteamclient.so` |
 | macOS x64, macOS ARM64 | `steamclient.dylib` |
+
+Android builds (`linux-bionic-arm64` / `linux-bionic-x64`, API 24+) use .NET 10's Native AOT Bionic
+runtime pack and require `libssl.so` / `libcrypto.so` (e.g. `com.android.ndk.thirdparty:openssl`) plus
+`SSL_CERT_FILE` pointing to a PEM CA bundle at runtime so HTTPS WebAPI and SteamKit2 TLS verification
+succeed.
 
 The classic GoldSrc engines are 32-bit, so their shim is the Windows x86 one:
 

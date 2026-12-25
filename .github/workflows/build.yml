@@ -1,8 +1,8 @@
 name: build
 
-# Every push and pull request builds Linux (x64/arm64), macOS (arm64), and Windows (x64/x86),
-# runs the core's checks, clang-tidy, ASan/UBSan, and holds the interface classes against their
-# vtable layouts. The release workflow builds all seven targets on a tag.
+# Every push and pull request builds Linux (x64/arm64), Android (arm64/x64), macOS (arm64), and
+# Windows (x64/x86), runs the core's checks, clang-tidy, ASan/UBSan, and holds the interface classes
+# against their vtable layouts. The release workflow builds all nine targets on a tag.
 
 on:
   push:
@@ -30,6 +30,16 @@ jobs:
             configure: ''
           - rid: linux-arm64
             os: ubuntu-24.04-arm
+            configure: ''
+          - rid: linux-bionic-arm64
+            os: ubuntu-24.04
+            android_abi: arm64-v8a
+            elf_machine: AArch64
+            configure: ''
+          - rid: linux-bionic-x64
+            os: ubuntu-24.04
+            android_abi: x86_64
+            elf_machine: Advanced Micro Devices X86-64
             configure: ''
           - rid: osx-arm64
             os: macos-15
@@ -61,9 +71,23 @@ jobs:
           sudo apt-get update -qq
           if [ "${{ matrix.rid }}" = "linux-x64" ]; then
             sudo apt-get install -y -qq clang clang-tidy ninja-build zlib1g-dev
+          elif [ -n "${{ matrix.android_abi }}" ]; then
+            sudo apt-get install -y -qq ninja-build
           else
             sudo apt-get install -y -qq clang zlib1g-dev
           fi
+
+      - name: Resolve Android NDK
+        if: matrix.android_abi != ''
+        shell: bash
+        run: |
+          ndk="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}}"
+          if [ -z "$ndk" ] || [ ! -f "$ndk/build/cmake/android.toolchain.cmake" ]; then
+            echo "Android NDK not found in runner environment" >&2
+            exit 1
+          fi
+          echo "ANDROID_NDK_RESOLVED=$ndk" >> "$GITHUB_ENV"
+          echo "Using Android NDK: $ndk"
 
       - name: Format check
         shell: bash
@@ -100,11 +124,21 @@ jobs:
         shell: bash
         run: |
           # The online check (lab/) is compiled here and never run: it reaches the real Steam.
-          cmake -S . -B build \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DTINYSTEAM_RID=${{ matrix.rid }} \
-            -DTINYSTEAM_LAB=ON \
-            ${{ matrix.configure }}
+          if [ -n "${{ matrix.android_abi }}" ]; then
+            cmake -S . -B build -G Ninja \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_RESOLVED/build/cmake/android.toolchain.cmake" \
+              -DANDROID_ABI=${{ matrix.android_abi }} \
+              -DANDROID_PLATFORM=android-24 \
+              -DTINYSTEAM_RID=${{ matrix.rid }} \
+              -DTINYSTEAM_LAB=ON
+          else
+            cmake -S . -B build \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DTINYSTEAM_RID=${{ matrix.rid }} \
+              -DTINYSTEAM_LAB=ON \
+              ${{ matrix.configure }}
+          fi
 
       - name: Build
         shell: bash
@@ -113,5 +147,30 @@ jobs:
       # The compilers of the three targets name vtable slots two different ways; both are read,
       # and wrapper_check verifies the C++ shim's runtime behaviour against in-process stubs.
       - name: Native checks
+        if: matrix.android_abi == ''
         shell: bash
         run: ctest --test-dir build -C Release --output-on-failure
+
+      - name: Android ELF checks
+        if: matrix.android_abi != ''
+        shell: bash
+        run: |
+          set -euo pipefail
+          so="build/core/libsteamclient.so"
+          readelf="$ANDROID_NDK_RESOLVED/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
+          test -f "$so"
+          "$readelf" -h "$so" | grep -q "Class:[[:space:]]*ELF64"
+          "$readelf" -h "$so" | grep -q "Machine:[[:space:]]*${{ matrix.elf_machine }}"
+          "$readelf" -d "$so" | grep -q "SONAME.*\[libsteamclient\.so\]"
+          needed=$("$readelf" -d "$so" | awk -F'[][]' '/\(NEEDED\)/ {print $2}')
+          echo "DT_NEEDED: $needed"
+          for lib in $needed; do
+            case "$lib" in
+              libc.so|libm.so|libdl.so|liblog.so|libz.so) ;;
+              *) echo "Unexpected DT_NEEDED for Android libsteamclient.so: $lib" >&2; exit 1 ;;
+            esac
+          done
+          dynsyms=$("$readelf" --dyn-syms -W "$so")
+          for sym in CreateInterface Steam_BGetCallback Steam_FreeLastCallback Steam_GetAPICallResult Steam_ReleaseThreadLocalMemory Steam_NotifyMissingInterface Steam_IsKnownInterface; do
+            echo "$dynsyms" | grep -Eq " ${sym}(@|\$)" || { echo "Missing export: $sym" >&2; exit 1; }
+          done

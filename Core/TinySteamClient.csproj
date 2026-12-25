@@ -25,6 +25,17 @@
     <IlcGenerateStackTraceData>false</IlcGenerateStackTraceData>
   </PropertyGroup>
 
+  <!-- Android (linux-bionic-*): .NET 10 ships the Native AOT runtime pack on NuGet rather than an
+       SDK workload, so publish via runtime pack and stamp the Android SONAME (libsteamclient.so). -->
+  <PropertyGroup Condition="$(RuntimeIdentifier.StartsWith('linux-bionic-'))">
+    <PublishAotUsingRuntimePack>true</PublishAotUsingRuntimePack>
+    <DisableUnsupportedError>true</DisableUnsupportedError>
+  </PropertyGroup>
+
+  <ItemGroup Condition="$(RuntimeIdentifier.StartsWith('linux-bionic-'))">
+    <LinkerArg Include="-Wl,-soname,libsteamclient.so" />
+  </ItemGroup>
+
   <!-- Build-time constants. CMake generates them from Core/BuildConstants.cs.in and names the file
        here; the defaults in Core/BuildConstants.cs are compiled only without it. -->
   <PropertyGroup Condition="'$(TINYSTEAM_CONSTANTS_FILE)' != ''">

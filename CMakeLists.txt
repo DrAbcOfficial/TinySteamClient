@@ -50,6 +50,14 @@ if(NOT TINYSTEAM_RID)
     else()
       set(TINYSTEAM_RID osx-x64)
     endif()
+  elseif(ANDROID)
+    if(ANDROID_ABI STREQUAL "arm64-v8a" OR TINYSTEAM_TARGET_ARCH MATCHES "^(aarch64|arm64)$")
+      set(TINYSTEAM_RID linux-bionic-arm64)
+    elseif(ANDROID_ABI STREQUAL "x86_64" OR TINYSTEAM_TARGET_ARCH MATCHES "^(x86_64|AMD64)$")
+      set(TINYSTEAM_RID linux-bionic-x64)
+    else()
+      message(FATAL_ERROR "TinySteamClient Android supports arm64-v8a (linux-bionic-arm64) and x86_64 (linux-bionic-x64), got ${ANDROID_ABI}/${TINYSTEAM_TARGET_ARCH}.")
+    endif()
   elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     if(TINYSTEAM_TARGET_ARCH MATCHES "^(aarch64|arm64)$")
       set(TINYSTEAM_RID linux-arm64)
@@ -64,11 +72,11 @@ endif()
 # The wrapper's object file is linked into the library the publish builds for TINYSTEAM_RID, so the
 # two have to be of the same platform and architecture: otherwise the link fails in a way that
 # says little, or produces a wrapper that is not the one the runtime was built for.
-string(REGEX MATCH "^([^-]+)-([^-]+)$" TINYSTEAM_RID_MATCH "${TINYSTEAM_RID}")
+string(REGEX MATCH "^(.+)-([^-]+)$" TINYSTEAM_RID_MATCH "${TINYSTEAM_RID}")
 set(TINYSTEAM_RID_OS "${CMAKE_MATCH_1}")
 set(TINYSTEAM_RID_ARCH "${CMAKE_MATCH_2}")
 if(NOT TINYSTEAM_RID_MATCH)
-  message(FATAL_ERROR "TINYSTEAM_RID is \"${TINYSTEAM_RID}\"; it names a platform and an architecture, e.g. win-x64.")
+  message(FATAL_ERROR "TINYSTEAM_RID is \"${TINYSTEAM_RID}\"; it names a platform and an architecture, e.g. win-x64 or linux-bionic-arm64.")
 endif()
 
 if(TINYSTEAM_RID_OS STREQUAL "win")
@@ -79,12 +87,16 @@ elseif(TINYSTEAM_RID_OS STREQUAL "linux")
   if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
     message(FATAL_ERROR "TINYSTEAM_RID ${TINYSTEAM_RID} is for Linux, but the wrapper is being compiled for ${CMAKE_SYSTEM_NAME}.")
   endif()
+elseif(TINYSTEAM_RID_OS STREQUAL "linux-bionic")
+  if(NOT ANDROID)
+    message(FATAL_ERROR "TINYSTEAM_RID ${TINYSTEAM_RID} is for Android, but the wrapper is being compiled for ${CMAKE_SYSTEM_NAME} (pass the NDK android.toolchain.cmake).")
+  endif()
 elseif(TINYSTEAM_RID_OS STREQUAL "osx")
   if(NOT APPLE)
     message(FATAL_ERROR "TINYSTEAM_RID ${TINYSTEAM_RID} is for macOS, but the wrapper is being compiled for ${CMAKE_SYSTEM_NAME}.")
   endif()
 else()
-  message(FATAL_ERROR "TINYSTEAM_RID ${TINYSTEAM_RID} is not one of win-x86, win-x64, win-arm64, linux-x64, linux-arm64, osx-x64, osx-arm64.")
+  message(FATAL_ERROR "TINYSTEAM_RID ${TINYSTEAM_RID} is not one of win-x86, win-x64, win-arm64, linux-x64, linux-arm64, linux-bionic-x64, linux-bionic-arm64, osx-x64, osx-arm64.")
 endif()
 
 if(TINYSTEAM_RID_ARCH STREQUAL "x86")
@@ -102,7 +114,7 @@ elseif(TINYSTEAM_RID_ARCH MATCHES "^(x64|arm64)$")
     message(FATAL_ERROR "TINYSTEAM_RID ${TINYSTEAM_RID} is x64, but the wrapper is being compiled for ${TINYSTEAM_TARGET_ARCH}.")
   endif()
 else()
-  message(FATAL_ERROR "TINYSTEAM_RID ${TINYSTEAM_RID} is not one of win-x86, win-x64, win-arm64, linux-x64, linux-arm64, osx-x64, osx-arm64.")
+  message(FATAL_ERROR "TINYSTEAM_RID ${TINYSTEAM_RID} is not one of win-x86, win-x64, win-arm64, linux-x64, linux-arm64, linux-bionic-x64, linux-bionic-arm64, osx-x64, osx-arm64.")
 endif()
 
 # The online check of lab/: a host that loads the published library and drives it the way an engine
@@ -174,7 +186,8 @@ set(TINYSTEAM_GENERATED_DIR "${CMAKE_BINARY_DIR}/generated")
 file(MAKE_DIRECTORY "${TINYSTEAM_GENERATED_DIR}")
 configure_file(Core/BuildConstants.cs.in "${TINYSTEAM_GENERATED_DIR}/TinySteamBuildConstants.cs" @ONLY)
 
-# The file a game ships: the name the SDK shim asks for.
+# The file a game ships: the name the SDK shim asks for (Android requires the lib prefix for
+# System.loadLibrary and APK nativeLibraryDir extraction).
 if(WIN32)
   if(CMAKE_SIZEOF_VOID_P EQUAL 4)
     set(TINYSTEAM_CLIENT_BINARY "steamclient.dll")
@@ -183,8 +196,55 @@ if(WIN32)
   endif()
 elseif(APPLE)
   set(TINYSTEAM_CLIENT_BINARY "steamclient.dylib")
+elseif(ANDROID)
+  set(TINYSTEAM_CLIENT_BINARY "libsteamclient.so")
 else()
   set(TINYSTEAM_CLIENT_BINARY "steamclient.so")
+endif()
+
+# Android Native AOT publish invokes the NDK's target-prefixed clang driver (not clang++, so
+# libsteamclient.so avoids an unnecessary libc++_shared.so dependency) and llvm-objcopy from PATH.
+set(TINYSTEAM_PUBLISH_ENV)
+set(TINYSTEAM_ANDROID_PUBLISH_ARGS)
+if(ANDROID)
+  # On Windows, CMake shortens NDK paths with spaces (e.g. "Program Files") to 8.3 names like
+  # CLANG_~1.EXE, preventing Clang from inferring C++ driver mode when linking native test/lab EXEs.
+  if(CMAKE_HOST_WIN32)
+    if(ANDROID_STL STREQUAL "c++_shared")
+      add_link_options(-lc++_shared)
+    else()
+      add_link_options(-lc++_static -lc++abi)
+    endif()
+  endif()
+
+  get_filename_component(TINYSTEAM_ANDROID_TOOLCHAIN_BIN "${CMAKE_CXX_COMPILER}" DIRECTORY)
+  set(TINYSTEAM_ANDROID_API "${ANDROID_PLATFORM_LEVEL}")
+  if(NOT TINYSTEAM_ANDROID_API)
+    set(TINYSTEAM_ANDROID_API 24)
+  endif()
+  if(TINYSTEAM_RID_ARCH STREQUAL "arm64")
+    set(TINYSTEAM_ANDROID_TRIPLE "aarch64-linux-android")
+  else()
+    set(TINYSTEAM_ANDROID_TRIPLE "x86_64-linux-android")
+  endif()
+  if(CMAKE_HOST_WIN32)
+    set(TINYSTEAM_ANDROID_CLANG "${TINYSTEAM_ANDROID_TRIPLE}${TINYSTEAM_ANDROID_API}-clang.cmd")
+    set(TINYSTEAM_ANDROID_OBJCOPY "llvm-objcopy.exe")
+  else()
+    set(TINYSTEAM_ANDROID_CLANG "${TINYSTEAM_ANDROID_TRIPLE}${TINYSTEAM_ANDROID_API}-clang")
+    set(TINYSTEAM_ANDROID_OBJCOPY "llvm-objcopy")
+  endif()
+  if(NOT EXISTS "${TINYSTEAM_ANDROID_TOOLCHAIN_BIN}/${TINYSTEAM_ANDROID_CLANG}")
+    message(FATAL_ERROR "Android NDK linker wrapper not found: ${TINYSTEAM_ANDROID_TOOLCHAIN_BIN}/${TINYSTEAM_ANDROID_CLANG}")
+  endif()
+  file(TO_NATIVE_PATH "${TINYSTEAM_ANDROID_TOOLCHAIN_BIN}" TINYSTEAM_ANDROID_TOOLCHAIN_BIN_NATIVE)
+  set(TINYSTEAM_PUBLISH_ENV
+    ${CMAKE_COMMAND} -E env --modify "PATH=path_list_prepend:${TINYSTEAM_ANDROID_TOOLCHAIN_BIN_NATIVE}"
+  )
+  set(TINYSTEAM_ANDROID_PUBLISH_ARGS
+    "-p:CppCompilerAndLinker=${TINYSTEAM_ANDROID_CLANG}"
+    "-p:ObjCopyName=${TINYSTEAM_ANDROID_OBJCOPY}"
+  )
 endif()
 
 # native/ adds the check that holds the interface classes of include/steamworks.h against their vtable
@@ -198,12 +258,13 @@ add_subdirectory(native)
 # linker flags, none of which is repeated here. Runs on every build; dotnet itself skips what is up
 # to date, and a change to the wrapper alone only relinks.
 add_custom_target(tinysteam_core ALL
-  COMMAND "${TINYSTEAM_DOTNET}" publish "${CMAKE_CURRENT_SOURCE_DIR}/Core/TinySteamClient.csproj"
+  COMMAND ${TINYSTEAM_PUBLISH_ENV} "${TINYSTEAM_DOTNET}" publish "${CMAKE_CURRENT_SOURCE_DIR}/Core/TinySteamClient.csproj"
           -c Release -r "${TINYSTEAM_RID}" -o "${TINYSTEAM_CORE_DIR}" --nologo -v n
           "-p:NativeBinary=${TINYSTEAM_CORE_DIR}/${TINYSTEAM_CLIENT_BINARY}"
           "-p:TINYSTEAM_WRAPPER_OBJ=$<TARGET_OBJECTS:tinysteam_client>"
           "-p:TINYSTEAM_CONSTANTS_FILE=${TINYSTEAM_GENERATED_DIR}/TinySteamBuildConstants.cs"
           "-p:IlcExportUnmanagedEntrypoints=false"
+          ${TINYSTEAM_ANDROID_PUBLISH_ARGS}
           ${TINYSTEAM_VERSION_ARG}
   WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
   COMMENT "Publishing the core and the wrapper as one ${TINYSTEAM_CLIENT_BINARY} (${TINYSTEAM_RID})"
