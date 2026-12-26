@@ -122,7 +122,7 @@ endif()
 # and built next to the library when on:
 #
 #   cmake -S . -B build -DTINYSTEAM_LAB=ON
-#   build/lab/tinysteam_lab run          # connects to Steam; README.md, Online check
+#   build/lab/tinysteam_lab run          # connects to Steam; AGENTS.md, Online check
 option(TINYSTEAM_LAB "Build the online check, tinysteam_lab" OFF)
 
 # Stamped into the core (and into the Windows file version resource). Empty keeps the project's own.
@@ -136,7 +136,7 @@ endif()
 set(TINYSTEAM_CORE_DIR "${CMAKE_BINARY_DIR}/core" CACHE PATH "Directory steamclient64.dll / steamclient.so is published to")
 
 # Constants fixed at build time: the protocol sizes and the hard bounds the core works within. They
-# are not deployment knobs - those are the environment variables of README.md - so they are cache
+# are not deployment knobs - those are the environment variables of AGENTS.md - so they are cache
 # variables: an integrator who needs another value rebuilds with it. Core/BuildConstants.cs.in is
 # the template, and the generated file is compiled in place of the defaults in
 # Core/BuildConstants.cs.

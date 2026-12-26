@@ -274,7 +274,7 @@ internal static class ConnectionTests
 
         Check.Equal("NoConnection (3)", SteamBackend.Describe(EResult.NoConnection), "by name and number");
 
-        // The waits between the attempts, as the README gives them: the first failure costs two seconds.
+        // The waits between the attempts, as AGENTS.md gives them: the first failure costs two seconds.
         Check.Equal(2000L, SteamBackend.RetryDelayMilliseconds(1), "after the first failure");
         Check.Equal(5000L, SteamBackend.RetryDelayMilliseconds(2), "after the second");
         Check.Equal(15000L, SteamBackend.RetryDelayMilliseconds(3), "after the third");
